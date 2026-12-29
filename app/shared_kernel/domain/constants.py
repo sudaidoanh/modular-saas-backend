@@ -1,0 +1,131 @@
+from __future__ import annotations
+
+from enum import StrEnum
+
+APP_RUNTIME_ROLE = "app_runtime"
+DEFAULT_CURRENCY = "USD"
+DEFAULT_ACCENT_COLOR = "#0F766E"
+DEFAULT_SURFACE_THEME = "light"
+PLATFORM_COMMISSION_RATE_BPS = 100  # 1.00% GMV commission due on the 1st of each month
+
+RESERVED_SUBDOMAINS: frozenset[str] = frozenset({"www", "platform", "api", "admin"})
+
+COMPANY_TABLES: tuple[str, ...] = (
+    "branches",
+    "workspace_ui_configs",
+    "categories",
+    "products",
+    "orders",
+    "order_items",
+    "payment_ledger",
+    "chart_of_accounts",
+    "journal_entries",
+    "journal_lines",
+    "employees",
+    "lookup_records",
+    "lookup_orders",
+    "blog_posts",
+    "async_jobs",
+)
+
+
+class ModuleKey(StrEnum):
+    COMMERCE = "commerce"
+    ACCOUNTING = "accounting"
+    HRM = "hrm"
+    LOOKUP = "lookup"
+    BLOG = "blog"
+    ASYNC_JOBS = "async_jobs"
+
+
+class PlanCode(StrEnum):
+    STARTER = "starter"
+    GROWTH = "growth"
+    ENTERPRISE = "enterprise"
+
+
+class Role(StrEnum):
+    PLATFORM_ADMIN = "platform_admin"
+    COMPANY_OWNER = "company_owner"
+    BRANCH_MANAGER = "branch_manager"
+    ACCOUNTANT = "accountant"
+    SELLER = "seller"
+    CUSTOMER_SERVICE = "customer_service"
+
+
+class Permission(StrEnum):
+    PLATFORM_MANAGE = "platform:manage"
+    COMPANY_BILLING = "company:billing"
+    BRANCHES_MANAGE = "branches:manage"
+    DASHBOARD_VIEW = "dashboard:view"
+    CATALOG_READ = "catalog:read"
+    CATALOG_WRITE = "catalog:write"
+    ORDERS_READ = "orders:read"
+    ORDERS_MANAGE = "orders:manage"
+    ACCOUNTING_READ = "accounting:read"
+    ACCOUNTING_WRITE = "accounting:write"
+    HRM_READ = "hrm:read"
+    HRM_WRITE = "hrm:write"
+    LOOKUP_MANAGE = "lookup:manage"
+    BLOG_WRITE = "blog:write"
+    LAYOUT_WRITE = "layout:write"
+    JOBS_IMPORT = "jobs:import"
+    JOBS_EXPORT = "jobs:export"
+    ISOLATION_INSPECT = "isolation:inspect"
+
+
+class PaymentFlowType(StrEnum):
+    SUBSCRIPTION = "subscription"
+    ORDER = "order"
+    LOOKUP = "lookup"
+    COMMISSION_INVOICE = "commission_invoice"
+
+
+class OrderStatus(StrEnum):
+    PENDING_PAYMENT = "pending_payment"
+    PAID = "paid"
+    PROCESSING = "processing"
+    SHIPPED = "shipped"
+    DELIVERED = "delivered"
+    CANCELLED = "cancelled"
+    REFUNDED = "refunded"
+
+
+class PaymentStatus(StrEnum):
+    UNPAID = "unpaid"
+    PAID = "paid"
+    FAILED = "failed"
+    REFUNDED = "refunded"
+
+
+class PaymentEventType(StrEnum):
+    SUCCEEDED = "payment.succeeded"
+    FAILED = "payment.failed"
+    REFUNDED = "payment.refunded"
+
+
+class QueueLane(StrEnum):
+    FAST = "relay-fast"
+    BATCH = "pdf-batch"
+
+
+class StorageBucketKind(StrEnum):
+    UPLOADS = "uploads"
+    EXPORTS = "exports"
+
+
+class CloudProviderKind(StrEnum):
+    LOCAL = "local"
+    AWS_FLOCI = "aws_floci"
+    AZURE_FLOCI = "azure_floci"
+
+
+class JobType(StrEnum):
+    IMPORT_PRODUCTS = "import_products"
+    EXPORT_ORDERS = "export_orders"
+
+
+class JobStatus(StrEnum):
+    QUEUED = "queued"
+    COMPLETED = "completed"
+    DEAD_LETTERED = "dead_lettered"

@@ -1,0 +1,162 @@
+from __future__ import annotations
+
+import json
+from typing import Any
+from uuid import UUID, uuid4
+
+from sqlalchemy import text
+
+from app.platform.plans.infrastructure.repository import SqlAlchemyPlanRepository
+from app.shared_kernel.domain.constants import ModuleKey, PlanCode
+from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError, ValidationError
+from app.shared_kernel.domain.value_objects import CompanyContext, schema_name_for_company
+from app.shared_kernel.infrastructure.db.company_ddl import provision_company_schema
+from app.shared_kernel.infrastructure.db.session import admin_transaction, control_session
+
+
+class SqlAlchemyCompanyRepository:
+    def get_active_company_by_slug(self, slug: str) -> CompanyContext:
+        with control_session() as conn:
+            row = (
+                conn.execute(
+                    text(
+                        "SELECT c.id, c.slug, c.name, c.industry, c.schema_name, c.owner_email, "
+                        "s.plan_code, s.enabled_modules, p.max_branches "
+                        "FROM public.companies c "
+                        "JOIN public.company_subscriptions s ON s.company_id = c.id "
+                        "JOIN public.plans p ON p.code = s.plan_code "
+                        "WHERE c.slug = :slug AND c.status = 'active'"
+                    ),
+                    {"slug": slug},
+                )
+                .mappings()
+                .first()
+            )
+            if not row:
+                raise NotFoundError(f"Company '{slug}' not found")
+            modules = frozenset(ModuleKey(m) for m in (row["enabled_modules"] or []))
+            return CompanyContext(
+                company_id=row["id"],
+                slug=str(row["slug"]),
+                name=str(row["name"]),
+                industry=str(row["industry"]),
+                schema_name=str(row["schema_name"]),
+                plan_code=str(row["plan_code"]),
+                max_branches=int(row["max_branches"]),
+                enabled_modules=modules,
+                owner_email=str(row["owner_email"]),
+            )
+
+    def list_companies(self) -> list[dict[str, Any]]:
+        with control_session() as conn:
+            rows = (
+                conn.execute(
+                    text(
+                        "SELECT c.id, c.slug, c.name, c.industry, c.schema_name, c.owner_email, "
+                        "c.status, c.created_at, s.plan_code, s.enabled_modules, "
+                        "p.monthly_price_cents, p.max_branches "
+                        "FROM public.companies c "
+                        "JOIN public.company_subscriptions s ON s.company_id = c.id "
+                        "JOIN public.plans p ON p.code = s.plan_code "
+                        "ORDER BY c.created_at ASC"
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            return [
+                {
+                    **dict(r),
+                    "id": str(r["id"]),
+                    "created_at": r["created_at"].isoformat(),
+                }
+                for r in rows
+            ]
+
+    def create_company_with_schema(
+        self,
+        slug: str,
+        name: str,
+        industry: str,
+        owner_email: str,
+        plan_code: str = PlanCode.ENTERPRISE.value,
+    ) -> CompanyContext:
+        clean_slug = slug.strip().lower()
+        try:
+            schema_name = schema_name_for_company(clean_slug)
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+
+        plan = SqlAlchemyPlanRepository().get_plan(plan_code)
+        if not plan:
+            raise ValidationError(f"Unknown subscription plan '{plan_code}'")
+
+        company_id = uuid4()
+        included = list(plan["included_modules"])
+        with admin_transaction() as conn:
+            exists = conn.execute(
+                text("SELECT 1 FROM public.companies WHERE slug = :slug"), {"slug": clean_slug}
+            ).first()
+            if exists:
+                raise ConflictError(f"Company slug '{clean_slug}' already exists")
+
+            conn.execute(
+                text(
+                    "INSERT INTO public.companies "
+                    "(id, slug, name, industry, schema_name, owner_email, status) "
+                    "VALUES (:id, :slug, :name, :ind, :sname, :email, 'active')"
+                ),
+                {
+                    "id": company_id,
+                    "slug": clean_slug,
+                    "name": name.strip(),
+                    "ind": industry.strip().lower(),
+                    "sname": schema_name,
+                    "email": owner_email.strip().lower(),
+                },
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO public.company_subscriptions "
+                    "(id, company_id, plan_code, enabled_modules, status) "
+                    "VALUES (:id, :cid, :pcode, CAST(:mods AS jsonb), 'active')"
+                ),
+                {
+                    "id": uuid4(),
+                    "cid": company_id,
+                    "pcode": plan_code,
+                    "mods": json.dumps(included),
+                },
+            )
+            provision_company_schema(conn, schema_name)
+
+        return CompanyContext(
+            company_id=company_id,
+            slug=clean_slug,
+            name=name.strip(),
+            industry=industry.strip().lower(),
+            schema_name=schema_name,
+            plan_code=plan_code,
+            max_branches=int(plan["max_branches"]),
+            enabled_modules=frozenset(ModuleKey(m) for m in included),
+            owner_email=owner_email.strip().lower(),
+        )
+
+    def switch_subscription_plan(self, company_id: UUID, plan_code: str) -> dict[str, Any]:
+        plan = SqlAlchemyPlanRepository().get_plan(plan_code)
+        if not plan:
+            raise ValidationError(f"Unknown subscription plan '{plan_code}'")
+        with control_session() as conn:
+            conn.execute(
+                text(
+                    "UPDATE public.company_subscriptions "
+                    "SET plan_code = :pcode, enabled_modules = CAST(:mods AS jsonb), "
+                    "status = 'active', updated_at = NOW() WHERE company_id = :cid"
+                ),
+                {
+                    "pcode": plan_code,
+                    "mods": json.dumps(plan["included_modules"]),
+                    "cid": company_id,
+                },
+            )
+        return plan

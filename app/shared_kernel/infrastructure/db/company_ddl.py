@@ -1,0 +1,258 @@
+from __future__ import annotations
+
+import re
+
+from sqlalchemy import Connection, text
+
+from app.shared_kernel.domain.constants import APP_RUNTIME_ROLE, COMPANY_TABLES
+
+SAFE_SCHEMA_RE = re.compile(r"^company_[a-z0-9_]{2,64}$")
+
+
+def assert_safe_schema_name(schema_name: str) -> str:
+    if not SAFE_SCHEMA_RE.match(schema_name):
+        raise ValueError(f"Unsafe PostgreSQL schema identifier: {schema_name!r}")
+    return schema_name
+
+
+def provision_company_schema(conn: Connection, schema_name: str) -> None:
+    """Idempotently provision an isolated company schema with FORCE ROW LEVEL SECURITY."""
+    safe = assert_safe_schema_name(schema_name)
+
+    conn.execute(text(f"CREATE SCHEMA IF NOT EXISTS {safe}"))
+    conn.execute(
+        text(
+            f"""
+            CREATE TABLE IF NOT EXISTS {safe}.branches (
+                id UUID PRIMARY KEY,
+                company_id UUID NOT NULL,
+                code VARCHAR(24) NOT NULL UNIQUE,
+                name VARCHAR(120) NOT NULL,
+                city VARCHAR(80) NOT NULL DEFAULT '',
+                address TEXT NOT NULL DEFAULT '',
+                manager_name VARCHAR(120) NOT NULL DEFAULT '',
+                is_headquarters BOOLEAN NOT NULL DEFAULT FALSE,
+                is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+
+            CREATE TABLE IF NOT EXISTS {safe}.workspace_ui_configs (
+                id UUID PRIMARY KEY,
+                company_id UUID NOT NULL UNIQUE,
+                brand_name VARCHAR(120) NOT NULL,
+                tagline VARCHAR(200) NOT NULL DEFAULT '',
+                accent_color VARCHAR(24) NOT NULL DEFAULT '#0F766E',
+                surface_theme VARCHAR(24) NOT NULL DEFAULT 'light',
+                seo_title VARCHAR(160) NOT NULL DEFAULT '',
+                seo_description VARCHAR(300) NOT NULL DEFAULT '',
+                seo_keywords VARCHAR(240) NOT NULL DEFAULT '',
+                header_menu_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+                homepage_blocks_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+                sidebar_items_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+                dashboard_panels_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+
+            CREATE TABLE IF NOT EXISTS {safe}.categories (
+                id UUID PRIMARY KEY,
+                company_id UUID NOT NULL,
+                name VARCHAR(120) NOT NULL,
+                slug VARCHAR(80) NOT NULL UNIQUE,
+                description TEXT NOT NULL DEFAULT '',
+                icon VARCHAR(32) NOT NULL DEFAULT 'tag',
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                is_visible BOOLEAN NOT NULL DEFAULT TRUE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+
+            CREATE TABLE IF NOT EXISTS {safe}.products (
+                id UUID PRIMARY KEY,
+                company_id UUID NOT NULL,
+                branch_id UUID REFERENCES {safe}.branches(id) ON DELETE SET NULL,
+                category_id UUID REFERENCES {safe}.categories(id) ON DELETE SET NULL,
+                sku VARCHAR(64) NOT NULL UNIQUE,
+                name VARCHAR(160) NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
+                currency VARCHAR(8) NOT NULL DEFAULT 'USD',
+                stock_qty INTEGER NOT NULL DEFAULT 0 CHECK (stock_qty >= 0),
+                image_url TEXT NOT NULL DEFAULT '',
+                is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+
+            CREATE TABLE IF NOT EXISTS {safe}.orders (
+                id UUID PRIMARY KEY,
+                company_id UUID NOT NULL,
+                branch_id UUID NOT NULL REFERENCES {safe}.branches(id) ON DELETE RESTRICT,
+                order_number VARCHAR(40) NOT NULL UNIQUE,
+                customer_email VARCHAR(160) NOT NULL,
+                customer_name VARCHAR(120) NOT NULL,
+                status VARCHAR(32) NOT NULL DEFAULT 'pending_payment',
+                payment_status VARCHAR(32) NOT NULL DEFAULT 'unpaid',
+                total_cents INTEGER NOT NULL CHECK (total_cents >= 0),
+                commission_cents INTEGER NOT NULL DEFAULT 0 CHECK (commission_cents >= 0),
+                currency VARCHAR(8) NOT NULL DEFAULT 'USD',
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+
+            CREATE TABLE IF NOT EXISTS {safe}.order_items (
+                id UUID PRIMARY KEY,
+                company_id UUID NOT NULL,
+                order_id UUID NOT NULL REFERENCES {safe}.orders(id) ON DELETE CASCADE,
+                product_id UUID REFERENCES {safe}.products(id) ON DELETE SET NULL,
+                product_name VARCHAR(160) NOT NULL,
+                sku VARCHAR(64) NOT NULL,
+                quantity INTEGER NOT NULL CHECK (quantity > 0),
+                unit_price_cents INTEGER NOT NULL CHECK (unit_price_cents >= 0)
+            );
+
+            CREATE TABLE IF NOT EXISTS {safe}.payment_ledger (
+                id UUID PRIMARY KEY,
+                company_id UUID NOT NULL,
+                branch_id UUID REFERENCES {safe}.branches(id) ON DELETE SET NULL,
+                flow_type VARCHAR(32) NOT NULL,
+                reference_id UUID NOT NULL,
+                intent_id VARCHAR(80) NOT NULL,
+                provider VARCHAR(40) NOT NULL DEFAULT 'sandbox_hmac',
+                event_type VARCHAR(48) NOT NULL,
+                amount_cents INTEGER NOT NULL,
+                currency VARCHAR(8) NOT NULL DEFAULT 'USD',
+                idempotency_key VARCHAR(128) NOT NULL UNIQUE,
+                status VARCHAR(32) NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+
+            CREATE TABLE IF NOT EXISTS {safe}.chart_of_accounts (
+                id UUID PRIMARY KEY,
+                company_id UUID NOT NULL,
+                code VARCHAR(16) NOT NULL UNIQUE,
+                name VARCHAR(120) NOT NULL,
+                account_type VARCHAR(24) NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+
+            CREATE TABLE IF NOT EXISTS {safe}.journal_entries (
+                id UUID PRIMARY KEY,
+                company_id UUID NOT NULL,
+                branch_id UUID REFERENCES {safe}.branches(id) ON DELETE SET NULL,
+                entry_number VARCHAR(48) NOT NULL UNIQUE,
+                reference_type VARCHAR(40) NOT NULL,
+                reference_id UUID NOT NULL,
+                description TEXT NOT NULL,
+                entry_date DATE NOT NULL DEFAULT CURRENT_DATE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+
+            CREATE TABLE IF NOT EXISTS {safe}.journal_lines (
+                id UUID PRIMARY KEY,
+                company_id UUID NOT NULL,
+                journal_entry_id UUID NOT NULL REFERENCES {safe}.journal_entries(id)
+                    ON DELETE CASCADE,
+                account_code VARCHAR(16) NOT NULL REFERENCES {safe}.chart_of_accounts(code),
+                debit_cents BIGINT NOT NULL DEFAULT 0 CHECK (debit_cents >= 0),
+                credit_cents BIGINT NOT NULL DEFAULT 0 CHECK (credit_cents >= 0),
+                memo VARCHAR(200) NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS {safe}.employees (
+                id UUID PRIMARY KEY,
+                company_id UUID NOT NULL,
+                branch_id UUID NOT NULL REFERENCES {safe}.branches(id) ON DELETE RESTRICT,
+                employee_code VARCHAR(32) NOT NULL UNIQUE,
+                full_name VARCHAR(120) NOT NULL,
+                email VARCHAR(160) NOT NULL,
+                department VARCHAR(64) NOT NULL,
+                job_title VARCHAR(80) NOT NULL,
+                monthly_salary_cents INTEGER NOT NULL CHECK (monthly_salary_cents >= 0),
+                status VARCHAR(24) NOT NULL DEFAULT 'active',
+                hired_at DATE NOT NULL DEFAULT CURRENT_DATE
+            );
+
+            CREATE TABLE IF NOT EXISTS {safe}.lookup_records (
+                id UUID PRIMARY KEY,
+                company_id UUID NOT NULL,
+                record_code VARCHAR(64) NOT NULL UNIQUE,
+                category VARCHAR(64) NOT NULL,
+                subject_name VARCHAR(160) NOT NULL,
+                status_badge VARCHAR(40) NOT NULL DEFAULT 'verified',
+                summary TEXT NOT NULL DEFAULT '',
+                details_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+                query_fee_cents INTEGER NOT NULL DEFAULT 250 CHECK (query_fee_cents >= 0),
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+
+            CREATE TABLE IF NOT EXISTS {safe}.lookup_orders (
+                id UUID PRIMARY KEY,
+                company_id UUID NOT NULL,
+                record_code VARCHAR(64) NOT NULL REFERENCES {safe}.lookup_records(record_code),
+                requester_email VARCHAR(160) NOT NULL,
+                fee_cents INTEGER NOT NULL,
+                payment_status VARCHAR(24) NOT NULL DEFAULT 'unpaid',
+                intent_id VARCHAR(80) NOT NULL,
+                unlocked_at TIMESTAMPTZ,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+
+            CREATE TABLE IF NOT EXISTS {safe}.blog_posts (
+                id UUID PRIMARY KEY,
+                company_id UUID NOT NULL,
+                slug VARCHAR(120) NOT NULL UNIQUE,
+                title VARCHAR(180) NOT NULL,
+                excerpt TEXT NOT NULL DEFAULT '',
+                content_md TEXT NOT NULL DEFAULT '',
+                seo_title VARCHAR(160) NOT NULL DEFAULT '',
+                seo_description VARCHAR(300) NOT NULL DEFAULT '',
+                author_name VARCHAR(120) NOT NULL DEFAULT '',
+                is_published BOOLEAN NOT NULL DEFAULT TRUE,
+                published_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+
+            CREATE TABLE IF NOT EXISTS {safe}.async_jobs (
+                id UUID PRIMARY KEY,
+                company_id UUID NOT NULL,
+                job_type VARCHAR(32) NOT NULL,
+                status VARCHAR(32) NOT NULL DEFAULT 'queued',
+                cloud_provider VARCHAR(32) NOT NULL DEFAULT 'local',
+                storage_bucket VARCHAR(120) NOT NULL DEFAULT '',
+                storage_key TEXT NOT NULL DEFAULT '',
+                queue_lane VARCHAR(48) NOT NULL DEFAULT 'relay-fast',
+                message_id VARCHAR(128) NOT NULL DEFAULT '',
+                summary_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+                error_message TEXT NOT NULL DEFAULT '',
+                created_by VARCHAR(160) NOT NULL DEFAULT '',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            """
+        )
+    )
+
+    conn.execute(text(f"GRANT USAGE ON SCHEMA {safe} TO {APP_RUNTIME_ROLE}"))
+    conn.execute(
+        text(
+            f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {safe} "
+            f"TO {APP_RUNTIME_ROLE}"
+        )
+    )
+
+    for table in COMPANY_TABLES:
+        conn.execute(text(f"ALTER TABLE {safe}.{table} ENABLE ROW LEVEL SECURITY"))
+        conn.execute(text(f"ALTER TABLE {safe}.{table} FORCE ROW LEVEL SECURITY"))
+        conn.execute(text(f"DROP POLICY IF EXISTS company_isolation_policy ON {safe}.{table}"))
+        conn.execute(
+            text(
+                f"""
+                CREATE POLICY company_isolation_policy ON {safe}.{table}
+                FOR ALL TO {APP_RUNTIME_ROLE}
+                USING (
+                    company_id = NULLIF(current_setting('app.current_company_id', true), '')::uuid
+                )
+                WITH CHECK (
+                    company_id = NULLIF(current_setting('app.current_company_id', true), '')::uuid
+                )
+                """
+            )
+        )

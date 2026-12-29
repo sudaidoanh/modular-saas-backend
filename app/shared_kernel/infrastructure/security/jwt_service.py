@@ -1,0 +1,74 @@
+from __future__ import annotations
+
+import hashlib
+import hmac
+import secrets
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from uuid import UUID
+
+import jwt
+
+from app.shared_kernel.domain.constants import Role
+from app.shared_kernel.domain.exceptions import AuthenticationError
+from app.shared_kernel.domain.value_objects import AuthPrincipal, MembershipClaim
+from app.shared_kernel.infrastructure.config import get_settings
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 200_000)
+    return f"pbkdf2_sha256$200000${salt}${dk.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        scheme, iters_s, salt, hex_digest = stored_hash.split("$")
+        if scheme != "pbkdf2_sha256":
+            return False
+        dk = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), salt.encode("utf-8"), int(iters_s)
+        )
+        return hmac.compare_digest(dk.hex(), hex_digest)
+    except Exception:
+        return False
+
+
+def create_access_token(principal: AuthPrincipal) -> str:
+    settings = get_settings()
+    now = datetime.now(UTC)
+    payload: dict[str, Any] = {
+        "sub": str(principal.user_id),
+        "email": principal.email,
+        "full_name": principal.full_name,
+        "is_platform_admin": principal.is_platform_admin,
+        "memberships": {
+            slug: {"role": claim.role.value, "branch_id": claim.branch_id}
+            for slug, claim in principal.memberships.items()
+        },
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(minutes=settings.jwt_expire_minutes)).timestamp()),
+    }
+    return str(jwt.encode(payload, settings.jwt_secret, algorithm="HS256"))
+
+
+def decode_access_token(token: str) -> AuthPrincipal:
+    settings = get_settings()
+    try:
+        payload = jwt.decode(token, settings.jwt_secret, algorithms=["HS256"])
+        raw_memberships: dict[str, dict[str, Any]] = payload.get("memberships") or {}
+        return AuthPrincipal(
+            user_id=UUID(str(payload["sub"])),
+            email=str(payload["email"]),
+            full_name=str(payload["full_name"]),
+            is_platform_admin=bool(payload.get("is_platform_admin", False)),
+            memberships={
+                slug: MembershipClaim(
+                    role=Role(str(data["role"])),
+                    branch_id=str(data["branch_id"]) if data.get("branch_id") else None,
+                )
+                for slug, data in raw_memberships.items()
+            },
+        )
+    except Exception as exc:
+        raise AuthenticationError(f"Invalid or expired token: {exc}") from exc

@@ -1,0 +1,86 @@
+name: Backend CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  format-and-lint:
+    name: Format & Lint (Ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install Ruff
+        run: pip install "ruff>=0.9.0"
+      - name: Enforce code formatting (fails if unformatted)
+        run: ruff format --check .
+      - name: Enforce lint rules
+        run: ruff check .
+
+  typecheck:
+    name: Static Type Check (Mypy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+      - name: Run Mypy
+        run: mypy app
+
+  domain-tests:
+    name: Domain Tests (PostgreSQL 16 + FORCE RLS)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: msb_admin
+          POSTGRES_PASSWORD: msb_admin_dev_password
+          POSTGRES_DB: modular_saas
+        ports:
+          - 5439:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+      - name: Initialize restricted app_runtime role
+        run: |
+          python -c "
+          import psycopg
+          with psycopg.connect('postgresql://msb_admin:msb_admin_dev_password@127.0.0.1:5439/modular_saas', autocommit=True) as conn:
+              conn.execute(open('db/init-roles.sql').read())
+          "
+      - name: Run per-domain pytest suite
+        env:
+          ADMIN_DATABASE_URL: postgresql+psycopg://msb_admin:msb_admin_dev_password@127.0.0.1:5439/modular_saas
+          APP_DATABASE_URL: postgresql+psycopg://app_runtime:app_runtime_dev_password@127.0.0.1:5439/modular_saas
+          CLOUD_PROVIDER: local
+        run: pytest -v
+
+  docker-build:
+    name: Container Build (Dockerfile)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build production multi-stage Docker image
+        run: docker build -t modular-saas-backend:ci .

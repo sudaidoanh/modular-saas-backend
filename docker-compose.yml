@@ -1,0 +1,51 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: msb_postgres
+    ports:
+      - "5439:5432"
+    environment:
+      POSTGRES_USER: msb_admin
+      POSTGRES_PASSWORD: msb_admin_dev_password
+      POSTGRES_DB: modular_saas
+    volumes:
+      - msb_pgdata:/var/lib/postgresql/data
+      - ./db/init-roles.sql:/docker-entrypoint-initdb.d/01-init-roles.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U msb_admin -d modular_saas"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: msb_mailpit
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+    restart: unless-stopped
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: msb_api
+    ports:
+      - "8000:8000"
+    environment:
+      ADMIN_DATABASE_URL: postgresql+psycopg://msb_admin:msb_admin_dev_password@postgres:5432/modular_saas
+      APP_DATABASE_URL: postgresql+psycopg://app_runtime:app_runtime_dev_password@postgres:5432/modular_saas
+      SMTP_HOST: mailpit
+      SMTP_PORT: "1025"
+      MAILPIT_UI_URL: http://localhost:8025
+      CLOUD_PROVIDER: ${CLOUD_PROVIDER:-local}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+    restart: unless-stopped
+
+volumes:
+  msb_pgdata:
