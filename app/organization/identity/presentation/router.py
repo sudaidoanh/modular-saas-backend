@@ -259,7 +259,7 @@ class SqlAlchemyIdentityRepository:
                 existing = (
                     conn.execute(
                         text(
-                            "SELECT id, email, full_name "
+                            "SELECT id, email, full_name, is_platform_admin "
                             "FROM public.users WHERE lower(email) = lower(:email)"
                         ),
                         {"email": normalized_email},
@@ -269,6 +269,22 @@ class SqlAlchemyIdentityRepository:
                 )
                 if existing:
                     user_id = UUID(str(existing["id"]))
+                    membership_rows = (
+                        conn.execute(
+                            text(
+                                "SELECT company_id FROM public.company_memberships "
+                                "WHERE user_id = :uid"
+                            ),
+                            {"uid": user_id},
+                        )
+                        .mappings()
+                        .all()
+                    )
+                    member_company_ids = {UUID(str(r["company_id"])) for r in membership_rows}
+                    if ctx.company_id in member_company_ids:
+                        raise ConflictError("User is already a member of this company")
+                    if bool(existing["is_platform_admin"]) or member_company_ids:
+                        raise ConflictError("Email is already registered to an existing account")
                     stored_email = str(existing["email"])
                     stored_name = str(existing["full_name"])
                 else:
@@ -304,9 +320,7 @@ class SqlAlchemyIdentityRepository:
                     },
                 )
         except IntegrityError as exc:
-            raise ConflictError(
-                f"User '{normalized_email}' is already a member of company '{ctx.slug}'"
-            ) from exc
+            raise ConflictError("User is already a member of this company") from exc
 
         return self._serialize_member(
             user_id=user_id,

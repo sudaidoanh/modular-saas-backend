@@ -434,7 +434,11 @@ def test_commerce_crud_and_branch_scope_enforcement(client: TestClient) -> None:
             client.delete(f"/api/admin/team/{seller_user_id}", headers=owner_headers)
         _cleanup_user_by_email(seller_email)
         if temp_branch_id:
-            client.delete(f"/api/admin/branches/{temp_branch_id}", headers=owner_headers)
+            with company_session(ctx) as conn:
+                conn.execute(
+                    text("DELETE FROM branches WHERE id = :id"),
+                    {"id": UUID(temp_branch_id)},
+                )
 
 
 def test_accounting_branch_scope_and_trial_balance_filtering(client: TestClient) -> None:
@@ -589,4 +593,8 @@ def test_accounting_branch_scope_and_trial_balance_filtering(client: TestClient)
             client.delete(f"/api/admin/team/{acct_user_id}", headers=owner_headers)
         _cleanup_user_by_email(acct_email)
         if temp_branch_id:
-            client.delete(f"/api/admin/branches/{temp_branch_id}", headers=owner_headers)
+            with company_session(ctx) as conn:
+                conn.execute(
+                    text("DELETE FROM branches WHERE id = :id"),
+                    {"id": UUID(temp_branch_id)},
+                )

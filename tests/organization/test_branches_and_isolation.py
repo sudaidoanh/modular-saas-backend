@@ -1,12 +1,28 @@
 from __future__ import annotations
 
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
-from app.shared_kernel.infrastructure.db.session import control_session
+from app.organization.branches.presentation.router import SqlAlchemyBranchRepository
+from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
+from app.shared_kernel.infrastructure.db.session import company_session, control_session
 from tests.conftest import login_as
+
+
+def _hard_delete_kuro_branches(branch_ids: list[str]) -> None:
+    ctx = SqlAlchemyCompanyRepository().get_active_company_by_slug("kuro-group")
+    with company_session(ctx) as conn:
+        for bid in branch_ids:
+            conn.execute(text("DELETE FROM branches WHERE id = :id"), {"id": UUID(bid)})
+        conn.execute(
+            text(
+                "DELETE FROM branches "
+                "WHERE code LIKE 'TMP-%' OR code LIKE 'BRA-%' OR code LIKE 'BRB-%' "
+                "OR code LIKE 'BRC-%'"
+            )
+        )
 
 
 def test_k8s_probes_branches_and_three_layer_company_isolation(client: TestClient) -> None:
@@ -24,16 +40,20 @@ def test_k8s_probes_branches_and_three_layer_company_isolation(client: TestClien
         json={"code": code, "name": "Da Nang Flagship", "city": "Da Nang", "manager_name": "An"},
     )
     assert created.status_code == 201, created.text
+    created_branch_id = created.json()["id"]
 
-    # Verify live 3-layer PostgreSQL isolation proof across all 15 company tables
-    proof = client.get("/api/admin/isolation-proof", headers=headers).json()
-    assert proof["layer_1_schema"]["passed"] is True
-    assert proof["layer_1_schema"]["schema_name"] == "company_kuro_group"
-    assert proof["layer_2_db_role"]["passed"] is True
-    assert proof["layer_2_db_role"]["rolbypassrls"] is False
-    assert proof["layer_3_force_rls"]["passed"] is True
-    assert proof["layer_3_force_rls"]["spoofed_company_visible_branches"] == 0
-    assert proof["layer_3_force_rls"]["cross_company_write_blocked"] is True
+    try:
+        # Verify live 3-layer PostgreSQL isolation proof across all 15 company tables
+        proof = client.get("/api/admin/isolation-proof", headers=headers).json()
+        assert proof["layer_1_schema"]["passed"] is True
+        assert proof["layer_1_schema"]["schema_name"] == "company_kuro_group"
+        assert proof["layer_2_db_role"]["passed"] is True
+        assert proof["layer_2_db_role"]["rolbypassrls"] is False
+        assert proof["layer_3_force_rls"]["passed"] is True
+        assert proof["layer_3_force_rls"]["spoofed_company_visible_branches"] == 0
+        assert proof["layer_3_force_rls"]["cross_company_write_blocked"] is True
+    finally:
+        _hard_delete_kuro_branches([created_branch_id])
 
 
 def test_branch_edit_and_safe_archive_guards(client: TestClient) -> None:
@@ -171,8 +191,30 @@ def test_branch_edit_and_safe_archive_guards(client: TestClient) -> None:
         )
         assert hq_deactivate.status_code == 422, hq_deactivate.text
     finally:
-        # Best-effort cleanup in case test failed before archiving
-        client.delete(f"/api/admin/branches/{branch_id}", headers=owner_headers)
+        _hard_delete_kuro_branches([branch_id])
+
+
+def test_get_default_branch_id_ignores_inactive_branches(client: TestClient) -> None:
+    ctx = SqlAlchemyCompanyRepository().get_active_company_by_slug("kuro-group")
+    inactive_branch_id = uuid4()
+    inactive_code = f"TMP-{str(uuid4())[:4].upper()}"
+
+    with company_session(ctx) as conn:
+        conn.execute(
+            text(
+                "INSERT INTO branches "
+                "(id, company_id, code, name, is_headquarters, is_active, created_at) "
+                "VALUES (:id, :cid, :code, 'Archived Old HQ', TRUE, FALSE, "
+                "'2000-01-01T00:00:00+00:00')"
+            ),
+            {"id": inactive_branch_id, "cid": ctx.company_id, "code": inactive_code},
+        )
+
+    try:
+        default_id = SqlAlchemyBranchRepository().get_default_branch_id(ctx)
+        assert default_id != inactive_branch_id
+    finally:
+        _hard_delete_kuro_branches([str(inactive_branch_id)])
 
 
 def test_branch_manager_scope_enforcement_on_branch_crud(client: TestClient) -> None:
@@ -274,5 +316,4 @@ def test_branch_manager_scope_enforcement_on_branch_crud(client: TestClient) -> 
                 text("DELETE FROM public.users WHERE lower(email) = lower(:email)"),
                 {"email": manager_email},
             )
-        client.delete(f"/api/admin/branches/{branch_a_id}", headers=owner_headers)
-        client.delete(f"/api/admin/branches/{branch_b_id}", headers=owner_headers)
+        _hard_delete_kuro_branches([branch_a_id, branch_b_id])

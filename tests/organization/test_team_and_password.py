@@ -129,6 +129,16 @@ def test_team_invite_list_password_change_update_guards_and_revoke(client: TestC
         assert login_data["user"]["memberships"]["kuro-group"]["branch_id"] == hq_branch_id
         invited_token = login_data["access_token"]
         invited_auth = {"Authorization": f"Bearer {invited_token}"}
+        invited_company_headers = {
+            "Authorization": f"Bearer {invited_token}",
+            "X-Company-Slug": "kuro-group",
+        }
+
+        # Before revocation, invited_token accesses dashboard & orders
+        assert (
+            client.get("/api/admin/dashboard", headers=invited_company_headers).status_code == 200
+        )
+        assert client.get("/api/admin/orders", headers=invited_company_headers).status_code == 200
 
         # 2. Change password: wrong current password -> 401
         wrong_pw = client.post(
@@ -183,6 +193,12 @@ def test_team_invite_list_password_change_update_guards_and_revoke(client: TestC
         assert cleared.json()["branch_id"] is None
         assert cleared.json()["branch_name"] is None
 
+        # Live scope & role refresh on ALREADY-ISSUED invited_token (without re-login)
+        live_me = client.get("/api/auth/me", headers=invited_auth)
+        assert live_me.status_code == 200, live_me.text
+        assert live_me.json()["memberships"]["kuro-group"]["role"] == "branch_manager"
+        assert live_me.json()["memberships"]["kuro-group"]["branch_id"] is None
+
         # Unknown member PATCH / DELETE -> 404
         missing_uid = str(uuid4())
         assert (
@@ -213,6 +229,12 @@ def test_team_invite_list_password_change_update_guards_and_revoke(client: TestC
         revoked = client.delete(f"/api/admin/team/{invited_user_id}", headers=owner_headers)
         assert revoked.status_code == 204, revoked.text
 
+        # Instant JWT revocation: reusing already-issued invited_token IMMEDIATELY gets 403
+        assert (
+            client.get("/api/admin/dashboard", headers=invited_company_headers).status_code == 403
+        )
+        assert client.get("/api/admin/orders", headers=invited_company_headers).status_code == 403
+
         # Membership removed from team list and login claims
         after_team = client.get("/api/admin/team", headers=owner_headers)
         assert after_team.status_code == 200
@@ -224,6 +246,10 @@ def test_team_invite_list_password_change_update_guards_and_revoke(client: TestC
         )
         assert post_revoke_login.status_code == 200
         assert "kuro-group" not in post_revoke_login.json()["user"]["memberships"]
+
+        # Deleted user account -> already-issued JWT immediately gets 401
+        _cleanup_user_by_email(unique_email)
+        assert client.get("/api/auth/me", headers=invited_auth).status_code == 401
     finally:
         _cleanup_user_by_email(unique_email)
 
@@ -344,3 +370,73 @@ def test_team_welcome_email_branch_reassignment_and_edge_validations(client: Tes
     finally:
         app.dependency_overrides.pop(get_mail_adapter, None)
         _cleanup_user_by_email(unique_email)
+
+
+def test_invite_blocks_cross_tenant_and_platform_admin_linking(client: TestClient) -> None:
+    owner_token = login_as(client, "owner@kuro.dev")
+    owner_headers = {"Authorization": f"Bearer {owner_token}", "X-Company-Slug": "kuro-group"}
+
+    try:
+        # 1. Existing member of this same company -> 409 with company-specific message
+        same_company = client.post(
+            "/api/admin/team",
+            headers=owner_headers,
+            json={
+                "email": "seller@kuro.dev",
+                "full_name": "Duplicate Attempt",
+                "password": "SomePassword123!",
+                "role": "seller",
+            },
+        )
+        assert same_company.status_code == 409, same_company.text
+        assert same_company.json()["detail"] == "User is already a member of this company"
+
+        # 2. Foreign company user (owner@volt.dev) -> 409, no silent linking, no full_name leak
+        foreign_resp = client.post(
+            "/api/admin/team",
+            headers=owner_headers,
+            json={
+                "email": "owner@volt.dev",
+                "full_name": "Attempted Link",
+                "password": "SomePassword123!",
+                "role": "seller",
+            },
+        )
+        assert foreign_resp.status_code == 409, foreign_resp.text
+        assert foreign_resp.json()["detail"] == "Email is already registered to an existing account"
+        assert "Khoa Vo" not in foreign_resp.text
+
+        # 3. Platform admin (platform@nexus.dev) -> 409, no silent linking, no full_name leak
+        platform_resp = client.post(
+            "/api/admin/team",
+            headers=owner_headers,
+            json={
+                "email": "platform@nexus.dev",
+                "full_name": "Attempted Admin Link",
+                "password": "SomePassword123!",
+                "role": "seller",
+            },
+        )
+        assert platform_resp.status_code == 409, platform_resp.text
+        assert (
+            platform_resp.json()["detail"] == "Email is already registered to an existing account"
+        )
+        assert "Doanh Su" not in platform_resp.text
+
+        # Confirm neither foreign user nor platform admin was added to kuro-group team
+        team_emails = {
+            m["email"] for m in client.get("/api/admin/team", headers=owner_headers).json()
+        }
+        assert "owner@volt.dev" not in team_emails
+        assert "platform@nexus.dev" not in team_emails
+    finally:
+        with control_session() as conn:
+            conn.execute(
+                text(
+                    "DELETE FROM public.company_memberships m "
+                    "USING public.users u, public.companies c "
+                    "WHERE m.user_id = u.id AND m.company_id = c.id "
+                    "AND c.slug = 'kuro-group' "
+                    "AND lower(u.email) IN ('owner@volt.dev', 'platform@nexus.dev')"
+                )
+            )

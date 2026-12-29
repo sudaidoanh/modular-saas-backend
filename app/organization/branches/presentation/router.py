@@ -221,7 +221,9 @@ class SqlAlchemyBranchRepository:
         with company_session(ctx) as conn:
             row = conn.execute(
                 text(
-                    "SELECT id FROM branches ORDER BY is_headquarters DESC, created_at ASC LIMIT 1"
+                    "SELECT id FROM branches "
+                    "WHERE is_active = TRUE "
+                    "ORDER BY is_headquarters DESC, created_at ASC LIMIT 1"
                 )
             ).first()
             if not row:
