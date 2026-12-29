@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import Connection, RowMapping, text
 from sqlalchemy.exc import IntegrityError
@@ -18,6 +18,7 @@ from app.shared_kernel.domain.exceptions import (
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.db.session import company_session
 from app.shared_kernel.presentation.dependencies import (
+    enforce_branch_scope,
     get_company_context,
     require_company_permission,
 )
@@ -41,9 +42,9 @@ class BranchCreateRequest(BaseModel):
 
 class BranchUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=2, max_length=120)
-    city: str | None = None
+    city: str | None = Field(default=None, max_length=80)
     address: str | None = None
-    manager_name: str | None = None
+    manager_name: str | None = Field(default=None, max_length=120)
     is_active: bool | None = None
 
 
@@ -240,8 +241,13 @@ def list_branches(
 def create_branch(
     body: BranchCreateRequest,
     ctx: CompanyContext = Depends(get_company_context),
-    _principal: AuthPrincipal = Depends(require_company_permission(Permission.BRANCHES_MANAGE)),
+    principal: AuthPrincipal = Depends(require_company_permission(Permission.BRANCHES_MANAGE)),
 ) -> dict[str, Any]:
+    if principal.branch_scope_for(ctx.slug) is not None:
+        raise HTTPException(
+            status_code=403,
+            detail="Branch-scoped users cannot create new company branches",
+        )
     try:
         return SqlAlchemyBranchRepository().create_branch(ctx, body.model_dump())
     except DomainError as exc:
@@ -253,8 +259,9 @@ def update_branch(
     branch_id: UUID,
     body: BranchUpdateRequest,
     ctx: CompanyContext = Depends(get_company_context),
-    _principal: AuthPrincipal = Depends(require_company_permission(Permission.BRANCHES_MANAGE)),
+    principal: AuthPrincipal = Depends(require_company_permission(Permission.BRANCHES_MANAGE)),
 ) -> dict[str, Any]:
+    enforce_branch_scope(principal, ctx.slug, str(branch_id))
     try:
         return SqlAlchemyBranchRepository().update_branch(
             ctx, branch_id, body.model_dump(exclude_unset=True)
@@ -267,8 +274,9 @@ def update_branch(
 def archive_branch(
     branch_id: UUID,
     ctx: CompanyContext = Depends(get_company_context),
-    _principal: AuthPrincipal = Depends(require_company_permission(Permission.BRANCHES_MANAGE)),
+    principal: AuthPrincipal = Depends(require_company_permission(Permission.BRANCHES_MANAGE)),
 ) -> dict[str, Any]:
+    enforce_branch_scope(principal, ctx.slug, str(branch_id))
     try:
         return SqlAlchemyBranchRepository().archive_branch(ctx, branch_id)
     except DomainError as exc:

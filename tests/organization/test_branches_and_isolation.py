@@ -3,7 +3,9 @@ from __future__ import annotations
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
+from sqlalchemy import text
 
+from app.shared_kernel.infrastructure.db.session import control_session
 from tests.conftest import login_as
 
 
@@ -171,3 +173,106 @@ def test_branch_edit_and_safe_archive_guards(client: TestClient) -> None:
     finally:
         # Best-effort cleanup in case test failed before archiving
         client.delete(f"/api/admin/branches/{branch_id}", headers=owner_headers)
+
+
+def test_branch_manager_scope_enforcement_on_branch_crud(client: TestClient) -> None:
+    owner_token = login_as(client, "owner@kuro.dev")
+    owner_headers = {"Authorization": f"Bearer {owner_token}", "X-Company-Slug": "kuro-group"}
+
+    branch_a_resp = client.post(
+        "/api/admin/branches",
+        headers=owner_headers,
+        json={"code": f"BRA-{str(uuid4())[:4].upper()}", "name": "Scoped Branch A"},
+    )
+    assert branch_a_resp.status_code == 201, branch_a_resp.text
+    branch_a_id = branch_a_resp.json()["id"]
+
+    branch_b_resp = client.post(
+        "/api/admin/branches",
+        headers=owner_headers,
+        json={"code": f"BRB-{str(uuid4())[:4].upper()}", "name": "Other Branch B"},
+    )
+    assert branch_b_resp.status_code == 201, branch_b_resp.text
+    branch_b_id = branch_b_resp.json()["id"]
+
+    manager_email = f"branch-mgr-{uuid4().hex[:8]}@kuro.dev"
+    manager_password = "TempManager123!"
+    manager_user_id: str | None = None
+
+    try:
+        invited = client.post(
+            "/api/admin/team",
+            headers=owner_headers,
+            json={
+                "email": manager_email,
+                "full_name": "Scoped Branch Manager",
+                "password": manager_password,
+                "role": "branch_manager",
+                "branch_id": branch_a_id,
+            },
+        )
+        assert invited.status_code == 201, invited.text
+        manager_user_id = invited.json()["user_id"]
+
+        mgr_token = login_as(client, manager_email, manager_password)
+        mgr_headers = {"Authorization": f"Bearer {mgr_token}", "X-Company-Slug": "kuro-group"}
+
+        # Branch-scoped user cannot create new company branches
+        create_attempt = client.post(
+            "/api/admin/branches",
+            headers=mgr_headers,
+            json={"code": f"BRC-{str(uuid4())[:4].upper()}", "name": "Forbidden Branch C"},
+        )
+        assert create_attempt.status_code == 403, create_attempt.text
+
+        # Branch-scoped user cannot edit or archive a different branch (Branch B)
+        patch_other = client.patch(
+            f"/api/admin/branches/{branch_b_id}",
+            headers=mgr_headers,
+            json={"name": "Hijacked Branch B"},
+        )
+        assert patch_other.status_code == 403, patch_other.text
+
+        delete_other = client.delete(
+            f"/api/admin/branches/{branch_b_id}",
+            headers=mgr_headers,
+        )
+        assert delete_other.status_code == 403, delete_other.text
+
+        # Branch-scoped user CAN edit their own assigned Branch A
+        patch_own = client.patch(
+            f"/api/admin/branches/{branch_a_id}",
+            headers=mgr_headers,
+            json={"city": "Can Tho", "manager_name": "Scoped Manager"},
+        )
+        assert patch_own.status_code == 200, patch_own.text
+        assert patch_own.json()["city"] == "Can Tho"
+        assert patch_own.json()["manager_name"] == "Scoped Manager"
+
+        # Validation: city max_length=80, manager_name max_length=120
+        assert (
+            client.patch(
+                f"/api/admin/branches/{branch_a_id}",
+                headers=mgr_headers,
+                json={"city": "C" * 81},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.patch(
+                f"/api/admin/branches/{branch_a_id}",
+                headers=mgr_headers,
+                json={"manager_name": "M" * 121},
+            ).status_code
+            == 422
+        )
+    finally:
+        if manager_user_id:
+            client.delete(f"/api/admin/team/{manager_user_id}", headers=owner_headers)
+        with control_session() as conn:
+            conn.execute(
+                text("DELETE FROM public.users WHERE lower(email) = lower(:email)"),
+                {"email": manager_email},
+            )
+        client.delete(f"/api/admin/branches/{branch_a_id}", headers=owner_headers)
+        client.delete(f"/api/admin/branches/{branch_b_id}", headers=owner_headers)
