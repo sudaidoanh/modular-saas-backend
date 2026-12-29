@@ -160,3 +160,24 @@ class SqlAlchemyCompanyRepository:
                 },
             )
         return plan
+
+    def update_company_status(self, company_id: UUID, status: str) -> dict[str, Any]:
+        if status not in {"active", "suspended"}:
+            raise ValidationError(
+                f"Invalid company status '{status}': expected 'active' or 'suspended'"
+            )
+        with control_session() as conn:
+            row = (
+                conn.execute(
+                    text(
+                        "UPDATE public.companies SET status = :st WHERE id = :id "
+                        "RETURNING id, slug, name, industry, schema_name, owner_email, status"
+                    ),
+                    {"st": status, "id": company_id},
+                )
+                .mappings()
+                .first()
+            )
+            if not row:
+                raise NotFoundError(f"Company '{company_id}' not found")
+            return {**dict(row), "id": str(row["id"])}

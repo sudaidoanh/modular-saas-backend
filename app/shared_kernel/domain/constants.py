@@ -57,6 +57,7 @@ class Permission(StrEnum):
     PLATFORM_MANAGE = "platform:manage"
     COMPANY_BILLING = "company:billing"
     BRANCHES_MANAGE = "branches:manage"
+    TEAM_MANAGE = "team:manage"
     DASHBOARD_VIEW = "dashboard:view"
     CATALOG_READ = "catalog:read"
     CATALOG_WRITE = "catalog:write"

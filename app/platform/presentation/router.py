@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Request
@@ -44,6 +44,16 @@ class ProvisionCompanyRequest(BaseModel):
 
 class MonthlyCloseRequest(BaseModel):
     billing_month: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}$")
+
+
+class CompanyStatusUpdateRequest(BaseModel):
+    status: Literal["active", "suspended"]
+
+
+class PlanUpdateRequest(BaseModel):
+    monthly_price_cents: int | None = Field(default=None, ge=0)
+    max_branches: int | None = Field(default=None, ge=1)
+    description: str | None = None
 
 
 class UnifiedPaymentSimulateRequest(BaseModel):
@@ -103,6 +113,32 @@ def provision_company(
             "plan_code": ctx.plan_code,
             "enabled_modules": sorted(m.value for m in ctx.enabled_modules),
         }
+    except DomainError as exc:
+        raise_http_from_domain(exc)
+
+
+@router.patch("/api/platform/companies/{company_id}/status")
+def update_company_status(
+    company_id: UUID,
+    body: CompanyStatusUpdateRequest,
+    _admin: AuthPrincipal = Depends(require_platform_admin),
+) -> dict[str, Any]:
+    try:
+        return SqlAlchemyCompanyRepository().update_company_status(company_id, body.status)
+    except DomainError as exc:
+        raise_http_from_domain(exc)
+
+
+@router.patch("/api/platform/plans/{plan_code}")
+def update_plan(
+    plan_code: str,
+    body: PlanUpdateRequest,
+    _admin: AuthPrincipal = Depends(require_platform_admin),
+) -> dict[str, Any]:
+    try:
+        return SqlAlchemyPlanRepository().update_plan(
+            plan_code, body.model_dump(exclude_unset=True)
+        )
     except DomainError as exc:
         raise_http_from_domain(exc)
 

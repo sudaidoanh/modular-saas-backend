@@ -113,6 +113,27 @@ def require_module_enabled(module: ModuleKey) -> Callable[..., CompanyContext]:
     return _checker
 
 
+def enforce_branch_scope(
+    principal: AuthPrincipal,
+    company_slug: str,
+    target_branch_id: str | None,
+) -> str | None:
+    scope = principal.branch_scope_for(company_slug)
+    if scope is None:
+        return target_branch_id
+    if target_branch_id is None:
+        return scope
+    if str(target_branch_id) != str(scope):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Forbidden: user is scoped to branch '{scope}' and "
+                f"cannot access branch '{target_branch_id}'"
+            ),
+        )
+    return scope
+
+
 def get_cloud_services() -> CloudServices:
     return build_cloud_services()
 

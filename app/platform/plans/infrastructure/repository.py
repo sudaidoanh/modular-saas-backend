@@ -6,6 +6,7 @@ from typing import Any
 from sqlalchemy import text
 
 from app.shared_kernel.domain.constants import ModuleKey, PlanCode
+from app.shared_kernel.domain.exceptions import NotFoundError, ValidationError
 from app.shared_kernel.infrastructure.db.session import admin_transaction, control_session
 
 DEFAULT_PLANS: tuple[dict[str, Any], ...] = (
@@ -105,3 +106,56 @@ class SqlAlchemyPlanRepository:
                 .first()
             )
             return dict(row) if row else None
+
+    def update_plan(self, plan_code: str, data: dict[str, Any]) -> dict[str, Any]:
+        set_clauses: list[str] = []
+        params: dict[str, Any] = {"code": plan_code}
+
+        if "monthly_price_cents" in data and data["monthly_price_cents"] is not None:
+            price = data["monthly_price_cents"]
+            if isinstance(price, bool) or not isinstance(price, int) or price < 0:
+                raise ValidationError("monthly_price_cents must be an integer >= 0")
+            set_clauses.append("monthly_price_cents = :monthly_price_cents")
+            params["monthly_price_cents"] = price
+
+        if "max_branches" in data and data["max_branches"] is not None:
+            max_branches = data["max_branches"]
+            if (
+                isinstance(max_branches, bool)
+                or not isinstance(max_branches, int)
+                or max_branches < 1
+            ):
+                raise ValidationError("max_branches must be an integer >= 1")
+            set_clauses.append("max_branches = :max_branches")
+            params["max_branches"] = max_branches
+
+        if "description" in data and data["description"] is not None:
+            description = data["description"]
+            if not isinstance(description, str) or not description.strip():
+                raise ValidationError("description must be a non-empty string")
+            set_clauses.append("description = :description")
+            params["description"] = description.strip()
+
+        if not set_clauses:
+            existing = self.get_plan(plan_code)
+            if not existing:
+                raise NotFoundError(f"Plan '{plan_code}' not found")
+            return existing
+
+        with control_session() as conn:
+            row = (
+                conn.execute(
+                    text(
+                        f"UPDATE public.plans SET {', '.join(set_clauses)} "
+                        "WHERE code = :code "
+                        "RETURNING code, name, monthly_price_cents, commission_rate_bps, "
+                        "max_branches, included_modules, description"
+                    ),
+                    params,
+                )
+                .mappings()
+                .first()
+            )
+            if not row:
+                raise NotFoundError(f"Plan '{plan_code}' not found")
+            return dict(row)
