@@ -3,9 +3,9 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import text
+from sqlalchemy import Connection, text
 from sqlalchemy.exc import IntegrityError
 
 from app.organization.branches.presentation.router import SqlAlchemyBranchRepository
@@ -25,12 +25,37 @@ from app.shared_kernel.domain.exceptions import (
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.db.session import company_session
 from app.shared_kernel.presentation.dependencies import (
+    enforce_branch_scope,
     require_company_permission,
     require_module_enabled,
 )
 from app.shared_kernel.presentation.exception_handlers import raise_http_from_domain
 
 router = APIRouter(tags=["commerce"])
+
+
+def _parse_uuid(value: str, field_name: str) -> UUID:
+    try:
+        return UUID(value)
+    except ValueError as exc:
+        raise ValidationError(f"Invalid {field_name}: '{value}'") from exc
+
+
+def _assert_product_branch_mutable(
+    principal: AuthPrincipal,
+    company_slug: str,
+    product_branch_id: str | None,
+) -> None:
+    scope = principal.branch_scope_for(company_slug)
+    if scope is not None and product_branch_id is None:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Forbidden: user is scoped to branch '{scope}' and "
+                "cannot modify company-wide products"
+            ),
+        )
+    enforce_branch_scope(principal, company_slug, product_branch_id)
 
 
 class CategoryCreateRequest(BaseModel):
@@ -42,6 +67,14 @@ class CategoryCreateRequest(BaseModel):
     is_visible: bool = True
 
 
+class CategoryUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=2, max_length=120)
+    slug: str | None = Field(default=None, min_length=2, max_length=80)
+    description: str | None = None
+    sort_order: int | None = None
+    is_visible: bool | None = None
+
+
 class ProductCreateRequest(BaseModel):
     sku: str = Field(..., min_length=2, max_length=64)
     name: str = Field(..., min_length=2, max_length=160)
@@ -50,6 +83,16 @@ class ProductCreateRequest(BaseModel):
     category_id: str | None = None
     price_cents: int = Field(..., ge=0)
     stock_qty: int = Field(default=10, ge=0)
+
+
+class ProductUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=2, max_length=160)
+    description: str | None = None
+    branch_id: str | None = None
+    category_id: str | None = None
+    price_cents: int | None = Field(default=None, ge=0)
+    stock_qty: int | None = Field(default=None, ge=0)
+    is_active: bool | None = None
 
 
 class OrderItemInput(BaseModel):
@@ -109,11 +152,106 @@ class SqlAlchemyCommerceRepository:
             raise ConflictError(f"Category slug '{data['slug']}' already exists") from exc
         return {**data, "id": str(cid)}
 
+    def update_category(
+        self, ctx: CompanyContext, category_id: UUID, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        try:
+            with company_session(ctx) as conn:
+                existing = (
+                    conn.execute(
+                        text(
+                            "SELECT id, name, slug, description, icon, sort_order, is_visible "
+                            "FROM categories WHERE id = :cat_id"
+                        ),
+                        {"cat_id": category_id},
+                    )
+                    .mappings()
+                    .first()
+                )
+                if not existing:
+                    raise NotFoundError("Category not found")
+
+                set_clauses: list[str] = []
+                params: dict[str, Any] = {"cat_id": category_id}
+
+                if data.get("name") is not None:
+                    clean_name = str(data["name"]).strip()
+                    if len(clean_name) < 2:
+                        raise ValidationError("Category name must be at least 2 characters")
+                    set_clauses.append("name = :name_val")
+                    params["name_val"] = clean_name
+
+                if data.get("slug") is not None:
+                    clean_slug = str(data["slug"]).strip().lower()
+                    if len(clean_slug) < 2:
+                        raise ValidationError("Category slug must be at least 2 characters")
+                    set_clauses.append("slug = :slug_val")
+                    params["slug_val"] = clean_slug
+
+                if data.get("description") is not None:
+                    set_clauses.append("description = :desc_val")
+                    params["desc_val"] = str(data["description"])
+
+                if data.get("sort_order") is not None:
+                    set_clauses.append("sort_order = :sort_val")
+                    params["sort_val"] = int(data["sort_order"])
+
+                if data.get("is_visible") is not None:
+                    set_clauses.append("is_visible = :vis_val")
+                    params["vis_val"] = bool(data["is_visible"])
+
+                if not set_clauses:
+                    return {**dict(existing), "id": str(existing["id"])}
+
+                updated = (
+                    conn.execute(
+                        text(
+                            f"UPDATE categories SET {', '.join(set_clauses)} "
+                            "WHERE id = :cat_id "
+                            "RETURNING id, name, slug, description, icon, sort_order, is_visible"
+                        ),
+                        params,
+                    )
+                    .mappings()
+                    .one()
+                )
+                return {**dict(updated), "id": str(updated["id"])}
+        except IntegrityError as exc:
+            raise ConflictError(f"Category slug '{data.get('slug')}' already exists") from exc
+
     def delete_category(self, ctx: CompanyContext, category_id: UUID) -> None:
         with company_session(ctx) as conn:
             res = conn.execute(text("DELETE FROM categories WHERE id = :id"), {"id": category_id})
             if res.rowcount == 0:
                 raise NotFoundError("Category not found")
+
+    @staticmethod
+    def _fetch_product_by_id(conn: Connection, product_id: UUID) -> dict[str, Any]:
+        row = (
+            conn.execute(
+                text(
+                    "SELECT p.id, p.branch_id, b.name AS branch_name, p.category_id, "
+                    "c.name AS category_name, c.slug AS category_slug, p.sku, p.name, "
+                    "p.description, p.price_cents, p.currency, p.stock_qty, p.image_url, "
+                    "p.is_active "
+                    "FROM products p "
+                    "LEFT JOIN categories c ON c.id = p.category_id "
+                    "LEFT JOIN branches b ON b.id = p.branch_id "
+                    "WHERE p.id = :prod_id"
+                ),
+                {"prod_id": product_id},
+            )
+            .mappings()
+            .first()
+        )
+        if not row:
+            raise NotFoundError("Product not found")
+        return {
+            **dict(row),
+            "id": str(row["id"]),
+            "branch_id": str(row["branch_id"]) if row["branch_id"] else None,
+            "category_id": str(row["category_id"]) if row["category_id"] else None,
+        }
 
     def list_products(
         self,
@@ -135,7 +273,7 @@ class SqlAlchemyCommerceRepository:
             params["cslug"] = category_slug
         if branch_id:
             query += "AND (p.branch_id = :bid OR p.branch_id IS NULL) "
-            params["bid"] = UUID(branch_id)
+            params["bid"] = _parse_uuid(branch_id, "branch_id")
         query += "ORDER BY p.created_at DESC"
         with company_session(ctx) as conn:
             rows = conn.execute(text(query), params).mappings().all()
@@ -149,10 +287,30 @@ class SqlAlchemyCommerceRepository:
                 for r in rows
             ]
 
+    def get_product_branch_id(self, ctx: CompanyContext, product_id: UUID) -> str | None:
+        with company_session(ctx) as conn:
+            row = (
+                conn.execute(
+                    text("SELECT branch_id FROM products WHERE id = :prod_id"),
+                    {"prod_id": product_id},
+                )
+                .mappings()
+                .first()
+            )
+            if not row:
+                raise NotFoundError("Product not found")
+            return str(row["branch_id"]) if row["branch_id"] is not None else None
+
     def create_product(self, ctx: CompanyContext, data: dict[str, Any]) -> dict[str, Any]:
         pid = uuid4()
-        cat_id = UUID(str(data["category_id"])) if data.get("category_id") else None
-        branch_id = UUID(str(data["branch_id"])) if data.get("branch_id") else None
+        cat_id = (
+            _parse_uuid(str(data["category_id"]), "category_id")
+            if data.get("category_id")
+            else None
+        )
+        branch_id = (
+            _parse_uuid(str(data["branch_id"]), "branch_id") if data.get("branch_id") else None
+        )
         try:
             with company_session(ctx) as conn:
                 conn.execute(
@@ -176,6 +334,77 @@ class SqlAlchemyCommerceRepository:
         except IntegrityError as exc:
             raise ConflictError(f"SKU '{data['sku']}' already exists") from exc
         return {**data, "id": str(pid)}
+
+    def update_product(
+        self, ctx: CompanyContext, product_id: UUID, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        try:
+            with company_session(ctx) as conn:
+                exists = conn.execute(
+                    text("SELECT 1 FROM products WHERE id = :prod_id"),
+                    {"prod_id": product_id},
+                ).first()
+                if not exists:
+                    raise NotFoundError("Product not found")
+
+                set_clauses: list[str] = []
+                params: dict[str, Any] = {"prod_id": product_id}
+
+                if data.get("name") is not None:
+                    clean_name = str(data["name"]).strip()
+                    if len(clean_name) < 2:
+                        raise ValidationError("Product name must be at least 2 characters")
+                    set_clauses.append("name = :name_val")
+                    params["name_val"] = clean_name
+
+                if data.get("description") is not None:
+                    set_clauses.append("description = :desc_val")
+                    params["desc_val"] = str(data["description"])
+
+                if "branch_id" in data:
+                    branch_val = (
+                        _parse_uuid(str(data["branch_id"]), "branch_id")
+                        if data["branch_id"] is not None
+                        else None
+                    )
+                    set_clauses.append("branch_id = :branch_id_val")
+                    params["branch_id_val"] = branch_val
+
+                if "category_id" in data:
+                    cat_val = (
+                        _parse_uuid(str(data["category_id"]), "category_id")
+                        if data["category_id"] is not None
+                        else None
+                    )
+                    set_clauses.append("category_id = :category_id_val")
+                    params["category_id_val"] = cat_val
+
+                if data.get("price_cents") is not None:
+                    price = int(data["price_cents"])
+                    if price < 0:
+                        raise ValidationError("price_cents must be >= 0")
+                    set_clauses.append("price_cents = :price_val")
+                    params["price_val"] = price
+
+                if data.get("stock_qty") is not None:
+                    stock = int(data["stock_qty"])
+                    if stock < 0:
+                        raise ValidationError("stock_qty must be >= 0")
+                    set_clauses.append("stock_qty = :stock_val")
+                    params["stock_val"] = stock
+
+                if data.get("is_active") is not None:
+                    set_clauses.append("is_active = :active_val")
+                    params["active_val"] = bool(data["is_active"])
+
+                if set_clauses:
+                    conn.execute(
+                        text(f"UPDATE products SET {', '.join(set_clauses)} WHERE id = :prod_id"),
+                        params,
+                    )
+                return self._fetch_product_by_id(conn, product_id)
+        except IntegrityError as exc:
+            raise ValidationError("Invalid branch_id or category_id reference") from exc
 
     def delete_product(self, ctx: CompanyContext, product_id: UUID) -> None:
         with company_session(ctx) as conn:
@@ -300,7 +529,7 @@ class SqlAlchemyCommerceRepository:
         params: dict[str, Any] = {}
         if branch_id:
             query += "WHERE o.branch_id = :bid "
-            params["bid"] = UUID(branch_id)
+            params["bid"] = _parse_uuid(branch_id, "branch_id")
         query += "ORDER BY o.created_at DESC"
         with company_session(ctx) as conn:
             rows = conn.execute(text(query), params).mappings().all()
@@ -313,6 +542,20 @@ class SqlAlchemyCommerceRepository:
                 }
                 for r in rows
             ]
+
+    def get_order_branch_id(self, ctx: CompanyContext, order_id: UUID) -> str:
+        with company_session(ctx) as conn:
+            row = (
+                conn.execute(
+                    text("SELECT branch_id FROM orders WHERE id = :oid"),
+                    {"oid": order_id},
+                )
+                .mappings()
+                .first()
+            )
+            if not row:
+                raise NotFoundError("Order not found")
+            return str(row["branch_id"])
 
     def update_order_status(
         self, ctx: CompanyContext, order_id: UUID, status: str, notes: str | None = None
@@ -374,6 +617,21 @@ def create_category(
         raise_http_from_domain(exc)
 
 
+@router.patch("/api/admin/categories/{category_id}")
+def update_category(
+    category_id: UUID,
+    body: CategoryUpdateRequest,
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
+    _principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_WRITE)),
+) -> dict[str, Any]:
+    try:
+        return SqlAlchemyCommerceRepository().update_category(
+            ctx, category_id, body.model_dump(exclude_unset=True)
+        )
+    except DomainError as exc:
+        raise_http_from_domain(exc)
+
+
 @router.delete("/api/admin/categories/{category_id}", status_code=204)
 def delete_category(
     category_id: UUID,
@@ -391,19 +649,47 @@ def delete_category(
 def list_products(
     branch_id: str | None = None,
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
-    _principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_READ)),
+    principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_READ)),
 ) -> list[dict[str, Any]]:
-    return SqlAlchemyCommerceRepository().list_products(ctx, branch_id=branch_id)
+    effective_branch = enforce_branch_scope(principal, ctx.slug, branch_id)
+    try:
+        return SqlAlchemyCommerceRepository().list_products(ctx, branch_id=effective_branch)
+    except DomainError as exc:
+        raise_http_from_domain(exc)
 
 
 @router.post("/api/admin/products", status_code=201)
 def create_product(
     body: ProductCreateRequest,
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
-    _principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_WRITE)),
+    principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_WRITE)),
 ) -> dict[str, Any]:
+    data = body.model_dump()
+    data["branch_id"] = enforce_branch_scope(principal, ctx.slug, body.branch_id)
     try:
-        return SqlAlchemyCommerceRepository().create_product(ctx, body.model_dump())
+        return SqlAlchemyCommerceRepository().create_product(ctx, data)
+    except DomainError as exc:
+        raise_http_from_domain(exc)
+
+
+@router.patch("/api/admin/products/{product_id}")
+def update_product(
+    product_id: UUID,
+    body: ProductUpdateRequest,
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
+    principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_WRITE)),
+) -> dict[str, Any]:
+    repo = SqlAlchemyCommerceRepository()
+    try:
+        existing_branch_id = repo.get_product_branch_id(ctx, product_id)
+    except DomainError as exc:
+        raise_http_from_domain(exc)
+    _assert_product_branch_mutable(principal, ctx.slug, existing_branch_id)
+    data = body.model_dump(exclude_unset=True)
+    if "branch_id" in data:
+        _assert_product_branch_mutable(principal, ctx.slug, data["branch_id"])
+    try:
+        return repo.update_product(ctx, product_id, data)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -412,10 +698,16 @@ def create_product(
 def delete_product(
     product_id: UUID,
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
-    _principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_WRITE)),
+    principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_WRITE)),
 ) -> Response:
+    repo = SqlAlchemyCommerceRepository()
     try:
-        SqlAlchemyCommerceRepository().delete_product(ctx, product_id)
+        existing_branch_id = repo.get_product_branch_id(ctx, product_id)
+    except DomainError as exc:
+        raise_http_from_domain(exc)
+    _assert_product_branch_mutable(principal, ctx.slug, existing_branch_id)
+    try:
+        repo.delete_product(ctx, product_id)
     except DomainError as exc:
         raise_http_from_domain(exc)
     return Response(status_code=204)
@@ -427,8 +719,11 @@ def list_orders(
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ORDERS_READ)),
 ) -> list[dict[str, Any]]:
-    effective_branch = principal.branch_scope_for(ctx.slug) or branch_id
-    return SqlAlchemyCommerceRepository().list_orders(ctx, branch_id=effective_branch)
+    effective_branch = enforce_branch_scope(principal, ctx.slug, branch_id)
+    try:
+        return SqlAlchemyCommerceRepository().list_orders(ctx, branch_id=effective_branch)
+    except DomainError as exc:
+        raise_http_from_domain(exc)
 
 
 @router.patch("/api/admin/orders/{order_id}/status")
@@ -436,11 +731,15 @@ def update_order_status(
     order_id: UUID,
     body: OrderStatusUpdateRequest,
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
-    _principal: AuthPrincipal = Depends(require_company_permission(Permission.ORDERS_MANAGE)),
+    principal: AuthPrincipal = Depends(require_company_permission(Permission.ORDERS_MANAGE)),
 ) -> dict[str, Any]:
+    repo = SqlAlchemyCommerceRepository()
     try:
-        return SqlAlchemyCommerceRepository().update_order_status(
-            ctx, order_id, body.status, body.notes
-        )
+        existing_branch_id = repo.get_order_branch_id(ctx, order_id)
+    except DomainError as exc:
+        raise_http_from_domain(exc)
+    enforce_branch_scope(principal, ctx.slug, existing_branch_id)
+    try:
+        return repo.update_order_status(ctx, order_id, body.status, body.notes)
     except DomainError as exc:
         raise_http_from_domain(exc)
