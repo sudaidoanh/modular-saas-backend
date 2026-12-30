@@ -13,11 +13,29 @@ from app.shared_kernel.domain.exceptions import (
     NotFoundError,
     ValidationError,
 )
+from app.shared_kernel.domain.rules import (
+    LOOKUP_TRANSLATION_FIELDS,
+    normalize_translations,
+    parse_translations_json,
+)
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.session import company_session
 
 
 class SqlAlchemyLookupRepository:
+    @staticmethod
+    def _serialize_public_preview(row: RowMapping) -> dict[str, Any]:
+        return {
+            "record_code": str(row["record_code"]),
+            "category": str(row["category"]),
+            "subject_name": str(row["subject_name"]),
+            "status_badge": str(row["status_badge"]),
+            "summary": str(row["summary"] or ""),
+            "description": str(row["description"] or ""),
+            "query_fee_cents": int(row["query_fee_cents"]),
+            "translations": parse_translations_json(row["translations_json"]),
+        }
+
     @staticmethod
     def _serialize_admin_record(row: RowMapping) -> dict[str, Any]:
         raw_details = row["details_json"]
@@ -34,7 +52,9 @@ class SqlAlchemyLookupRepository:
             "subject_name": str(row["subject_name"]),
             "status_badge": str(row["status_badge"]),
             "summary": str(row["summary"]),
+            "description": str(row["description"] or ""),
             "details": details,
+            "translations": parse_translations_json(row["translations_json"]),
             "query_fee_cents": int(row["query_fee_cents"]),
             "version_lock": int(row["version_lock"]),
             "created_at": row["created_at"].isoformat(),
@@ -46,13 +66,65 @@ class SqlAlchemyLookupRepository:
                 conn.execute(
                     text(
                         "SELECT record_code, category, subject_name, status_badge, summary, "
-                        "query_fee_cents FROM lookup_records ORDER BY created_at DESC"
+                        "description, translations_json, query_fee_cents "
+                        "FROM lookup_records ORDER BY created_at DESC"
                     )
                 )
                 .mappings()
                 .all()
             )
-            return [dict(r) for r in rows]
+            return [self._serialize_public_preview(r) for r in rows]
+
+    @staticmethod
+    def _build_lookup_filters(q: str | None, category: str | None) -> tuple[str, dict[str, Any]]:
+        where_clauses = ["1=1"]
+        params: dict[str, Any] = {}
+        clean_cat = category.strip() if category else ""
+        if clean_cat:
+            where_clauses.append("lower(category) = lower(:cat_val)")
+            params["cat_val"] = clean_cat
+        clean_q = q.strip() if q else ""
+        if clean_q:
+            pattern = f"%{clean_q}%"
+            where_clauses.append(
+                "(record_code ILIKE :q_code OR subject_name ILIKE :q_subj OR summary ILIKE :q_sum)"
+            )
+            params["q_code"] = pattern
+            params["q_subj"] = pattern
+            params["q_sum"] = pattern
+        return "WHERE " + " AND ".join(where_clauses), params
+
+    def list_public_previews_paginated(
+        self,
+        ctx: CompanyContext,
+        *,
+        q: str | None = None,
+        category: str | None = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> tuple[list[dict[str, Any]], int]:
+        where_sql, params = self._build_lookup_filters(q, category)
+        offset = (page - 1) * page_size
+        with company_session(ctx) as conn:
+            total_count = int(
+                conn.execute(
+                    text(f"SELECT COUNT(*) FROM lookup_records {where_sql}"), params
+                ).scalar_one()
+            )
+            rows = (
+                conn.execute(
+                    text(
+                        "SELECT record_code, category, subject_name, status_badge, summary, "
+                        "description, translations_json, query_fee_cents "
+                        f"FROM lookup_records {where_sql} "
+                        "ORDER BY created_at DESC, id ASC LIMIT :limit_val OFFSET :offset_val"
+                    ),
+                    {**params, "limit_val": page_size, "offset_val": offset},
+                )
+                .mappings()
+                .all()
+            )
+            return [self._serialize_public_preview(r) for r in rows], total_count
 
     def get_admin_record(self, ctx: CompanyContext, record_id: UUID) -> dict[str, Any]:
         with company_session(ctx) as conn:
@@ -60,7 +132,8 @@ class SqlAlchemyLookupRepository:
                 conn.execute(
                     text(
                         "SELECT id, record_code, category, subject_name, status_badge, summary, "
-                        "details_json, query_fee_cents, version_lock, created_at "
+                        "description, details_json, translations_json, query_fee_cents, "
+                        "version_lock, created_at "
                         "FROM lookup_records WHERE id = :rec_id"
                     ),
                     {"rec_id": record_id},
@@ -78,7 +151,8 @@ class SqlAlchemyLookupRepository:
                 conn.execute(
                     text(
                         "SELECT id, record_code, category, subject_name, status_badge, summary, "
-                        "details_json, query_fee_cents, version_lock, created_at "
+                        "description, details_json, translations_json, query_fee_cents, "
+                        "version_lock, created_at "
                         "FROM lookup_records ORDER BY created_at DESC"
                     )
                 )
@@ -87,16 +161,54 @@ class SqlAlchemyLookupRepository:
             )
             return [self._serialize_admin_record(r) for r in rows]
 
+    def list_admin_records_paginated(
+        self,
+        ctx: CompanyContext,
+        *,
+        q: str | None = None,
+        category: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        where_sql, params = self._build_lookup_filters(q, category)
+        offset = (page - 1) * page_size
+        with company_session(ctx) as conn:
+            total_count = int(
+                conn.execute(
+                    text(f"SELECT COUNT(*) FROM lookup_records {where_sql}"), params
+                ).scalar_one()
+            )
+            rows = (
+                conn.execute(
+                    text(
+                        "SELECT id, record_code, category, subject_name, status_badge, summary, "
+                        "description, details_json, translations_json, query_fee_cents, "
+                        "version_lock, created_at "
+                        f"FROM lookup_records {where_sql} "
+                        "ORDER BY created_at DESC, id ASC LIMIT :limit_val OFFSET :offset_val"
+                    ),
+                    {**params, "limit_val": page_size, "offset_val": offset},
+                )
+                .mappings()
+                .all()
+            )
+            return [self._serialize_admin_record(r) for r in rows], total_count
+
     def create_record(self, ctx: CompanyContext, data: dict[str, Any]) -> dict[str, Any]:
         rid = uuid4()
+        clean_desc = str(data.get("description", ""))
+        normalized_translations = normalize_translations(
+            data.get("translations"), LOOKUP_TRANSLATION_FIELDS
+        )
         try:
             with company_session(ctx) as conn:
                 conn.execute(
                     text(
                         "INSERT INTO lookup_records (id, company_id, record_code, category, "
-                        "subject_name, status_badge, summary, details_json, query_fee_cents) "
-                        "VALUES (:id, :cid, :code, :cat, :subj, :badge, :sum, CAST(:det AS jsonb), "
-                        ":fee)"
+                        "subject_name, status_badge, summary, description, details_json, "
+                        "translations_json, query_fee_cents) "
+                        "VALUES (:id, :cid, :code, :cat, :subj, :badge, :sum, :desc, "
+                        "CAST(:det AS jsonb), CAST(:trans AS jsonb), :fee)"
                     ),
                     {
                         "id": rid,
@@ -106,13 +218,21 @@ class SqlAlchemyLookupRepository:
                         "subj": str(data["subject_name"]).strip(),
                         "badge": str(data.get("status_badge", "verified")),
                         "sum": str(data.get("summary", "")),
+                        "desc": clean_desc,
                         "det": json.dumps(data.get("details", {})),
+                        "trans": json.dumps(normalized_translations),
                         "fee": int(data.get("query_fee_cents", 250)),
                     },
                 )
         except IntegrityError as exc:
             raise ConflictError(f"Lookup record '{data['record_code']}' already exists") from exc
-        return {**data, "id": str(rid), "version_lock": 1}
+        return {
+            **data,
+            "id": str(rid),
+            "description": clean_desc,
+            "translations": normalized_translations,
+            "version_lock": 1,
+        }
 
     def update_record(
         self, ctx: CompanyContext, record_id: UUID, data: dict[str, Any]
@@ -122,7 +242,8 @@ class SqlAlchemyLookupRepository:
                 conn.execute(
                     text(
                         "SELECT id, record_code, category, subject_name, status_badge, summary, "
-                        "details_json, query_fee_cents, version_lock, created_at "
+                        "description, details_json, translations_json, query_fee_cents, "
+                        "version_lock, created_at "
                         "FROM lookup_records WHERE id = :rec_id"
                     ),
                     {"rec_id": record_id},
@@ -163,9 +284,18 @@ class SqlAlchemyLookupRepository:
                 set_clauses.append("summary = :sum_val")
                 params["sum_val"] = str(data["summary"])
 
+            if data.get("description") is not None:
+                set_clauses.append("description = :desc_val")
+                params["desc_val"] = str(data["description"])
+
             if data.get("details") is not None:
                 set_clauses.append("details_json = CAST(:det_val AS jsonb)")
                 params["det_val"] = json.dumps(data["details"])
+
+            if "translations" in data and data["translations"] is not None:
+                norm_trans = normalize_translations(data["translations"], LOOKUP_TRANSLATION_FIELDS)
+                set_clauses.append("translations_json = CAST(:trans_val AS jsonb)")
+                params["trans_val"] = json.dumps(norm_trans)
 
             if data.get("query_fee_cents") is not None:
                 fee = int(data["query_fee_cents"])
@@ -197,7 +327,8 @@ class SqlAlchemyLookupRepository:
                         f"UPDATE lookup_records SET {', '.join(set_clauses)} "
                         f"{where_sql} "
                         "RETURNING id, record_code, category, subject_name, status_badge, "
-                        "summary, details_json, query_fee_cents, version_lock, created_at"
+                        "summary, description, details_json, translations_json, query_fee_cents, "
+                        "version_lock, created_at"
                     ),
                     params,
                 )

@@ -92,6 +92,7 @@ class SqlAlchemyHrmRepository:
         ctx: CompanyContext,
         branch_id: str | None = None,
         q: str | None = None,
+        status: str | None = None,
         page: int = 1,
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
@@ -101,6 +102,10 @@ class SqlAlchemyHrmRepository:
         if branch_id:
             where_clauses.append("e.branch_id = :bid")
             params["bid"] = _parse_uuid(branch_id, "branch_id")
+        clean_status = status.strip().lower() if status else ""
+        if clean_status:
+            where_clauses.append("e.status = :st_val")
+            params["st_val"] = clean_status
         clean_q = q.strip() if q else ""
         if clean_q:
             pattern = f"%{clean_q}%"
@@ -330,6 +335,69 @@ class SqlAlchemyHrmRepository:
                 }
                 for r in rows
             ]
+
+    def list_payroll_runs_paginated(
+        self,
+        ctx: CompanyContext,
+        *,
+        branch_id: str | None = None,
+        pay_month: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        from_clause = (
+            "FROM payroll_runs pr "
+            "JOIN branches b ON b.id = pr.branch_id "
+            "JOIN journal_entries je ON je.id = pr.journal_entry_id "
+        )
+        where_clauses = ["1=1"]
+        params: dict[str, Any] = {}
+        if branch_id:
+            where_clauses.append("pr.branch_id = :bid")
+            params["bid"] = _parse_uuid(branch_id, "branch_id")
+        clean_month = pay_month.strip() if pay_month else ""
+        if clean_month:
+            where_clauses.append("pr.pay_month = :pm_val")
+            params["pm_val"] = clean_month
+
+        where_sql = "WHERE " + " AND ".join(where_clauses)
+        offset = (page - 1) * page_size
+        with company_session(ctx) as conn:
+            total_count = int(
+                conn.execute(text(f"SELECT COUNT(*) {from_clause}{where_sql}"), params).scalar_one()
+            )
+            rows = (
+                conn.execute(
+                    text(
+                        "SELECT pr.id, pr.branch_id, b.name AS branch_name, pr.pay_month, "
+                        "pr.employee_count, pr.total_salary_cents, pr.journal_entry_id, "
+                        "je.entry_number, pr.status, pr.run_by_email, pr.created_at "
+                        f"{from_clause}{where_sql} "
+                        "ORDER BY pr.pay_month DESC, pr.created_at DESC, pr.id ASC "
+                        "LIMIT :limit_val OFFSET :offset_val"
+                    ),
+                    {**params, "limit_val": page_size, "offset_val": offset},
+                )
+                .mappings()
+                .all()
+            )
+            items = [
+                {
+                    "id": str(r["id"]),
+                    "branch_id": str(r["branch_id"]),
+                    "branch_name": str(r["branch_name"]),
+                    "pay_month": str(r["pay_month"]),
+                    "employee_count": int(r["employee_count"]),
+                    "total_salary_cents": int(r["total_salary_cents"]),
+                    "journal_entry_id": str(r["journal_entry_id"]),
+                    "entry_number": str(r["entry_number"]),
+                    "status": str(r["status"]),
+                    "run_by_email": str(r["run_by_email"]),
+                    "created_at": r["created_at"].isoformat(),
+                }
+                for r in rows
+            ]
+            return items, total_count
 
     def run_monthly_payroll(
         self,

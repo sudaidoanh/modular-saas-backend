@@ -296,6 +296,63 @@ class SqlAlchemyAccountingRepository:
             ],
         }
 
+    def list_journals_paginated(
+        self,
+        ctx: CompanyContext,
+        *,
+        branch_id: str | None = None,
+        date_from: date | None = None,
+        date_to: date | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        branch_uuid = _parse_uuid(branch_id, "branch_id") if branch_id else None
+        where_clause, params = _build_entry_filters(branch_uuid, date_from, date_to)
+        offset = (page - 1) * page_size
+        with company_session(ctx) as conn:
+            total_count = int(
+                conn.execute(
+                    text(f"SELECT COUNT(*) FROM journal_entries je {where_clause}"),
+                    params,
+                ).scalar_one()
+            )
+            rows = (
+                conn.execute(
+                    text(
+                        "SELECT je.id, je.branch_id, je.entry_number, je.reference_type, "
+                        "je.description, je.entry_date, je.created_at, b.name AS branch_name, "
+                        "COALESCE(SUM(l.debit_cents), 0) AS total_debit_cents, "
+                        "COALESCE(SUM(l.credit_cents), 0) AS total_credit_cents "
+                        "FROM journal_entries je "
+                        "LEFT JOIN branches b ON b.id = je.branch_id "
+                        "LEFT JOIN journal_lines l ON l.journal_entry_id = je.id "
+                        f"{where_clause} "
+                        "GROUP BY je.id, b.name "
+                        "ORDER BY je.entry_date DESC, je.created_at DESC, je.id ASC "
+                        "LIMIT :limit_val OFFSET :offset_val"
+                    ),
+                    {**params, "limit_val": page_size, "offset_val": offset},
+                )
+                .mappings()
+                .all()
+            )
+            items = [
+                {
+                    "id": str(e["id"]),
+                    "branch_id": str(e["branch_id"]) if e["branch_id"] else None,
+                    "branch_name": str(e["branch_name"]) if e["branch_name"] else None,
+                    "entry_number": str(e["entry_number"]),
+                    "reference_type": str(e["reference_type"]),
+                    "description": str(e["description"]),
+                    "entry_date": e["entry_date"].isoformat(),
+                    "created_at": e["created_at"].isoformat(),
+                    "total_debit_cents": int(e["total_debit_cents"]),
+                    "total_credit_cents": int(e["total_credit_cents"]),
+                }
+                for e in rows
+            ]
+            return items, total_count
+
     def get_financial_statements(
         self,
         ctx: CompanyContext,

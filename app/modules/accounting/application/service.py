@@ -42,6 +42,25 @@ class AccountingApplicationService:
             date_to=date_to,
         )
 
+    def list_journals_paginated(
+        self,
+        ctx: CompanyContext,
+        *,
+        branch_id: str | None = None,
+        date_from: date | None = None,
+        date_to: date | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        return self._accounting.list_journals_paginated(
+            ctx,
+            branch_id=branch_id,
+            date_from=date_from,
+            date_to=date_to,
+            page=page,
+            page_size=page_size,
+        )
+
     def create_manual_journal(
         self,
         ctx: CompanyContext,

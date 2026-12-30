@@ -195,6 +195,57 @@ class SqlAlchemyAsyncJobsRepository:
             for r in rows
         ]
 
+    def list_jobs_paginated(
+        self,
+        ctx: CompanyContext,
+        *,
+        status: str | None = None,
+        job_type: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        where_clauses = ["1=1"]
+        params: dict[str, Any] = {}
+        clean_status = status.strip() if status else ""
+        if clean_status:
+            where_clauses.append("status = :st_val")
+            params["st_val"] = clean_status
+        clean_type = job_type.strip() if job_type else ""
+        if clean_type:
+            where_clauses.append("job_type = :jt_val")
+            params["jt_val"] = clean_type
+
+        where_sql = "WHERE " + " AND ".join(where_clauses)
+        offset = (page - 1) * page_size
+        with company_session(ctx) as conn:
+            total_count = int(
+                conn.execute(
+                    text(f"SELECT COUNT(*) FROM async_jobs {where_sql}"), params
+                ).scalar_one()
+            )
+            rows = (
+                conn.execute(
+                    text(
+                        f"SELECT * FROM async_jobs {where_sql} "
+                        "ORDER BY created_at DESC, id ASC LIMIT :limit_val OFFSET :offset_val"
+                    ),
+                    {**params, "limit_val": page_size, "offset_val": offset},
+                )
+                .mappings()
+                .all()
+            )
+        items = [
+            {
+                **dict(r),
+                "id": str(r["id"]),
+                "company_id": str(r["company_id"]),
+                "created_at": r["created_at"].isoformat(),
+                "updated_at": r["updated_at"].isoformat(),
+            }
+            for r in rows
+        ]
+        return items, total_count
+
     def get_completed_export_storage_key(self, ctx: CompanyContext, job_id: UUID) -> str:
         with company_session(ctx) as conn:
             row = (

@@ -75,6 +75,70 @@ class SqlAlchemyCompanyRepository:
                 for r in rows
             ]
 
+    def list_companies_paginated(
+        self,
+        *,
+        q: str | None = None,
+        status: str | None = None,
+        plan_code: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        from_clause = (
+            "FROM public.companies c "
+            "JOIN public.company_subscriptions s ON s.company_id = c.id "
+            "JOIN public.plans p ON p.code = s.plan_code "
+        )
+        where_clauses = ["1=1"]
+        params: dict[str, Any] = {}
+        clean_status = status.strip().lower() if status else ""
+        if clean_status:
+            where_clauses.append("c.status = :st_val")
+            params["st_val"] = clean_status
+        clean_plan = plan_code.strip().lower() if plan_code else ""
+        if clean_plan:
+            where_clauses.append("s.plan_code = :pc_val")
+            params["pc_val"] = clean_plan
+        clean_q = q.strip() if q else ""
+        if clean_q:
+            pattern = f"%{clean_q}%"
+            where_clauses.append(
+                "(c.name ILIKE :q_name OR c.slug ILIKE :q_slug OR c.owner_email ILIKE :q_email)"
+            )
+            params["q_name"] = pattern
+            params["q_slug"] = pattern
+            params["q_email"] = pattern
+
+        where_sql = "WHERE " + " AND ".join(where_clauses)
+        offset = (page - 1) * page_size
+        with control_session() as conn:
+            total_count = int(
+                conn.execute(text(f"SELECT COUNT(*) {from_clause}{where_sql}"), params).scalar_one()
+            )
+            rows = (
+                conn.execute(
+                    text(
+                        "SELECT c.id, c.slug, c.name, c.industry, c.schema_name, c.owner_email, "
+                        "c.status, c.version_lock, c.created_at, s.plan_code, s.enabled_modules, "
+                        f"p.monthly_price_cents, p.max_branches {from_clause}{where_sql} "
+                        "ORDER BY c.created_at ASC, c.id ASC LIMIT :limit_val OFFSET :offset_val"
+                    ),
+                    {**params, "limit_val": page_size, "offset_val": offset},
+                )
+                .mappings()
+                .all()
+            )
+            items = [
+                {
+                    **dict(r),
+                    "id": str(r["id"]),
+                    "version_lock": int(r["version_lock"]),
+                    "created_at": r["created_at"].isoformat(),
+                }
+                for r in rows
+            ]
+            return items, total_count
+
     def create_company_with_schema(
         self,
         slug: str,

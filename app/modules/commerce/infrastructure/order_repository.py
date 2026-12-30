@@ -255,7 +255,7 @@ class SqlAlchemyOrderRepository:
                         "o.customer_email, o.customer_name, o.status, o.payment_status, "
                         "o.total_cents, o.commission_cents, o.refunded_cents, o.currency, "
                         f"o.notes, o.version_lock, o.created_at {from_clause}{where_sql} "
-                        "ORDER BY o.created_at DESC LIMIT :limit_val OFFSET :offset_val"
+                        "ORDER BY o.created_at DESC, o.id ASC LIMIT :limit_val OFFSET :offset_val"
                     ),
                     {**params, "limit_val": page_size, "offset_val": offset},
                 )

@@ -30,15 +30,21 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 name VARCHAR(120) NOT NULL,
                 city VARCHAR(80) NOT NULL DEFAULT '',
                 address TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
                 manager_name VARCHAR(120) NOT NULL DEFAULT '',
                 is_headquarters BOOLEAN NOT NULL DEFAULT FALSE,
                 is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                translations_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
                 version_lock INTEGER NOT NULL DEFAULT 1,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
 
             ALTER TABLE {safe}.branches
                 ADD COLUMN IF NOT EXISTS version_lock INTEGER NOT NULL DEFAULT 1;
+            ALTER TABLE {safe}.branches
+                ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
+            ALTER TABLE {safe}.branches
+                ADD COLUMN IF NOT EXISTS translations_json JSONB NOT NULL DEFAULT '{{}}'::jsonb;
 
             CREATE TABLE IF NOT EXISTS {safe}.workspace_ui_configs (
                 id UUID PRIMARY KEY,
@@ -47,6 +53,7 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 tagline VARCHAR(200) NOT NULL DEFAULT '',
                 accent_color VARCHAR(24) NOT NULL DEFAULT '#0F766E',
                 surface_theme VARCHAR(24) NOT NULL DEFAULT 'light',
+                logo_url TEXT,
                 seo_title VARCHAR(160) NOT NULL DEFAULT '',
                 seo_description VARCHAR(300) NOT NULL DEFAULT '',
                 seo_keywords VARCHAR(240) NOT NULL DEFAULT '',
@@ -54,12 +61,32 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 homepage_blocks_json JSONB NOT NULL DEFAULT '[]'::jsonb,
                 sidebar_items_json JSONB NOT NULL DEFAULT '[]'::jsonb,
                 dashboard_panels_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+                show_storefront_sidebar BOOLEAN NOT NULL DEFAULT TRUE,
+                storefront_sidebar_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+                home_featured_limit INTEGER NOT NULL DEFAULT 4,
+                home_blog_limit INTEGER NOT NULL DEFAULT 3,
+                home_lookup_limit INTEGER NOT NULL DEFAULT 3,
+                translations_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
                 version_lock INTEGER NOT NULL DEFAULT 1,
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
 
             ALTER TABLE {safe}.workspace_ui_configs
                 ADD COLUMN IF NOT EXISTS version_lock INTEGER NOT NULL DEFAULT 1;
+            ALTER TABLE {safe}.workspace_ui_configs
+                ADD COLUMN IF NOT EXISTS logo_url TEXT;
+            ALTER TABLE {safe}.workspace_ui_configs
+                ADD COLUMN IF NOT EXISTS show_storefront_sidebar BOOLEAN NOT NULL DEFAULT TRUE;
+            ALTER TABLE {safe}.workspace_ui_configs
+                ADD COLUMN IF NOT EXISTS storefront_sidebar_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+            ALTER TABLE {safe}.workspace_ui_configs
+                ADD COLUMN IF NOT EXISTS home_featured_limit INTEGER NOT NULL DEFAULT 4;
+            ALTER TABLE {safe}.workspace_ui_configs
+                ADD COLUMN IF NOT EXISTS home_blog_limit INTEGER NOT NULL DEFAULT 3;
+            ALTER TABLE {safe}.workspace_ui_configs
+                ADD COLUMN IF NOT EXISTS home_lookup_limit INTEGER NOT NULL DEFAULT 3;
+            ALTER TABLE {safe}.workspace_ui_configs
+                ADD COLUMN IF NOT EXISTS translations_json JSONB NOT NULL DEFAULT '{{}}'::jsonb;
 
             CREATE TABLE IF NOT EXISTS {safe}.categories (
                 id UUID PRIMARY KEY,
@@ -70,12 +97,15 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 icon VARCHAR(32) NOT NULL DEFAULT 'tag',
                 sort_order INTEGER NOT NULL DEFAULT 0,
                 is_visible BOOLEAN NOT NULL DEFAULT TRUE,
+                translations_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
                 version_lock INTEGER NOT NULL DEFAULT 1,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
 
             ALTER TABLE {safe}.categories
                 ADD COLUMN IF NOT EXISTS version_lock INTEGER NOT NULL DEFAULT 1;
+            ALTER TABLE {safe}.categories
+                ADD COLUMN IF NOT EXISTS translations_json JSONB NOT NULL DEFAULT '{{}}'::jsonb;
 
             CREATE TABLE IF NOT EXISTS {safe}.products (
                 id UUID PRIMARY KEY,
@@ -90,12 +120,15 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 stock_qty INTEGER NOT NULL DEFAULT 0 CHECK (stock_qty >= 0),
                 image_url TEXT NOT NULL DEFAULT '',
                 is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                translations_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
                 version_lock INTEGER NOT NULL DEFAULT 1,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
 
             ALTER TABLE {safe}.products
                 ADD COLUMN IF NOT EXISTS version_lock INTEGER NOT NULL DEFAULT 1;
+            ALTER TABLE {safe}.products
+                ADD COLUMN IF NOT EXISTS translations_json JSONB NOT NULL DEFAULT '{{}}'::jsonb;
 
             CREATE TABLE IF NOT EXISTS {safe}.branch_inventory (
                 id UUID PRIMARY KEY,
@@ -268,7 +301,9 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 subject_name VARCHAR(160) NOT NULL,
                 status_badge VARCHAR(40) NOT NULL DEFAULT 'verified',
                 summary TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
                 details_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+                translations_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
                 query_fee_cents INTEGER NOT NULL DEFAULT 250 CHECK (query_fee_cents >= 0),
                 version_lock INTEGER NOT NULL DEFAULT 1,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -276,6 +311,10 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
 
             ALTER TABLE {safe}.lookup_records
                 ADD COLUMN IF NOT EXISTS version_lock INTEGER NOT NULL DEFAULT 1;
+            ALTER TABLE {safe}.lookup_records
+                ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
+            ALTER TABLE {safe}.lookup_records
+                ADD COLUMN IF NOT EXISTS translations_json JSONB NOT NULL DEFAULT '{{}}'::jsonb;
 
             CREATE TABLE IF NOT EXISTS {safe}.lookup_orders (
                 id UUID PRIMARY KEY,
@@ -301,6 +340,7 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 seo_description VARCHAR(300) NOT NULL DEFAULT '',
                 author_name VARCHAR(120) NOT NULL DEFAULT '',
                 is_published BOOLEAN NOT NULL DEFAULT TRUE,
+                translations_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
                 version_lock INTEGER NOT NULL DEFAULT 1,
                 published_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
@@ -310,6 +350,9 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
 
             ALTER TABLE {safe}.blog_posts
                 ADD COLUMN IF NOT EXISTS version_lock INTEGER NOT NULL DEFAULT 1;
+
+            ALTER TABLE {safe}.blog_posts
+                ADD COLUMN IF NOT EXISTS translations_json JSONB NOT NULL DEFAULT '{{}}'::jsonb;
 
             CREATE TABLE IF NOT EXISTS {safe}.async_jobs (
                 id UUID PRIMARY KEY,
@@ -371,6 +414,49 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '24 hours'),
                 UNIQUE (company_id, idempotency_key)
             );
+
+            CREATE INDEX IF NOT EXISTS idx_products_company_cat_active_created
+                ON {safe}.products (company_id, category_id, is_active, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_products_company_branch_active_created
+                ON {safe}.products (company_id, branch_id, is_active, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_products_company_lower_sku
+                ON {safe}.products (company_id, lower(sku));
+            CREATE INDEX IF NOT EXISTS idx_products_company_lower_name
+                ON {safe}.products (company_id, lower(name));
+            CREATE INDEX IF NOT EXISTS idx_categories_company_vis_sort
+                ON {safe}.categories (company_id, is_visible, sort_order, name);
+            CREATE INDEX IF NOT EXISTS idx_orders_company_branch_status_created
+                ON {safe}.orders (company_id, branch_id, status, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_orders_company_status_created
+                ON {safe}.orders (company_id, status, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_orders_company_email_created
+                ON {safe}.orders (company_id, lower(customer_email), created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_branch_inv_company_branch_prod
+                ON {safe}.branch_inventory (company_id, branch_id, product_id);
+            CREATE INDEX IF NOT EXISTS idx_stock_transfers_company_created
+                ON {safe}.stock_transfers (company_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_stock_transfers_company_from_to
+                ON {safe}.stock_transfers (
+                    company_id, from_branch_id, to_branch_id, created_at DESC
+                );
+            CREATE INDEX IF NOT EXISTS idx_employees_company_branch_status
+                ON {safe}.employees (company_id, branch_id, status, hired_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_payroll_runs_company_branch_month
+                ON {safe}.payroll_runs (company_id, branch_id, pay_month DESC);
+            CREATE INDEX IF NOT EXISTS idx_blog_posts_company_pub_created
+                ON {safe}.blog_posts (company_id, is_published, published_at DESC NULLS LAST);
+            CREATE INDEX IF NOT EXISTS idx_lookup_records_company_cat_created
+                ON {safe}.lookup_records (company_id, category, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_journal_entries_company_branch_date
+                ON {safe}.journal_entries (company_id, branch_id, entry_date DESC);
+            CREATE INDEX IF NOT EXISTS idx_audit_logs_company_branch_created
+                ON {safe}.audit_logs (company_id, branch_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_audit_logs_company_action_created
+                ON {safe}.audit_logs (company_id, action, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_outbox_events_company_status_next
+                ON {safe}.outbox_events (company_id, status, available_at);
+            CREATE INDEX IF NOT EXISTS idx_async_jobs_company_status_created
+                ON {safe}.async_jobs (company_id, status, created_at DESC);
             """
         )
     )

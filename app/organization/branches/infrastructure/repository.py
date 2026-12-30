@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -7,12 +8,17 @@ from sqlalchemy import Connection, RowMapping, text
 from sqlalchemy.exc import IntegrityError
 
 from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError, ValidationError
+from app.shared_kernel.domain.rules import (
+    BRANCH_TRANSLATION_FIELDS,
+    normalize_translations,
+    parse_translations_json,
+)
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.session import company_session
 
 _BRANCH_COLUMNS = (
-    "id, code, name, city, address, manager_name, is_headquarters, is_active, "
-    "version_lock, created_at"
+    "id, code, name, city, address, description, manager_name, is_headquarters, is_active, "
+    "translations_json, version_lock, created_at"
 )
 
 
@@ -25,9 +31,11 @@ class SqlAlchemyBranchRepository:
             "name": str(row["name"]),
             "city": str(row["city"]),
             "address": str(row["address"]),
+            "description": str(row["description"] or ""),
             "manager_name": str(row["manager_name"]),
             "is_headquarters": bool(row["is_headquarters"]),
             "is_active": bool(row["is_active"]),
+            "translations": parse_translations_json(row["translations_json"]),
             "version_lock": int(row["version_lock"]),
             "created_at": row["created_at"].isoformat(),
         }
@@ -77,8 +85,61 @@ class SqlAlchemyBranchRepository:
             )
             return [self._serialize_branch(r) for r in rows]
 
+    def list_branches_paginated(
+        self,
+        ctx: CompanyContext,
+        *,
+        q: str | None = None,
+        status: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        where_clauses = ["1=1"]
+        params: dict[str, Any] = {}
+        clean_q = q.strip() if q else ""
+        if clean_q:
+            pattern = f"%{clean_q}%"
+            where_clauses.append("(name ILIKE :q_name OR code ILIKE :q_code OR city ILIKE :q_city)")
+            params["q_name"] = pattern
+            params["q_code"] = pattern
+            params["q_city"] = pattern
+        clean_status = status.strip().lower() if status else ""
+        if clean_status:
+            if clean_status == "active":
+                where_clauses.append("is_active = TRUE")
+            elif clean_status in {"inactive", "archived"}:
+                where_clauses.append("is_active = FALSE")
+            else:
+                where_clauses.append("1=0")
+
+        where_sql = "WHERE " + " AND ".join(where_clauses)
+        offset = (page - 1) * page_size
+        with company_session(ctx) as conn:
+            total_count = int(
+                conn.execute(
+                    text(f"SELECT COUNT(*) FROM branches {where_sql}"), params
+                ).scalar_one()
+            )
+            rows = (
+                conn.execute(
+                    text(
+                        f"SELECT {_BRANCH_COLUMNS} FROM branches {where_sql} "
+                        "ORDER BY is_headquarters DESC, created_at ASC, id ASC "
+                        "LIMIT :limit_val OFFSET :offset_val"
+                    ),
+                    {**params, "limit_val": page_size, "offset_val": offset},
+                )
+                .mappings()
+                .all()
+            )
+            return [self._serialize_branch(r) for r in rows], total_count
+
     def create_branch(self, ctx: CompanyContext, data: dict[str, Any]) -> dict[str, Any]:
         bid = uuid4()
+        clean_desc = str(data.get("description", "")).strip()
+        normalized_translations = normalize_translations(
+            data.get("translations"), BRANCH_TRANSLATION_FIELDS
+        )
         try:
             with company_session(ctx) as conn:
                 current_count = int(
@@ -94,8 +155,9 @@ class SqlAlchemyBranchRepository:
                 conn.execute(
                     text(
                         "INSERT INTO branches (id, company_id, code, name, city, address, "
-                        "manager_name, is_headquarters) "
-                        "VALUES (:id, :cid, :code, :name, :city, :addr, :mgr, :hq)"
+                        "description, manager_name, is_headquarters, translations_json) "
+                        "VALUES (:id, :cid, :code, :name, :city, :addr, :desc, :mgr, :hq, "
+                        "CAST(:trans AS jsonb))"
                     ),
                     {
                         "id": bid,
@@ -104,8 +166,10 @@ class SqlAlchemyBranchRepository:
                         "name": str(data["name"]).strip(),
                         "city": str(data.get("city", "")).strip(),
                         "addr": str(data.get("address", "")).strip(),
+                        "desc": clean_desc,
                         "mgr": str(data.get("manager_name", "")).strip(),
                         "hq": bool(data.get("is_headquarters", False)),
+                        "trans": json.dumps(normalized_translations),
                     },
                 )
         except IntegrityError as exc:
@@ -114,6 +178,8 @@ class SqlAlchemyBranchRepository:
             **data,
             "id": str(bid),
             "code": str(data["code"]).strip().upper(),
+            "description": clean_desc,
+            "translations": normalized_translations,
             "version_lock": 1,
         }
 
@@ -150,6 +216,7 @@ class SqlAlchemyBranchRepository:
             for col, param_name in (
                 ("city", "city_val"),
                 ("address", "addr_val"),
+                ("description", "desc_val"),
                 ("manager_name", "mgr_val"),
             ):
                 if data.get(col) is not None:
@@ -161,6 +228,11 @@ class SqlAlchemyBranchRepository:
                     raise ValidationError("is_active must be a boolean")
                 set_clauses.append("is_active = :active_val")
                 params["active_val"] = data["is_active"]
+
+            if "translations" in data and data["translations"] is not None:
+                norm_trans = normalize_translations(data["translations"], BRANCH_TRANSLATION_FIELDS)
+                set_clauses.append("translations_json = CAST(:trans_val AS jsonb)")
+                params["trans_val"] = json.dumps(norm_trans)
 
             expected_version = data.get("version_lock")
             if not set_clauses:

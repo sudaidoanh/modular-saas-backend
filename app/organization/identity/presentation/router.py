@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Request, Response
+from fastapi import APIRouter, Depends, Header, Query, Request, Response
 
 from app.organization.identity.application.service import IdentityApplicationService
 from app.organization.identity.presentation.schemas import (
@@ -17,7 +17,7 @@ from app.organization.identity.presentation.validators import (
     validate_team_invite_input,
     validate_team_update_input,
 )
-from app.shared_kernel.domain.constants import Permission
+from app.shared_kernel.domain.constants import MAX_PAGE, MAX_PAGE_SIZE, Permission
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.presentation.dependencies import (
@@ -60,13 +60,26 @@ def change_password(
 
 @router.get("/api/admin/team")
 def list_team(
+    response: Response,
+    q: str | None = None,
+    role: str | None = None,
+    page: int = Query(default=1, ge=1, le=MAX_PAGE),
+    page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
     ctx: CompanyContext = Depends(get_company_context),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.TEAM_MANAGE)),
 ) -> list[dict[str, Any]]:
     try:
-        return IdentityApplicationService().list_team(ctx)
+        items, total_count = IdentityApplicationService().list_team_paginated(
+            ctx,
+            q=q,
+            role=role,
+            page=page,
+            page_size=page_size,
+        )
     except DomainError as exc:
         raise_http_from_domain(exc)
+    response.headers["X-Total-Count"] = str(total_count)
+    return items
 
 
 @router.get("/api/admin/team/{user_id}")

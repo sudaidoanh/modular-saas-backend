@@ -145,5 +145,27 @@ class CustomerPortalApplicationService:
     def list_orders(self, ctx: CompanyContext, customer_email: str) -> list[dict[str, Any]]:
         return self._repo.list_orders(ctx, customer_email)
 
+    def list_orders_paginated(
+        self,
+        ctx: CompanyContext,
+        customer_email: str,
+        *,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        return self._repo.list_orders_paginated(ctx, customer_email, page=page, page_size=page_size)
+
     def list_lookups(self, ctx: CompanyContext, customer_email: str) -> list[dict[str, Any]]:
         return self._repo.list_lookups(ctx, customer_email)
+
+    def list_lookups_paginated(
+        self,
+        ctx: CompanyContext,
+        customer_email: str,
+        *,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        return self._repo.list_lookups_paginated(
+            ctx, customer_email, page=page, page_size=page_size
+        )

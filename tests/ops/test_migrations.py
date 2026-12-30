@@ -44,9 +44,9 @@ def test_platform_migrations_status_and_rbac(client: TestClient) -> None:
     body = resp.json()
 
     assert body["latest_control_version"] == "0004_idempotency_and_security"
-    assert body["latest_company_version"] == "0005_version_lock_and_idempotency_23_tables"
+    assert body["latest_company_version"] == "0006_phase3_i18n_logo_indexes"
     assert body["total_control_migrations"] == 4
-    assert body["total_company_migrations"] == 5
+    assert body["total_company_migrations"] == 6
 
     schemas_by_name = {s["target_schema"]: s for s in body["schemas"]}
     assert "public" in schemas_by_name
@@ -64,9 +64,9 @@ def test_platform_migrations_status_and_rbac(client: TestClient) -> None:
     for schema_name, entry in schemas_by_name.items():
         if schema_name == "public":
             continue
-        assert entry["applied_count"] == 5
-        assert entry["expected_count"] == 5
-        assert entry["latest_version"] == "0005_version_lock_and_idempotency_23_tables"
+        assert entry["applied_count"] == 6
+        assert entry["expected_count"] == 6
+        assert entry["latest_version"] == "0006_phase3_i18n_logo_indexes"
         assert entry["up_to_date"] is True
         assert entry["last_applied_at"] is not None
 
@@ -83,9 +83,9 @@ def test_platform_migrations_run_idempotent_and_migrates_suspended_companies(
     assert second.status_code == 200, second.text
     second_body = second.json()
     assert second_body["applied_count"] == 0
-    assert second_body["skipped_count"] >= 14
+    assert second_body["skipped_count"] >= 16
     assert second_body["latest_control_version"] == "0004_idempotency_and_security"
-    assert second_body["latest_company_version"] == "0005_version_lock_and_idempotency_23_tables"
+    assert second_body["latest_company_version"] == "0006_phase3_i18n_logo_indexes"
 
     # Suspend volt-labs and remove its latest migration record to prove suspended companies migrate
     repo = SqlAlchemyCompanyRepository()
@@ -103,7 +103,7 @@ def test_platform_migrations_run_idempotent_and_migrates_suspended_companies(
                 text(
                     "DELETE FROM public.schema_migration_history "
                     "WHERE target_schema = :schema "
-                    "AND version = '0005_version_lock_and_idempotency_23_tables'"
+                    "AND version = '0006_phase3_i18n_logo_indexes'"
                 ),
                 {"schema": volt.schema_name},
             )
@@ -115,7 +115,7 @@ def test_platform_migrations_run_idempotent_and_migrates_suspended_companies(
         )
         assert volt_before["status"] == "suspended"
         assert volt_before["up_to_date"] is False
-        assert volt_before["applied_count"] == 4
+        assert volt_before["applied_count"] == 5
 
         rerun = client.post("/api/platform/migrations/run", headers=platform_headers)
         assert rerun.status_code == 200, rerun.text
@@ -132,7 +132,7 @@ def test_platform_migrations_run_idempotent_and_migrates_suspended_companies(
         )
         assert volt_after["status"] == "suspended"
         assert volt_after["up_to_date"] is True
-        assert volt_after["applied_count"] == 5
+        assert volt_after["applied_count"] == 6
     finally:
         client.patch(
             f"/api/platform/companies/{volt.company_id}/status",
@@ -155,7 +155,7 @@ def test_migration_cli_prints_json_summary(
     payload = json.loads(captured.out)
     assert payload["applied_count"] == 0
     assert payload["latest_control_version"] == "0004_idempotency_and_security"
-    assert payload["latest_company_version"] == "0005_version_lock_and_idempotency_23_tables"
+    assert payload["latest_company_version"] == "0006_phase3_i18n_logo_indexes"
     assert isinstance(payload["schemas"], list)
     assert any(s["target_schema"] == "public" for s in payload["schemas"])
 

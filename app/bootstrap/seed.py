@@ -362,6 +362,447 @@ def initialize_company_workspace(ctx: CompanyContext) -> None:
 
     backfill_branch_inventory(ctx)
     backfill_seeded_visuals(ctx)
+    backfill_bilingual_and_branding(ctx)
+
+
+def backfill_bilingual_and_branding(ctx: CompanyContext) -> None:
+    """Idempotently backfill logos, end-user sidebar defaults & en/vi translations."""
+    default_storefront_sidebar = [
+        {
+            "id": "overview",
+            "label": "Overview",
+            "label_vi": "Tổng quan",
+            "path": "/",
+            "enabled": True,
+        },
+        {
+            "id": "catalog",
+            "label": "All Products",
+            "label_vi": "Tất cả sản phẩm",
+            "path": "/catalog",
+            "enabled": True,
+        },
+        {
+            "id": "lookup",
+            "label": "Paid Lookup",
+            "label_vi": "Tra cứu chứng thực",
+            "path": "/lookup",
+            "enabled": True,
+        },
+        {
+            "id": "blog",
+            "label": "Journal & Blog",
+            "label_vi": "Tin tức & Blog",
+            "path": "/blog",
+            "enabled": True,
+        },
+        {
+            "id": "my-portal",
+            "label": "Customer Portal",
+            "label_vi": "Cổng khách hàng",
+            "path": "/my-portal",
+            "enabled": True,
+        },
+    ]
+
+    logo_by_slug = {
+        "kuro-group": "/images/logo-kuro.svg",
+        "volt-labs": "/images/logo-volt.svg",
+    }
+
+    if ctx.slug == "kuro-group":
+        ws_translations = {
+            "en": {
+                "brand_name": "Kuro Retail Group",
+                "tagline": "Modular fashion enterprise portal",
+                "seo_title": "Kuro Retail Group — Official Storefront, Lookup & Journal",
+                "seo_description": (
+                    "Shop Kuro Retail Group technical outerwear, verify batch authenticity, "
+                    "and read multi-branch editorial dispatches."
+                ),
+                "seo_keywords": "fashion, kuro-group, multi-branch commerce, authenticity lookup",
+            },
+            "vi": {
+                "brand_name": "Tập đoàn Bán lẻ Kuro",
+                "tagline": "Cổng thương mại thời trang đa chi nhánh",
+                "seo_title": "Tập đoàn Bán lẻ Kuro — Cửa hàng chính hãng, Tra cứu & Tạp chí",
+                "seo_description": (
+                    "Mua sắm áo khoác và phụ kiện Kuro chính hãng, tra cứu chứng thực lô hàng "
+                    "và theo dõi tin tức hệ thống đa chi nhánh."
+                ),
+                "seo_keywords": "thời trang, kuro-group, bán lẻ đa chi nhánh, tra cứu bảo hành",
+            },
+        }
+    elif ctx.slug == "volt-labs":
+        ws_translations = {
+            "en": {
+                "brand_name": "Volt Hardware Labs",
+                "tagline": "Modular electronics enterprise portal",
+                "seo_title": "Volt Hardware Labs — CNC Hardware, Serial Lookup & Journal",
+                "seo_description": (
+                    "Shop Volt Hardware Labs CNC keyboards and studio DACs, verify official "
+                    "serial provenance, and read engineering notes."
+                ),
+                "seo_keywords": "electronics, volt-labs, cnc keyboards, studio dac, serial lookup",
+            },
+            "vi": {
+                "brand_name": "Phòng thí nghiệm Phần cứng Volt",
+                "tagline": "Cổng thiết bị điện tử & phần cứng CNC đa chi nhánh",
+                "seo_title": (
+                    "Volt Hardware Labs — Phần cứng CNC, Tra cứu Serial & Nhật ký kỹ thuật"
+                ),
+                "seo_description": (
+                    "Khám phá bàn phím CNC và DAC phòng thu Volt chính hãng, tra cứu số serial "
+                    "chứng thực và cập nhật kỹ thuật mới nhất."
+                ),
+                "seo_keywords": "điện tử, volt-labs, bàn phím cnc, dac phòng thu, tra cứu serial",
+            },
+        }
+    else:
+        ws_translations = {
+            "en": {
+                "brand_name": ctx.name,
+                "tagline": f"Modular {ctx.industry} enterprise portal",
+                "seo_title": f"{ctx.name} — Official Storefront, Lookup & Journal",
+                "seo_description": (
+                    f"Shop {ctx.name}, verify authentic serials via paid lookup, and read "
+                    "official editorial updates."
+                ),
+                "seo_keywords": f"{ctx.industry}, {ctx.slug}, multi-branch commerce, lookup",
+            },
+            "vi": {
+                "brand_name": ctx.name,
+                "tagline": f"Cổng doanh nghiệp {ctx.industry} đa chi nhánh",
+                "seo_title": f"{ctx.name} — Cửa hàng chính hãng, Tra cứu & Tin tức",
+                "seo_description": (
+                    f"Mua sắm tại {ctx.name}, tra cứu chứng thực sản phẩm có phí và đọc các "
+                    "bài viết chính thức."
+                ),
+                "seo_keywords": f"{ctx.industry}, {ctx.slug}, thương mại đa chi nhánh, tra cứu",
+            },
+        }
+
+    branch_backfills = [
+        (
+            "HQ-HCM",
+            "Flagship headquarters showroom, fulfillment center, and warranty service desk.",
+            {
+                "en": {
+                    "name": f"{ctx.name} — HQ District 1",
+                    "address": "District 1 Flagship, Ho Chi Minh City",
+                    "description": (
+                        "Flagship headquarters showroom, fulfillment center, and warranty desk."
+                    ),
+                },
+                "vi": {
+                    "name": f"{ctx.name} — Trụ sở Quận 1",
+                    "address": "Cửa hàng trung tâm Quận 1, TP. Hồ Chí Minh",
+                    "description": (
+                        "Trụ sở chính, phòng trưng bày trung tâm và tiếp nhận bảo hành."
+                    ),
+                },
+            },
+        ),
+        (
+            "BR-HN",
+            "Northern regional hub handling Hanoi retail orders and express dispatch.",
+            {
+                "en": {
+                    "name": f"{ctx.name} — Hanoi Branch",
+                    "address": "Hoan Kiem Hub, Hanoi",
+                    "description": (
+                        "Northern regional hub handling Hanoi retail orders and express dispatch."
+                    ),
+                },
+                "vi": {
+                    "name": f"{ctx.name} — Chi nhánh Hà Nội",
+                    "address": "Trung tâm Hoàn Kiếm, Hà Nội",
+                    "description": (
+                        "Chi nhánh khu vực miền Bắc xử lý đơn hàng bán lẻ và giao nhanh."
+                    ),
+                },
+            },
+        ),
+    ]
+
+    category_backfills = {
+        "outerwear": (
+            "Weather-resistant technical shells and modular urban outerwear.",
+            {
+                "en": {
+                    "name": "Outerwear",
+                    "description": "Weather-resistant technical shells and urban outerwear.",
+                },
+                "vi": {
+                    "name": "Áo khoác ngoài",
+                    "description": "Áo khoác chống thời tiết và trang phục kỹ thuật đô thị.",
+                },
+            },
+        ),
+        "accessories": (
+            "Lightweight everyday carry slings, pouches, and utility accessories.",
+            {
+                "en": {
+                    "name": "Accessories",
+                    "description": "Lightweight everyday carry slings and utility accessories.",
+                },
+                "vi": {
+                    "name": "Phụ kiện",
+                    "description": "Túi đeo chéo siêu nhẹ và phụ kiện tiện ích hằng ngày.",
+                },
+            },
+        ),
+        "keyboards": (
+            "Precision CNC-machined mechanical keyboards and custom switches.",
+            {
+                "en": {
+                    "name": "Keyboards",
+                    "description": "Precision CNC-machined mechanical keyboards and kits.",
+                },
+                "vi": {
+                    "name": "Bàn phím cơ",
+                    "description": "Bàn phím cơ gia công CNC chính xác và bộ kit tùy chỉnh.",
+                },
+            },
+        ),
+        "audio": (
+            "Reference balanced desktop DACs and studio monitoring hardware.",
+            {
+                "en": {
+                    "name": "Desk Audio",
+                    "description": "Reference balanced desktop DACs and studio audio gear.",
+                },
+                "vi": {
+                    "name": "Âm thanh để bàn",
+                    "description": "Bộ giải mã DAC cân bằng chuẩn tham chiếu cho phòng thu.",
+                },
+            },
+        ),
+    }
+
+    product_backfills = {
+        "KURO-SHL-01": {
+            "en": {
+                "name": "3L Storm Anorak",
+                "description": (
+                    "Seam-taped 3-layer waterproof technical shell built for heavy rain."
+                ),
+                "seo_title": "3L Storm Anorak | Kuro Retail Group",
+                "seo_description": (
+                    "Waterproof 3-layer seam-taped shell jacket by Kuro Retail Group."
+                ),
+            },
+            "vi": {
+                "name": "Áo khoác Anorak chống bão 3 lớp",
+                "description": "Áo khoác kỹ thuật 3 lớp ép đường may chống thấm toàn diện.",
+                "seo_title": "Áo khoác Anorak chống bão 3 lớp | Tập đoàn Bán lẻ Kuro",
+                "seo_description": (
+                    "Áo khoác chống nước 3 lớp ép seam cao cấp từ Tập đoàn Bán lẻ Kuro."
+                ),
+            },
+        },
+        "KURO-ACC-04": {
+            "en": {
+                "name": "Dyneema Crossbody Sling",
+                "description": "4L ultra-light ripstop everyday carry sling with magnetic buckle.",
+                "seo_title": "Dyneema Crossbody Sling | Kuro Retail Group",
+                "seo_description": "4L Dyneema ripstop sling bag for modular urban utility.",
+            },
+            "vi": {
+                "name": "Túi đeo chéo Dyneema 4L",
+                "description": "Túi đeo chéo vải ripstop siêu nhẹ dung tích 4L có khóa nam châm.",
+                "seo_title": "Túi đeo chéo Dyneema 4L | Tập đoàn Bán lẻ Kuro",
+                "seo_description": (
+                    "Túi đeo chéo Dyneema bền nhẹ dành cho di chuyển đô thị hằng ngày."
+                ),
+            },
+        },
+        "VOLT-KB-75": {
+            "en": {
+                "name": "Volt75 CNC Kit",
+                "description": "6063 aluminum gasket-mount 75% mechanical keyboard kit.",
+                "seo_title": "Volt75 CNC Kit | Volt Hardware Labs",
+                "seo_description": (
+                    "Precision 6063 CNC aluminum gasket keyboard kit by Volt Hardware Labs."
+                ),
+            },
+            "vi": {
+                "name": "Bộ kit bàn phím CNC Volt75",
+                "description": "Bộ kit bàn phím cơ 75% vỏ nhôm CNC 6063 thiết kế gasket-mount.",
+                "seo_title": "Bộ kit bàn phím CNC Volt75 | Volt Hardware Labs",
+                "seo_description": (
+                    "Bàn phím cơ nhôm CNC 6063 chuẩn xác từ Phòng thí nghiệm Phần cứng Volt."
+                ),
+            },
+        },
+        "VOLT-DAC-01": {
+            "en": {
+                "name": "Balanced Studio DAC",
+                "description": "Dual AKM flagship balanced desktop DAC with XLR outputs.",
+                "seo_title": "Balanced Studio DAC | Volt Hardware Labs",
+                "seo_description": (
+                    "Dual AKM balanced studio digital-to-analog converter by Volt Hardware Labs."
+                ),
+            },
+            "vi": {
+                "name": "Bộ giải mã DAC phòng thu cân bằng",
+                "description": "DAC để bàn chip AKM kép xuất âm cân bằng chuẩn XLR phòng thu.",
+                "seo_title": "Bộ giải mã DAC phòng thu cân bằng | Volt Hardware Labs",
+                "seo_description": (
+                    "Thiết bị giải mã âm thanh cân bằng cao cấp từ Volt Hardware Labs."
+                ),
+            },
+        },
+    }
+
+    blog_translations = {
+        "en": {
+            "title": f"How {ctx.name} Connects Multi-Branch Retail, Accounting & Lookup",
+            "excerpt": (
+                "Inside our modular company workspace powered by isolated PostgreSQL "
+                "schemas and automated double-entry accounting."
+            ),
+            "body": (
+                "Every settled order automatically posts balanced debit/credit journal "
+                "entries and accrues the 1% platform fee settled on the 1st of each month."
+            ),
+            "seo_title": f"How {ctx.name} Connects Multi-Branch Retail, Accounting & Lookup",
+            "seo_description": (
+                "Inside our modular company workspace powered by isolated PostgreSQL "
+                "schemas and automated double-entry accounting."
+            ),
+        },
+        "vi": {
+            "title": (
+                f"Cách {ctx.name} kết nối bán lẻ đa chi nhánh, kế toán tự động & tra cứu chứng thực"
+            ),
+            "excerpt": (
+                "Khám phá kiến trúc không gian làm việc mô-đun với schema PostgreSQL cô lập "
+                "và hạch toán bút toán kép tự động."
+            ),
+            "body": (
+                "Mỗi đơn hàng thanh toán thành công tự động ghi nhận bút toán Nợ/Có cân đối "
+                "và trích lập phí nền tảng 1% quyết toán vào ngày mùng 1 hằng tháng."
+            ),
+            "seo_title": (
+                f"Cách {ctx.name} kết nối bán lẻ đa chi nhánh, kế toán & tra cứu chứng thực"
+            ),
+            "seo_description": (
+                "Kiến trúc không gian làm việc mô-đun với PostgreSQL cô lập và kế toán tự động."
+            ),
+        },
+    }
+
+    lookup_code = f"VER-{ctx.slug[:4].upper()}-2026"
+    lookup_desc = (
+        "Full provenance dossier covering manufacturing batch inspection, "
+        "authorized branch origin, and 24-month official warranty coverage."
+    )
+    lookup_translations = {
+        "en": {
+            "subject_name": f"{ctx.name} Batch #2026-04 Official Certificate",
+            "summary": "Official warranty & batch provenance certificate.",
+            "description": lookup_desc,
+        },
+        "vi": {
+            "subject_name": f"Chứng nhận lô hàng chính hãng #2026-04 — {ctx.name}",
+            "summary": "Chứng chỉ bảo hành chính hãng & truy xuất nguồn gốc lô hàng.",
+            "description": (
+                "Hồ sơ nguồn gốc đầy đủ gồm kiểm định lô sản xuất, chi nhánh phân phối "
+                "ủy quyền và chế độ bảo hành chính hãng 24 tháng."
+            ),
+        },
+    }
+
+    with company_session(ctx) as conn:
+        if ctx.slug in logo_by_slug:
+            conn.execute(
+                text(
+                    "UPDATE workspace_ui_configs SET logo_url = :logo "
+                    "WHERE company_id = :cid AND logo_url IS NULL"
+                ),
+                {"logo": logo_by_slug[ctx.slug], "cid": ctx.company_id},
+            )
+        conn.execute(
+            text(
+                "UPDATE workspace_ui_configs "
+                "SET storefront_sidebar_json = CAST(:sf_sb AS jsonb) "
+                "WHERE company_id = :cid AND storefront_sidebar_json = '[]'::jsonb"
+            ),
+            {"sf_sb": json.dumps(default_storefront_sidebar), "cid": ctx.company_id},
+        )
+        conn.execute(
+            text(
+                "UPDATE workspace_ui_configs "
+                "SET translations_json = CAST(:tr AS jsonb) "
+                "WHERE company_id = :cid AND translations_json = '{}'::jsonb"
+            ),
+            {"tr": json.dumps(ws_translations), "cid": ctx.company_id},
+        )
+
+        for bcode, bdesc, btrans in branch_backfills:
+            conn.execute(
+                text(
+                    "UPDATE branches SET description = :desc "
+                    "WHERE code = :code AND (description IS NULL OR description = '')"
+                ),
+                {"desc": bdesc, "code": bcode},
+            )
+            conn.execute(
+                text(
+                    "UPDATE branches SET translations_json = CAST(:tr AS jsonb) "
+                    "WHERE code = :code AND translations_json = '{}'::jsonb"
+                ),
+                {"tr": json.dumps(btrans), "code": bcode},
+            )
+
+        for cslug, (cdesc, ctrans) in category_backfills.items():
+            conn.execute(
+                text(
+                    "UPDATE categories SET description = :desc "
+                    "WHERE slug = :slug AND (description IS NULL OR description = '')"
+                ),
+                {"desc": cdesc, "slug": cslug},
+            )
+            conn.execute(
+                text(
+                    "UPDATE categories SET translations_json = CAST(:tr AS jsonb) "
+                    "WHERE slug = :slug AND translations_json = '{}'::jsonb"
+                ),
+                {"tr": json.dumps(ctrans), "slug": cslug},
+            )
+
+        for sku, ptrans in product_backfills.items():
+            conn.execute(
+                text(
+                    "UPDATE products SET translations_json = CAST(:tr AS jsonb) "
+                    "WHERE upper(sku) = :sku AND translations_json = '{}'::jsonb"
+                ),
+                {"tr": json.dumps(ptrans), "sku": sku},
+            )
+
+        conn.execute(
+            text(
+                "UPDATE blog_posts SET translations_json = CAST(:tr AS jsonb) "
+                "WHERE slug = 'launch-multi-branch-platform' AND translations_json = '{}'::jsonb"
+            ),
+            {"tr": json.dumps(blog_translations)},
+        )
+
+        conn.execute(
+            text(
+                "UPDATE lookup_records SET description = :desc "
+                "WHERE upper(record_code) = :code AND (description IS NULL OR description = '')"
+            ),
+            {"desc": lookup_desc, "code": lookup_code},
+        )
+        conn.execute(
+            text(
+                "UPDATE lookup_records SET translations_json = CAST(:tr AS jsonb) "
+                "WHERE upper(record_code) = :code AND translations_json = '{}'::jsonb"
+            ),
+            {"tr": json.dumps(lookup_translations), "code": lookup_code},
+        )
 
 
 def backfill_seeded_visuals(ctx: CompanyContext) -> None:

@@ -209,6 +209,34 @@ class AsyncJobsApplicationService:
             },
         }
 
+    def list_jobs_paginated(
+        self,
+        ctx: CompanyContext,
+        *,
+        status: str | None = None,
+        job_type: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[dict[str, Any], int]:
+        jobs, total_count = self._jobs.list_jobs_paginated(
+            ctx,
+            status=status,
+            job_type=job_type,
+            page=page,
+            page_size=page_size,
+        )
+        return (
+            {
+                "cloud_provider": self._cloud.provider,
+                "jobs": jobs,
+                "dlq": {
+                    QueueLane.FAST.value: self._cloud.queue.list_dlq(QueueLane.FAST.value),
+                    QueueLane.BATCH.value: self._cloud.queue.list_dlq(QueueLane.BATCH.value),
+                },
+            },
+            total_count,
+        )
+
     def download_export(self, ctx: CompanyContext, job_id: UUID) -> tuple[str, bytes]:
         key = self._jobs.get_completed_export_storage_key(ctx, job_id)
         return key.rsplit("/", 1)[-1], self._cloud.storage.get_object(

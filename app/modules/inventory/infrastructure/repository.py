@@ -74,6 +74,75 @@ class SqlAlchemyInventoryRepository:
                 for r in rows
             ]
 
+    def list_inventory_paginated(
+        self,
+        ctx: CompanyContext,
+        *,
+        branch_id: str | None = None,
+        product_id: str | None = None,
+        q: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        from_clause = (
+            "FROM branch_inventory bi "
+            "JOIN branches b ON b.id = bi.branch_id "
+            "JOIN products p ON p.id = bi.product_id "
+        )
+        where_clauses = ["1=1"]
+        params: dict[str, Any] = {}
+        if branch_id:
+            where_clauses.append("bi.branch_id = :bid")
+            params["bid"] = _parse_uuid(branch_id, "branch_id")
+        if product_id:
+            where_clauses.append("bi.product_id = :pid")
+            params["pid"] = _parse_uuid(product_id, "product_id")
+        clean_q = q.strip() if q else ""
+        if clean_q:
+            pattern = f"%{clean_q}%"
+            where_clauses.append(
+                "(p.sku ILIKE :q_sku OR p.name ILIKE :q_name OR b.name ILIKE :q_branch)"
+            )
+            params["q_sku"] = pattern
+            params["q_name"] = pattern
+            params["q_branch"] = pattern
+
+        where_sql = "WHERE " + " AND ".join(where_clauses)
+        offset = (page - 1) * page_size
+        with company_session(ctx) as conn:
+            total_count = int(
+                conn.execute(text(f"SELECT COUNT(*) {from_clause}{where_sql}"), params).scalar_one()
+            )
+            rows = (
+                conn.execute(
+                    text(
+                        "SELECT bi.id, bi.branch_id, b.name AS branch_name, "
+                        "b.code AS branch_code, bi.product_id, p.sku, p.name AS product_name, "
+                        f"bi.stock_qty, bi.updated_at {from_clause}{where_sql} "
+                        "ORDER BY p.sku ASC, b.is_headquarters DESC, b.name ASC, bi.id ASC "
+                        "LIMIT :limit_val OFFSET :offset_val"
+                    ),
+                    {**params, "limit_val": page_size, "offset_val": offset},
+                )
+                .mappings()
+                .all()
+            )
+            items = [
+                {
+                    "id": str(r["id"]),
+                    "branch_id": str(r["branch_id"]),
+                    "branch_name": str(r["branch_name"]),
+                    "branch_code": str(r["branch_code"]),
+                    "product_id": str(r["product_id"]),
+                    "sku": str(r["sku"]),
+                    "product_name": str(r["product_name"]),
+                    "stock_qty": int(r["stock_qty"]),
+                    "updated_at": r["updated_at"].isoformat(),
+                }
+                for r in rows
+            ]
+            return items, total_count
+
     def upsert_stock(
         self,
         ctx: CompanyContext,
@@ -192,6 +261,69 @@ class SqlAlchemyInventoryRepository:
                 }
                 for r in rows
             ]
+
+    def list_transfers_paginated(
+        self,
+        ctx: CompanyContext,
+        *,
+        branch_id: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        from_clause = (
+            "FROM stock_transfers st "
+            "JOIN products p ON p.id = st.product_id "
+            "JOIN branches fb ON fb.id = st.from_branch_id "
+            "JOIN branches tb ON tb.id = st.to_branch_id "
+        )
+        where_clauses = ["1=1"]
+        params: dict[str, Any] = {}
+        if branch_id:
+            bid = _parse_uuid(branch_id, "branch_id")
+            where_clauses.append("(st.from_branch_id = :fbid OR st.to_branch_id = :tbid)")
+            params["fbid"] = bid
+            params["tbid"] = bid
+
+        where_sql = "WHERE " + " AND ".join(where_clauses)
+        offset = (page - 1) * page_size
+        with company_session(ctx) as conn:
+            total_count = int(
+                conn.execute(text(f"SELECT COUNT(*) {from_clause}{where_sql}"), params).scalar_one()
+            )
+            rows = (
+                conn.execute(
+                    text(
+                        "SELECT st.id, st.product_id, p.sku, p.name AS product_name, "
+                        "st.from_branch_id, fb.name AS from_branch_name, "
+                        "st.to_branch_id, tb.name AS to_branch_name, "
+                        "st.quantity, st.notes, st.transferred_by_email, st.created_at "
+                        f"{from_clause}{where_sql} "
+                        "ORDER BY st.created_at DESC, st.id ASC "
+                        "LIMIT :limit_val OFFSET :offset_val"
+                    ),
+                    {**params, "limit_val": page_size, "offset_val": offset},
+                )
+                .mappings()
+                .all()
+            )
+            items = [
+                {
+                    "id": str(r["id"]),
+                    "product_id": str(r["product_id"]),
+                    "sku": str(r["sku"]),
+                    "product_name": str(r["product_name"]),
+                    "from_branch_id": str(r["from_branch_id"]),
+                    "from_branch_name": str(r["from_branch_name"]),
+                    "to_branch_id": str(r["to_branch_id"]),
+                    "to_branch_name": str(r["to_branch_name"]),
+                    "quantity": int(r["quantity"]),
+                    "notes": str(r["notes"]),
+                    "transferred_by_email": str(r["transferred_by_email"]),
+                    "created_at": r["created_at"].isoformat(),
+                }
+                for r in rows
+            ]
+            return items, total_count
 
     def transfer_stock(
         self,

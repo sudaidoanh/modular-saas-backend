@@ -230,6 +230,65 @@ class SqlAlchemyIdentityRepository:
             )
         return members
 
+    def list_team_paginated(
+        self,
+        ctx: CompanyContext,
+        *,
+        q: str | None = None,
+        role: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        branch_map = self._load_branch_map(ctx)
+        from_clause = "FROM public.company_memberships m JOIN public.users u ON u.id = m.user_id "
+        where_clauses = ["m.company_id = :cid"]
+        params: dict[str, Any] = {"cid": ctx.company_id}
+        clean_role = role.strip() if role else ""
+        if clean_role:
+            where_clauses.append("m.role = :role_val")
+            params["role_val"] = clean_role
+        clean_q = q.strip() if q else ""
+        if clean_q:
+            pattern = f"%{clean_q}%"
+            where_clauses.append("(u.email ILIKE :q_email OR u.full_name ILIKE :q_name)")
+            params["q_email"] = pattern
+            params["q_name"] = pattern
+
+        where_sql = "WHERE " + " AND ".join(where_clauses)
+        offset = (page - 1) * page_size
+        with control_session() as conn:
+            total_count = int(
+                conn.execute(text(f"SELECT COUNT(*) {from_clause}{where_sql}"), params).scalar_one()
+            )
+            rows = (
+                conn.execute(
+                    text(
+                        "SELECT m.user_id, u.email, u.full_name, m.role, m.branch_id "
+                        f"{from_clause}{where_sql} "
+                        "ORDER BY m.created_at ASC, u.email ASC "
+                        "LIMIT :limit_val OFFSET :offset_val"
+                    ),
+                    {**params, "limit_val": page_size, "offset_val": offset},
+                )
+                .mappings()
+                .all()
+            )
+
+        members: list[dict[str, Any]] = []
+        for r in rows:
+            bid = UUID(str(r["branch_id"])) if r["branch_id"] else None
+            members.append(
+                self._serialize_member(
+                    user_id=UUID(str(r["user_id"])),
+                    email=str(r["email"]),
+                    full_name=str(r["full_name"]),
+                    role=str(r["role"]),
+                    branch_id=bid,
+                    branch_name=branch_map.get(str(bid)) if bid else None,
+                )
+            )
+        return members, total_count
+
     def invite_member(
         self,
         ctx: CompanyContext,

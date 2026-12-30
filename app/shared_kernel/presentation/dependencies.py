@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from urllib.parse import urlparse
 
-from fastapi import Depends, Header, HTTPException, Request
+from fastapi import Depends, Header, HTTPException, Query, Request
 
 from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
 from app.shared_kernel.domain.constants import RESERVED_SUBDOMAINS, ModuleKey, Permission
@@ -56,6 +56,25 @@ def resolve_company_slug(
 
 
 def get_company_context(slug: str = Depends(resolve_company_slug)) -> CompanyContext:
+    try:
+        return SqlAlchemyCompanyRepository().get_active_company_by_slug(slug)
+    except NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+def resolve_company_slug_with_query(
+    request: Request,
+    company: str | None = Query(default=None),
+    x_company_slug: str | None = Header(default=None, alias="X-Company-Slug"),
+) -> str:
+    if company and company.strip():
+        return company.strip().lower()
+    return resolve_company_slug(request, x_company_slug=x_company_slug)
+
+
+def get_company_context_with_query(
+    slug: str = Depends(resolve_company_slug_with_query),
+) -> CompanyContext:
     try:
         return SqlAlchemyCompanyRepository().get_active_company_by_slug(slug)
     except NotFoundError as exc:

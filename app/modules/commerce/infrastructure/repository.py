@@ -46,16 +46,20 @@ class SqlAlchemyCommerceRepository:
         self,
         ctx: CompanyContext,
         category_slug: str | None = None,
+        category_id: str | None = None,
         branch_id: str | None = None,
         q: str | None = None,
+        active_only: bool = False,
         page: int = 1,
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
         return self._catalog.list_products_paginated(
             ctx,
             category_slug=category_slug,
+            category_id=category_id,
             branch_id=branch_id,
             q=q,
+            active_only=active_only,
             page=page,
             page_size=page_size,
         )

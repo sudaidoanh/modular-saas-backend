@@ -10,6 +10,7 @@ class CategoryCreateRequest(BaseModel):
     icon: str = "tag"
     sort_order: int = 0
     is_visible: bool = True
+    translations: dict[str, dict[str, str]] = Field(default_factory=dict)
 
 
 class CategoryUpdateRequest(BaseModel):
@@ -18,6 +19,7 @@ class CategoryUpdateRequest(BaseModel):
     description: str | None = None
     sort_order: int | None = None
     is_visible: bool | None = None
+    translations: dict[str, dict[str, str]] | None = None
     version_lock: int | None = Field(default=None, ge=1)
 
 
@@ -30,6 +32,7 @@ class ProductCreateRequest(BaseModel):
     price_cents: int = Field(..., ge=0)
     stock_qty: int = Field(default=10, ge=0)
     image_url: str | None = None
+    translations: dict[str, dict[str, str]] = Field(default_factory=dict)
 
 
 class ProductUpdateRequest(BaseModel):
@@ -41,6 +44,7 @@ class ProductUpdateRequest(BaseModel):
     stock_qty: int | None = Field(default=None, ge=0)
     image_url: str | None = None
     is_active: bool | None = None
+    translations: dict[str, dict[str, str]] | None = None
     version_lock: int | None = Field(default=None, ge=1)
 
 

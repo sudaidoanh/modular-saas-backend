@@ -48,7 +48,7 @@ def test_platform_presentation_schemas_and_split_routers_exist() -> None:
     for schema_name in expected_schemas:
         assert hasattr(schemas, schema_name), f"Missing schema {schema_name}"
 
-    assert len(platform_admin_router.router.routes) == 9
+    assert len(platform_admin_router.router.routes) == 10
     assert len(company_billing_router.router.routes) == 4
     assert len(payments_router.router.routes) == 2
 
