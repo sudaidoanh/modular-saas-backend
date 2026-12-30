@@ -17,11 +17,14 @@ COMPANY_TABLES: tuple[str, ...] = (
     "products",
     "orders",
     "order_items",
+    "order_refunds",
     "payment_ledger",
     "chart_of_accounts",
     "journal_entries",
     "journal_lines",
+    "accounting_period_locks",
     "employees",
+    "payroll_runs",
     "lookup_records",
     "lookup_orders",
     "blog_posts",
@@ -96,6 +99,7 @@ class PaymentStatus(StrEnum):
     UNPAID = "unpaid"
     PAID = "paid"
     FAILED = "failed"
+    PARTIALLY_REFUNDED = "partially_refunded"
     REFUNDED = "refunded"
 
 

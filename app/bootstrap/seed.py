@@ -10,6 +10,7 @@ from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRe
 from app.platform.plans.infrastructure.repository import SqlAlchemyPlanRepository
 from app.shared_kernel.domain.constants import PlanCode, Role
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.db.company_ddl import provision_company_schema
 from app.shared_kernel.infrastructure.db.control_ddl import init_control_plane
 from app.shared_kernel.infrastructure.db.session import admin_transaction, company_session
 from app.shared_kernel.infrastructure.security.jwt_service import hash_password
@@ -344,6 +345,17 @@ def bootstrap_and_seed() -> None:
 
     SqlAlchemyPlanRepository().seed_default_plans()
     comp_repo = SqlAlchemyCompanyRepository()
+    acct_repo = SqlAlchemyAccountingRepository()
+
+    # Idempotently upgrade all existing active company schemas & Chart of Accounts on startup
+    active_companies = [c for c in comp_repo.list_companies() if c["status"] == "active"]
+    if active_companies:
+        with admin_transaction() as conn:
+            for comp in active_companies:
+                provision_company_schema(conn, str(comp["schema_name"]))
+        for comp in active_companies:
+            existing_ctx = comp_repo.get_active_company_by_slug(str(comp["slug"]))
+            acct_repo.seed_chart_of_accounts(existing_ctx)
 
     seeded_companies: dict[str, CompanyContext] = {}
     for slug, name, industry, owner_email, plan_code in (
