@@ -6,7 +6,7 @@ from typing import Any
 from sqlalchemy import text
 
 from app.shared_kernel.domain.constants import ModuleKey, PlanCode
-from app.shared_kernel.domain.exceptions import NotFoundError, ValidationError
+from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError, ValidationError
 from app.shared_kernel.infrastructure.db.session import control_session
 
 DEFAULT_PLANS: tuple[dict[str, Any], ...] = (
@@ -82,14 +82,14 @@ class SqlAlchemyPlanRepository:
                 conn.execute(
                     text(
                         "SELECT code, name, monthly_price_cents, commission_rate_bps, "
-                        "max_branches, included_modules, description "
+                        "max_branches, included_modules, description, version_lock "
                         "FROM public.plans ORDER BY monthly_price_cents ASC"
                     )
                 )
                 .mappings()
                 .all()
             )
-            return [dict(r) for r in rows]
+            return [{**dict(r), "version_lock": int(r["version_lock"])} for r in rows]
 
     def get_plan(self, code: str) -> dict[str, Any] | None:
         with control_session() as conn:
@@ -97,7 +97,7 @@ class SqlAlchemyPlanRepository:
                 conn.execute(
                     text(
                         "SELECT code, name, monthly_price_cents, commission_rate_bps, "
-                        "max_branches, included_modules, description "
+                        "max_branches, included_modules, description, version_lock "
                         "FROM public.plans WHERE code = :code"
                     ),
                     {"code": code},
@@ -105,7 +105,7 @@ class SqlAlchemyPlanRepository:
                 .mappings()
                 .first()
             )
-            return dict(row) if row else None
+            return {**dict(row), "version_lock": int(row["version_lock"])} if row else None
 
     def update_plan(self, plan_code: str, data: dict[str, Any]) -> dict[str, Any]:
         set_clauses: list[str] = []
@@ -136,20 +136,34 @@ class SqlAlchemyPlanRepository:
             set_clauses.append("description = :description")
             params["description"] = description.strip()
 
+        expected_version = data.get("version_lock")
         if not set_clauses:
             existing = self.get_plan(plan_code)
             if not existing:
                 raise NotFoundError(f"Plan '{plan_code}' not found")
+            if expected_version is not None and int(existing["version_lock"]) != int(
+                expected_version
+            ):
+                raise ConflictError(
+                    f"Stale record version: expected v{expected_version}, "
+                    f"current v{int(existing['version_lock'])} — reload and retry"
+                )
             return existing
+
+        set_clauses.append("version_lock = version_lock + 1")
+        where_sql = "WHERE code = :code"
+        if expected_version is not None:
+            where_sql += " AND version_lock = :expected_version"
+            params["expected_version"] = int(expected_version)
 
         with control_session() as conn:
             row = (
                 conn.execute(
                     text(
                         f"UPDATE public.plans SET {', '.join(set_clauses)} "
-                        "WHERE code = :code "
+                        f"{where_sql} "
                         "RETURNING code, name, monthly_price_cents, commission_rate_bps, "
-                        "max_branches, included_modules, description"
+                        "max_branches, included_modules, description, version_lock"
                     ),
                     params,
                 )
@@ -157,5 +171,18 @@ class SqlAlchemyPlanRepository:
                 .first()
             )
             if not row:
+                cur = (
+                    conn.execute(
+                        text("SELECT version_lock FROM public.plans WHERE code = :code"),
+                        {"code": plan_code},
+                    )
+                    .mappings()
+                    .first()
+                )
+                if cur:
+                    raise ConflictError(
+                        f"Stale record version: expected v{expected_version}, "
+                        f"current v{int(cur['version_lock'])} — reload and retry"
+                    )
                 raise NotFoundError(f"Plan '{plan_code}' not found")
-            return dict(row)
+            return {**dict(row), "version_lock": int(row["version_lock"])}

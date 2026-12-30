@@ -165,6 +165,34 @@ class SqlAlchemyIdentityRepository:
             "is_active": True,
         }
 
+    def get_team_member(self, ctx: CompanyContext, user_id: UUID) -> dict[str, Any]:
+        with control_session() as conn:
+            row = (
+                conn.execute(
+                    text(
+                        "SELECT m.user_id, u.email, u.full_name, m.role, m.branch_id "
+                        "FROM public.company_memberships m "
+                        "JOIN public.users u ON u.id = m.user_id "
+                        "WHERE m.company_id = :cid AND m.user_id = :uid"
+                    ),
+                    {"cid": ctx.company_id, "uid": user_id},
+                )
+                .mappings()
+                .first()
+            )
+        if not row:
+            raise NotFoundError(f"Team member '{user_id}' not found in company '{ctx.slug}'")
+        bid = UUID(str(row["branch_id"])) if row["branch_id"] else None
+        branch_name = self._load_branch_map(ctx).get(str(bid)) if bid else None
+        return self._serialize_member(
+            user_id=UUID(str(row["user_id"])),
+            email=str(row["email"]),
+            full_name=str(row["full_name"]),
+            role=str(row["role"]),
+            branch_id=bid,
+            branch_name=branch_name,
+        )
+
     def list_team(self, ctx: CompanyContext) -> list[dict[str, Any]]:
         branch_map = self._load_branch_map(ctx)
         with control_session() as conn:

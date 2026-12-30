@@ -19,3 +19,4 @@ class WorkspaceLayoutUpdateRequest(BaseModel):
     homepage_blocks: list[dict[str, Any]] = Field(default_factory=list)
     sidebar_items: list[dict[str, Any]] = Field(default_factory=list)
     dashboard_panels: list[dict[str, Any]] = Field(default_factory=list)
+    version_lock: int | None = Field(default=None, ge=1)

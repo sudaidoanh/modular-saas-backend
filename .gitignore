@@ -7,6 +7,7 @@ venv/
 .ruff_cache/
 *.egg-info/
 .env
+.secret/
 .local_storage/
 *.log
 .DS_Store

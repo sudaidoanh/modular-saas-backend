@@ -26,6 +26,9 @@ class LookupApplicationService:
     def list_admin_records(self, ctx: CompanyContext) -> list[dict[str, Any]]:
         return self._lookup.list_admin_records(ctx)
 
+    def get_admin_record(self, ctx: CompanyContext, record_id: UUID) -> dict[str, Any]:
+        return self._lookup.get_admin_record(ctx, record_id)
+
     def create_record(self, ctx: CompanyContext, data: dict[str, Any]) -> dict[str, Any]:
         return self._lookup.create_record(ctx, data)
 

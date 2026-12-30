@@ -11,7 +11,8 @@ from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.session import company_session
 
 _BRANCH_COLUMNS = (
-    "id, code, name, city, address, manager_name, is_headquarters, is_active, created_at"
+    "id, code, name, city, address, manager_name, is_headquarters, is_active, "
+    "version_lock, created_at"
 )
 
 
@@ -27,6 +28,7 @@ class SqlAlchemyBranchRepository:
             "manager_name": str(row["manager_name"]),
             "is_headquarters": bool(row["is_headquarters"]),
             "is_active": bool(row["is_active"]),
+            "version_lock": int(row["version_lock"]),
             "created_at": row["created_at"].isoformat(),
         }
 
@@ -56,6 +58,10 @@ class SqlAlchemyBranchRepository:
         )
         if other_active == 0:
             raise ValidationError("Cannot archive the last active branch")
+
+    def get_branch(self, ctx: CompanyContext, branch_id: UUID) -> dict[str, Any]:
+        with company_session(ctx) as conn:
+            return self._serialize_branch(self._get_branch_or_404(conn, branch_id))
 
     def list_branches(self, ctx: CompanyContext) -> list[dict[str, Any]]:
         with company_session(ctx) as conn:
@@ -104,7 +110,12 @@ class SqlAlchemyBranchRepository:
                 )
         except IntegrityError as exc:
             raise ConflictError(f"Branch code '{data['code']}' already exists") from exc
-        return {**data, "id": str(bid), "code": str(data["code"]).strip().upper()}
+        return {
+            **data,
+            "id": str(bid),
+            "code": str(data["code"]).strip().upper(),
+            "version_lock": 1,
+        }
 
     def update_branch(
         self, ctx: CompanyContext, branch_id: UUID, data: dict[str, Any]
@@ -151,20 +162,49 @@ class SqlAlchemyBranchRepository:
                 set_clauses.append("is_active = :active_val")
                 params["active_val"] = data["is_active"]
 
+            expected_version = data.get("version_lock")
             if not set_clauses:
+                if expected_version is not None and int(existing["version_lock"]) != int(
+                    expected_version
+                ):
+                    raise ConflictError(
+                        f"Stale record version: expected v{expected_version}, "
+                        f"current v{int(existing['version_lock'])} — reload and retry"
+                    )
                 return self._serialize_branch(existing)
+
+            set_clauses.append("version_lock = version_lock + 1")
+            where_sql = "WHERE id = :branch_id"
+            if expected_version is not None:
+                where_sql += " AND version_lock = :expected_version"
+                params["expected_version"] = int(expected_version)
 
             updated = (
                 conn.execute(
                     text(
                         f"UPDATE branches SET {', '.join(set_clauses)} "
-                        f"WHERE id = :branch_id RETURNING {_BRANCH_COLUMNS}"
+                        f"{where_sql} RETURNING {_BRANCH_COLUMNS}"
                     ),
                     params,
                 )
                 .mappings()
-                .one()
+                .first()
             )
+            if not updated:
+                current_row = (
+                    conn.execute(
+                        text("SELECT version_lock FROM branches WHERE id = :branch_id"),
+                        {"branch_id": branch_id},
+                    )
+                    .mappings()
+                    .first()
+                )
+                if current_row:
+                    raise ConflictError(
+                        f"Stale record version: expected v{expected_version}, "
+                        f"current v{int(current_row['version_lock'])} — reload and retry"
+                    )
+                raise NotFoundError(f"Branch '{branch_id}' not found")
             return self._serialize_branch(updated)
 
     def archive_branch(self, ctx: CompanyContext, branch_id: UUID) -> dict[str, Any]:
@@ -174,7 +214,7 @@ class SqlAlchemyBranchRepository:
             archived = (
                 conn.execute(
                     text(
-                        f"UPDATE branches SET is_active = FALSE "
+                        f"UPDATE branches SET is_active = FALSE, version_lock = version_lock + 1 "
                         f"WHERE id = :id RETURNING {_BRANCH_COLUMNS}"
                     ),
                     {"id": branch_id},

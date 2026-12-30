@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Header, Query, Response
 
 from app.modules.hrm.application.service import HrmApplicationService
 from app.modules.hrm.presentation.schemas import (
@@ -24,6 +24,7 @@ from app.shared_kernel.presentation.dependencies import (
     require_module_enabled,
 )
 from app.shared_kernel.presentation.exception_handlers import raise_http_from_domain
+from app.shared_kernel.presentation.idempotency import execute_idempotent
 
 router = APIRouter(prefix="/api/admin/hrm", tags=["hrm"])
 
@@ -53,16 +54,45 @@ def list_employees(
     return items
 
 
+@router.get("/employees/{employee_id}")
+def get_employee(
+    employee_id: UUID,
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.HRM)),
+    principal: AuthPrincipal = Depends(require_company_permission(Permission.HRM_READ)),
+) -> dict[str, Any]:
+    service = HrmApplicationService()
+    try:
+        existing_branch_id = service.get_employee_branch_id(ctx, employee_id)
+    except DomainError as exc:
+        raise_http_from_domain(exc)
+    enforce_branch_scope(principal, ctx.slug, existing_branch_id)
+    try:
+        return service.get_employee(ctx, employee_id)
+    except DomainError as exc:
+        raise_http_from_domain(exc)
+
+
 @router.post("/employees", status_code=201)
 def create_employee(
     body: EmployeeCreateRequest,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.HRM)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.HRM_WRITE)),
 ) -> dict[str, Any]:
     data = body.model_dump()
     try:
         data["branch_id"] = resolve_hrm_branch_scope(principal, ctx.slug, body.branch_id)
-        return HrmApplicationService().create_employee(ctx, data)
+        return execute_idempotent(
+            idempotency_key,
+            "POST",
+            "/api/admin/hrm/employees",
+            data,
+            response,
+            lambda: HrmApplicationService().create_employee(ctx, data),
+            ctx=ctx,
+            success_status=201,
+        )
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -124,17 +154,29 @@ def list_payroll_runs(
 @router.post("/payroll/run", status_code=201)
 def run_monthly_payroll(
     body: PayrollRunRequest,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.HRM)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.HRM_WRITE)),
 ) -> dict[str, Any]:
+    payload = body.model_dump()
     try:
         effective_branch = resolve_hrm_branch_scope(principal, ctx.slug, body.branch_id)
         validate_pay_month(body.pay_month)
-        return HrmApplicationService().run_monthly_payroll(
-            ctx,
-            pay_month=body.pay_month,
-            branch_id=effective_branch,
-            principal=principal,
+        return execute_idempotent(
+            idempotency_key,
+            "POST",
+            "/api/admin/hrm/payroll/run",
+            payload,
+            response,
+            lambda: HrmApplicationService().run_monthly_payroll(
+                ctx,
+                pay_month=body.pay_month,
+                branch_id=effective_branch,
+                principal=principal,
+            ),
+            ctx=ctx,
+            success_status=201,
         )
     except DomainError as exc:
         raise_http_from_domain(exc)

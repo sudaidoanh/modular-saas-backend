@@ -17,7 +17,7 @@ from app.platform.billing.infrastructure.repository import (
     calculate_commission_cents,
 )
 from app.shared_kernel.domain.constants import DEFAULT_CURRENCY, OrderStatus, PaymentStatus
-from app.shared_kernel.domain.exceptions import NotFoundError, ValidationError
+from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError, ValidationError
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.session import company_session
 
@@ -182,6 +182,7 @@ class SqlAlchemyOrderRepository:
             "payment_status": PaymentStatus.UNPAID.value,
             "customer_email": customer_email.strip(),
             "customer_name": customer_name.strip(),
+            "version_lock": 1,
         }
 
     def list_orders(
@@ -190,7 +191,7 @@ class SqlAlchemyOrderRepository:
         query = (
             "SELECT o.id, o.branch_id, b.name AS branch_name, o.order_number, o.customer_email, "
             "o.customer_name, o.status, o.payment_status, o.total_cents, o.commission_cents, "
-            "o.refunded_cents, o.currency, o.notes, o.created_at "
+            "o.refunded_cents, o.currency, o.notes, o.version_lock, o.created_at "
             "FROM orders o JOIN branches b ON b.id = o.branch_id "
         )
         params: dict[str, Any] = {}
@@ -205,6 +206,7 @@ class SqlAlchemyOrderRepository:
                     **dict(r),
                     "id": str(r["id"]),
                     "branch_id": str(r["branch_id"]),
+                    "version_lock": int(r["version_lock"]),
                     "created_at": r["created_at"].isoformat(),
                 }
                 for r in rows
@@ -252,7 +254,7 @@ class SqlAlchemyOrderRepository:
                         "SELECT o.id, o.branch_id, b.name AS branch_name, o.order_number, "
                         "o.customer_email, o.customer_name, o.status, o.payment_status, "
                         "o.total_cents, o.commission_cents, o.refunded_cents, o.currency, "
-                        f"o.notes, o.created_at {from_clause}{where_sql} "
+                        f"o.notes, o.version_lock, o.created_at {from_clause}{where_sql} "
                         "ORDER BY o.created_at DESC LIMIT :limit_val OFFSET :offset_val"
                     ),
                     {**params, "limit_val": page_size, "offset_val": offset},
@@ -265,11 +267,89 @@ class SqlAlchemyOrderRepository:
                     **dict(r),
                     "id": str(r["id"]),
                     "branch_id": str(r["branch_id"]),
+                    "version_lock": int(r["version_lock"]),
                     "created_at": r["created_at"].isoformat(),
                 }
                 for r in rows
             ]
             return items, total_count
+
+    def get_order_detail(self, ctx: CompanyContext, order_id: UUID) -> dict[str, Any]:
+        with company_session(ctx) as conn:
+            order = (
+                conn.execute(
+                    text(
+                        "SELECT o.id, o.branch_id, b.name AS branch_name, o.order_number, "
+                        "o.customer_email, o.customer_name, o.status, o.payment_status, "
+                        "o.total_cents, o.commission_cents, o.refunded_cents, o.currency, "
+                        "o.notes, o.version_lock, o.created_at, o.updated_at "
+                        "FROM orders o JOIN branches b ON b.id = o.branch_id "
+                        "WHERE o.id = :oid"
+                    ),
+                    {"oid": order_id},
+                )
+                .mappings()
+                .first()
+            )
+            if not order:
+                raise NotFoundError("Order not found")
+
+            item_rows = (
+                conn.execute(
+                    text(
+                        "SELECT id, product_id, product_name, sku, quantity, unit_price_cents "
+                        "FROM order_items WHERE order_id = :oid ORDER BY product_name ASC"
+                    ),
+                    {"oid": order_id},
+                )
+                .mappings()
+                .all()
+            )
+            refund_rows = (
+                conn.execute(
+                    text(
+                        "SELECT id, order_id, branch_id, amount_cents, commission_reversal_cents, "
+                        "reason, restock_items, refunded_by_email, created_at "
+                        "FROM order_refunds WHERE order_id = :oid ORDER BY created_at DESC"
+                    ),
+                    {"oid": order_id},
+                )
+                .mappings()
+                .all()
+            )
+            return {
+                **dict(order),
+                "id": str(order["id"]),
+                "branch_id": str(order["branch_id"]),
+                "version_lock": int(order["version_lock"]),
+                "created_at": order["created_at"].isoformat(),
+                "updated_at": order["updated_at"].isoformat(),
+                "items": [
+                    {
+                        "id": str(i["id"]),
+                        "product_id": str(i["product_id"]) if i["product_id"] else None,
+                        "product_name": str(i["product_name"]),
+                        "sku": str(i["sku"]),
+                        "quantity": int(i["quantity"]),
+                        "unit_price_cents": int(i["unit_price_cents"]),
+                    }
+                    for i in item_rows
+                ],
+                "refunds": [
+                    {
+                        "id": str(r["id"]),
+                        "order_id": str(r["order_id"]),
+                        "branch_id": str(r["branch_id"]),
+                        "amount_cents": int(r["amount_cents"]),
+                        "commission_reversal_cents": int(r["commission_reversal_cents"]),
+                        "reason": str(r["reason"]),
+                        "restock_items": bool(r["restock_items"]),
+                        "refunded_by_email": str(r["refunded_by_email"]),
+                        "created_at": r["created_at"].isoformat(),
+                    }
+                    for r in refund_rows
+                ],
+            }
 
     def get_order_branch_id(self, ctx: CompanyContext, order_id: UUID) -> str:
         with company_session(ctx) as conn:
@@ -286,26 +366,52 @@ class SqlAlchemyOrderRepository:
             return str(row["branch_id"])
 
     def update_order_status(
-        self, ctx: CompanyContext, order_id: UUID, status: str, notes: str | None = None
+        self,
+        ctx: CompanyContext,
+        order_id: UUID,
+        status: str,
+        notes: str | None = None,
+        expected_version: int | None = None,
     ) -> dict[str, Any]:
         if status not in {s.value for s in OrderStatus}:
             raise ValidationError(f"Invalid order status '{status}'")
+        params: dict[str, Any] = {"st": status, "notes": notes, "oid": order_id}
+        where_sql = "WHERE id = :oid"
+        if expected_version is not None:
+            where_sql += " AND version_lock = :expected_version"
+            params["expected_version"] = int(expected_version)
+
         with company_session(ctx) as conn:
             row = (
                 conn.execute(
                     text(
                         "UPDATE orders SET status = :st, notes = COALESCE(:notes, notes), "
-                        "updated_at = NOW() WHERE id = :oid "
-                        "RETURNING id, order_number, status, payment_status, total_cents, notes"
+                        "version_lock = version_lock + 1, updated_at = NOW() "
+                        f"{where_sql} "
+                        "RETURNING id, order_number, status, payment_status, total_cents, "
+                        "notes, version_lock"
                     ),
-                    {"st": status, "notes": notes, "oid": order_id},
+                    params,
                 )
                 .mappings()
                 .first()
             )
             if not row:
+                cur = (
+                    conn.execute(
+                        text("SELECT version_lock FROM orders WHERE id = :oid"),
+                        {"oid": order_id},
+                    )
+                    .mappings()
+                    .first()
+                )
+                if cur:
+                    raise ConflictError(
+                        f"Stale record version: expected v{expected_version}, "
+                        f"current v{int(cur['version_lock'])} — reload and retry"
+                    )
                 raise NotFoundError("Order not found")
-            return {**dict(row), "id": str(row["id"])}
+            return {**dict(row), "id": str(row["id"]), "version_lock": int(row["version_lock"])}
 
     def list_order_refunds(self, ctx: CompanyContext, order_id: UUID) -> list[dict[str, Any]]:
         with company_session(ctx) as conn:
@@ -431,13 +537,19 @@ class SqlAlchemyOrderRepository:
                 .one()
             )
 
-            conn.execute(
-                text(
-                    "UPDATE orders SET refunded_cents = :rc, payment_status = :pst, "
-                    "status = :ost, updated_at = NOW() WHERE id = :oid"
-                ),
-                {"rc": new_refunded, "pst": new_pst, "ost": new_ost, "oid": order_id},
+            updated_order = (
+                conn.execute(
+                    text(
+                        "UPDATE orders SET refunded_cents = :rc, payment_status = :pst, "
+                        "status = :ost, version_lock = version_lock + 1, updated_at = NOW() "
+                        "WHERE id = :oid RETURNING version_lock"
+                    ),
+                    {"rc": new_refunded, "pst": new_pst, "ost": new_ost, "oid": order_id},
+                )
+                .mappings()
+                .one()
             )
+            new_version_lock = int(updated_order["version_lock"])
 
             if actual_restock:
                 order_items = (
@@ -583,6 +695,7 @@ class SqlAlchemyOrderRepository:
                 "payment_status": new_pst,
                 "total_cents": total_cents,
                 "refunded_cents": new_refunded,
+                "version_lock": new_version_lock,
             },
             "commission_reversal_cents": comm_reversal,
             "journal": journal_res,

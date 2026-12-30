@@ -40,6 +40,7 @@ def _rules(violations: list[Violation]) -> set[str]:
         ("app/modules/commerce/presentation/validators.py", "presentation_validators"),
         ("app/modules/commerce/presentation/upload_validators.py", "presentation_validators"),
         ("app/shared_kernel/presentation/dependencies.py", "presentation_dependencies"),
+        ("app/shared_kernel/presentation/idempotency.py", "presentation_dependencies"),
         ("app/modules/commerce/presentation/dependencies.py", "presentation_dependencies"),
         (
             "app/shared_kernel/presentation/exception_handlers.py",

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Header, Response
 
 from app.modules.inventory.application.service import InventoryApplicationService
 from app.modules.inventory.presentation.schemas import (
@@ -22,6 +22,7 @@ from app.shared_kernel.presentation.dependencies import (
     require_module_enabled,
 )
 from app.shared_kernel.presentation.exception_handlers import raise_http_from_domain
+from app.shared_kernel.presentation.idempotency import execute_idempotent
 
 router = APIRouter(prefix="/api/admin/inventory", tags=["inventory"])
 
@@ -49,17 +50,29 @@ def list_inventory(
 @router.put("")
 def upsert_inventory(
     body: InventoryUpsertRequest,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_WRITE)),
 ) -> dict[str, Any]:
     enforce_branch_scope(principal, ctx.slug, body.branch_id)
+    payload = body.model_dump()
     try:
         validate_stock_upsert_input(body.branch_id, body.product_id, body.stock_qty)
-        return InventoryApplicationService().upsert_stock(
-            ctx,
-            branch_id=body.branch_id,
-            product_id=body.product_id,
-            stock_qty=body.stock_qty,
+        return execute_idempotent(
+            idempotency_key,
+            "PUT",
+            "/api/admin/inventory",
+            payload,
+            response,
+            lambda: InventoryApplicationService().upsert_stock(
+                ctx,
+                branch_id=body.branch_id,
+                product_id=body.product_id,
+                stock_qty=body.stock_qty,
+            ),
+            ctx=ctx,
+            success_status=200,
         )
     except DomainError as exc:
         raise_http_from_domain(exc)
@@ -81,10 +94,13 @@ def list_transfers(
 @router.post("/transfers", status_code=201)
 def create_transfer(
     body: StockTransferRequest,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_WRITE)),
 ) -> dict[str, Any]:
     enforce_branch_scope(principal, ctx.slug, body.from_branch_id)
+    payload = body.model_dump()
     try:
         validate_stock_transfer_input(
             body.product_id,
@@ -92,14 +108,23 @@ def create_transfer(
             body.to_branch_id,
             body.quantity,
         )
-        return InventoryApplicationService().transfer_stock(
-            ctx,
-            product_id=body.product_id,
-            from_branch_id=body.from_branch_id,
-            to_branch_id=body.to_branch_id,
-            quantity=body.quantity,
-            notes=body.notes,
-            principal=principal,
+        return execute_idempotent(
+            idempotency_key,
+            "POST",
+            "/api/admin/inventory/transfers",
+            payload,
+            response,
+            lambda: InventoryApplicationService().transfer_stock(
+                ctx,
+                product_id=body.product_id,
+                from_branch_id=body.from_branch_id,
+                to_branch_id=body.to_branch_id,
+                quantity=body.quantity,
+                notes=body.notes,
+                principal=principal,
+            ),
+            ctx=ctx,
+            success_status=201,
         )
     except DomainError as exc:
         raise_http_from_domain(exc)

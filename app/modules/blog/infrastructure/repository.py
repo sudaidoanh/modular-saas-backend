@@ -19,7 +19,7 @@ class SqlAlchemyBlogRepository:
     def list_posts(self, ctx: CompanyContext, published_only: bool = True) -> list[dict[str, Any]]:
         query = (
             "SELECT id, slug, title, excerpt, content_md, seo_title, seo_description, "
-            "author_name, is_published, published_at FROM blog_posts "
+            "author_name, is_published, version_lock, published_at FROM blog_posts "
         )
         if published_only:
             query += "WHERE is_published = TRUE "
@@ -27,9 +27,37 @@ class SqlAlchemyBlogRepository:
         with company_session(ctx) as conn:
             rows = conn.execute(text(query)).mappings().all()
             return [
-                {**dict(r), "id": str(r["id"]), "published_at": r["published_at"].isoformat()}
+                {
+                    **dict(r),
+                    "id": str(r["id"]),
+                    "version_lock": int(r["version_lock"]),
+                    "published_at": r["published_at"].isoformat(),
+                }
                 for r in rows
             ]
+
+    def get_post(self, ctx: CompanyContext, post_id: UUID) -> dict[str, Any]:
+        with company_session(ctx) as conn:
+            row = (
+                conn.execute(
+                    text(
+                        "SELECT id, slug, title, excerpt, content_md, seo_title, seo_description, "
+                        "author_name, is_published, version_lock, published_at "
+                        "FROM blog_posts WHERE id = :post_id"
+                    ),
+                    {"post_id": post_id},
+                )
+                .mappings()
+                .first()
+            )
+            if not row:
+                raise NotFoundError("Blog post not found")
+            return {
+                **dict(row),
+                "id": str(row["id"]),
+                "version_lock": int(row["version_lock"]),
+                "published_at": row["published_at"].isoformat(),
+            }
 
     def get_published_post_by_slug(self, ctx: CompanyContext, slug: str) -> dict[str, Any]:
         with company_session(ctx) as conn:
@@ -37,7 +65,7 @@ class SqlAlchemyBlogRepository:
                 conn.execute(
                     text(
                         "SELECT id, slug, title, excerpt, content_md, seo_title, seo_description, "
-                        "author_name, is_published, published_at "
+                        "author_name, is_published, version_lock, published_at "
                         "FROM blog_posts "
                         "WHERE lower(slug) = lower(:slug) AND is_published = TRUE"
                     ),
@@ -51,6 +79,7 @@ class SqlAlchemyBlogRepository:
             return {
                 **dict(row),
                 "id": str(row["id"]),
+                "version_lock": int(row["version_lock"]),
                 "published_at": row["published_at"].isoformat(),
             }
 
@@ -79,7 +108,7 @@ class SqlAlchemyBlogRepository:
                 )
         except IntegrityError as exc:
             raise ConflictError(f"Blog slug '{data['slug']}' already exists") from exc
-        return {**data, "id": str(pid)}
+        return {**data, "id": str(pid), "version_lock": 1}
 
     def update_post(
         self, ctx: CompanyContext, post_id: UUID, data: dict[str, Any]
@@ -89,7 +118,7 @@ class SqlAlchemyBlogRepository:
                 conn.execute(
                     text(
                         "SELECT id, slug, title, excerpt, content_md, seo_title, seo_description, "
-                        "author_name, is_published, published_at "
+                        "author_name, is_published, version_lock, published_at "
                         "FROM blog_posts WHERE id = :post_id"
                     ),
                     {"post_id": post_id},
@@ -136,29 +165,60 @@ class SqlAlchemyBlogRepository:
                 set_clauses.append("is_published = :pub_val")
                 params["pub_val"] = bool(data["is_published"])
 
+            expected_version = data.get("version_lock")
             if not set_clauses:
+                if expected_version is not None and int(existing["version_lock"]) != int(
+                    expected_version
+                ):
+                    raise ConflictError(
+                        f"Stale record version: expected v{expected_version}, "
+                        f"current v{int(existing['version_lock'])} — reload and retry"
+                    )
                 return {
                     **dict(existing),
                     "id": str(existing["id"]),
+                    "version_lock": int(existing["version_lock"]),
                     "published_at": existing["published_at"].isoformat(),
                 }
+
+            set_clauses.append("version_lock = version_lock + 1")
+            where_sql = "WHERE id = :post_id"
+            if expected_version is not None:
+                where_sql += " AND version_lock = :expected_version"
+                params["expected_version"] = int(expected_version)
 
             updated = (
                 conn.execute(
                     text(
                         f"UPDATE blog_posts SET {', '.join(set_clauses)} "
-                        "WHERE id = :post_id "
+                        f"{where_sql} "
                         "RETURNING id, slug, title, excerpt, content_md, seo_title, "
-                        "seo_description, author_name, is_published, published_at"
+                        "seo_description, author_name, is_published, version_lock, published_at"
                     ),
                     params,
                 )
                 .mappings()
-                .one()
+                .first()
             )
+            if not updated:
+                cur = (
+                    conn.execute(
+                        text("SELECT version_lock FROM blog_posts WHERE id = :post_id"),
+                        {"post_id": post_id},
+                    )
+                    .mappings()
+                    .first()
+                )
+                if cur:
+                    raise ConflictError(
+                        f"Stale record version: expected v{expected_version}, "
+                        f"current v{int(cur['version_lock'])} — reload and retry"
+                    )
+                raise NotFoundError("Blog post not found")
             return {
                 **dict(updated),
                 "id": str(updated["id"]),
+                "version_lock": int(updated["version_lock"]),
                 "published_at": updated["published_at"].isoformat(),
             }
 

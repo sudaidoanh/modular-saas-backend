@@ -69,10 +69,18 @@ class PlatformApplicationService:
             "schema_name": ctx.schema_name,
             "plan_code": ctx.plan_code,
             "enabled_modules": sorted(m.value for m in ctx.enabled_modules),
+            "version_lock": 1,
         }
 
-    def update_company_status(self, company_id: UUID, status: str) -> dict[str, Any]:
-        return self._companies.update_company_status(company_id, status)
+    def update_company_status(
+        self,
+        company_id: UUID,
+        status: str,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        return self._companies.update_company_status(
+            company_id, status, expected_version=expected_version
+        )
 
     def update_plan(self, plan_code: str, updates: dict[str, Any]) -> dict[str, Any]:
         return self._plans.update_plan(plan_code, updates)

@@ -39,6 +39,9 @@ class IdentityApplicationService:
     def list_team(self, ctx: CompanyContext) -> list[dict[str, Any]]:
         return self._identity.list_team(ctx)
 
+    def get_team_member(self, ctx: CompanyContext, user_id: UUID) -> dict[str, Any]:
+        return self._identity.get_team_member(ctx, user_id)
+
     def invite_member(
         self,
         ctx: CompanyContext,

@@ -62,12 +62,12 @@ def test_commerce_and_inventory_layer_modules_and_routes_exist() -> None:
     for schema_name in ("InventoryUpsertRequest", "StockTransferRequest"):
         assert hasattr(inventory_schemas, schema_name)
 
-    assert len(catalog_router.router.routes) == 9
-    assert len(orders_router.router.routes) == 5
+    assert len(catalog_router.router.routes) == 11
+    assert len(orders_router.router.routes) == 6
     probe_app = FastAPI()
     probe_app.include_router(commerce_router.router)
     openapi_paths = probe_app.openapi()["paths"]
-    assert sum(len(methods) for methods in openapi_paths.values()) == 14
+    assert sum(len(methods) for methods in openapi_paths.values()) == 17
     assert len(inventory_router.router.routes) == 4
 
     catalog_repo = SqlAlchemyCatalogRepository()

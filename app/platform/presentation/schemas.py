@@ -28,12 +28,14 @@ class MarkOverdueRequest(BaseModel):
 
 class CompanyStatusUpdateRequest(BaseModel):
     status: Literal["active", "suspended"]
+    version_lock: int | None = Field(default=None, ge=1)
 
 
 class PlanUpdateRequest(BaseModel):
     monthly_price_cents: int | None = Field(default=None, ge=0)
     max_branches: int | None = Field(default=None, ge=1)
     description: str | None = None
+    version_lock: int | None = Field(default=None, ge=1)
 
 
 class UnifiedPaymentSimulateRequest(BaseModel):

@@ -28,14 +28,39 @@ class SqlAlchemyCatalogRepository:
             rows = (
                 conn.execute(
                     text(
-                        "SELECT id, name, slug, description, icon, sort_order, is_visible "
+                        "SELECT id, name, slug, description, icon, sort_order, is_visible, "
+                        "version_lock "
                         "FROM categories ORDER BY sort_order ASC, name ASC"
                     )
                 )
                 .mappings()
                 .all()
             )
-            return [{**dict(r), "id": str(r["id"])} for r in rows]
+            return [
+                {**dict(r), "id": str(r["id"]), "version_lock": int(r["version_lock"])}
+                for r in rows
+            ]
+
+    def get_category(self, ctx: CompanyContext, category_id: UUID) -> dict[str, Any]:
+        with company_session(ctx) as conn:
+            row = (
+                conn.execute(
+                    text(
+                        "SELECT id, name, slug, description, icon, sort_order, is_visible, "
+                        "version_lock FROM categories WHERE id = :cat_id"
+                    ),
+                    {"cat_id": category_id},
+                )
+                .mappings()
+                .first()
+            )
+            if not row:
+                raise NotFoundError("Category not found")
+            return {
+                **dict(row),
+                "id": str(row["id"]),
+                "version_lock": int(row["version_lock"]),
+            }
 
     def create_category(self, ctx: CompanyContext, data: dict[str, Any]) -> dict[str, Any]:
         cid = uuid4()
@@ -60,7 +85,7 @@ class SqlAlchemyCatalogRepository:
                 )
         except IntegrityError as exc:
             raise ConflictError(f"Category slug '{data['slug']}' already exists") from exc
-        return {**data, "id": str(cid)}
+        return {**data, "id": str(cid), "version_lock": 1}
 
     def update_category(
         self, ctx: CompanyContext, category_id: UUID, data: dict[str, Any]
@@ -70,8 +95,8 @@ class SqlAlchemyCatalogRepository:
                 existing = (
                     conn.execute(
                         text(
-                            "SELECT id, name, slug, description, icon, sort_order, is_visible "
-                            "FROM categories WHERE id = :cat_id"
+                            "SELECT id, name, slug, description, icon, sort_order, is_visible, "
+                            "version_lock FROM categories WHERE id = :cat_id"
                         ),
                         {"cat_id": category_id},
                     )
@@ -110,22 +135,60 @@ class SqlAlchemyCatalogRepository:
                     set_clauses.append("is_visible = :vis_val")
                     params["vis_val"] = bool(data["is_visible"])
 
+                expected_version = data.get("version_lock")
                 if not set_clauses:
-                    return {**dict(existing), "id": str(existing["id"])}
+                    if expected_version is not None and int(existing["version_lock"]) != int(
+                        expected_version
+                    ):
+                        raise ConflictError(
+                            f"Stale record version: expected v{expected_version}, "
+                            f"current v{int(existing['version_lock'])} — reload and retry"
+                        )
+                    return {
+                        **dict(existing),
+                        "id": str(existing["id"]),
+                        "version_lock": int(existing["version_lock"]),
+                    }
+
+                set_clauses.append("version_lock = version_lock + 1")
+                where_sql = "WHERE id = :cat_id"
+                if expected_version is not None:
+                    where_sql += " AND version_lock = :expected_version"
+                    params["expected_version"] = int(expected_version)
 
                 updated = (
                     conn.execute(
                         text(
                             f"UPDATE categories SET {', '.join(set_clauses)} "
-                            "WHERE id = :cat_id "
-                            "RETURNING id, name, slug, description, icon, sort_order, is_visible"
+                            f"{where_sql} "
+                            "RETURNING id, name, slug, description, icon, sort_order, is_visible, "
+                            "version_lock"
                         ),
                         params,
                     )
                     .mappings()
-                    .one()
+                    .first()
                 )
-                return {**dict(updated), "id": str(updated["id"])}
+                if not updated:
+                    cur = (
+                        conn.execute(
+                            text("SELECT version_lock FROM categories WHERE id = :cat_id"),
+                            {"cat_id": category_id},
+                        )
+                        .mappings()
+                        .first()
+                    )
+                    if cur:
+                        raise ConflictError(
+                            f"Stale record version: expected v{expected_version}, "
+                            f"current v{int(cur['version_lock'])} — reload and retry"
+                        )
+                    raise NotFoundError("Category not found")
+                return {
+                    **dict(updated),
+                    "id": str(updated["id"]),
+                    "version_lock": int(updated["version_lock"]),
+                }
         except IntegrityError as exc:
             raise ConflictError(f"Category slug '{data.get('slug')}' already exists") from exc
 
@@ -143,7 +206,7 @@ class SqlAlchemyCatalogRepository:
                     "SELECT p.id, p.branch_id, b.name AS branch_name, p.category_id, "
                     "c.name AS category_name, c.slug AS category_slug, p.sku, p.name, "
                     "p.description, p.price_cents, p.currency, p.stock_qty, p.image_url, "
-                    "p.is_active "
+                    "p.is_active, p.version_lock "
                     "FROM products p "
                     "LEFT JOIN categories c ON c.id = p.category_id "
                     "LEFT JOIN branches b ON b.id = p.branch_id "
@@ -161,7 +224,12 @@ class SqlAlchemyCatalogRepository:
             "id": str(row["id"]),
             "branch_id": str(row["branch_id"]) if row["branch_id"] else None,
             "category_id": str(row["category_id"]) if row["category_id"] else None,
+            "version_lock": int(row["version_lock"]),
         }
+
+    def get_product(self, ctx: CompanyContext, product_id: UUID) -> dict[str, Any]:
+        with company_session(ctx) as conn:
+            return self._fetch_product_by_id(conn, product_id)
 
     def list_products(
         self,
@@ -172,7 +240,7 @@ class SqlAlchemyCatalogRepository:
         query = (
             "SELECT p.id, p.branch_id, b.name AS branch_name, p.category_id, "
             "c.name AS category_name, c.slug AS category_slug, p.sku, p.name, p.description, "
-            "p.price_cents, p.currency, p.stock_qty, p.image_url, p.is_active "
+            "p.price_cents, p.currency, p.stock_qty, p.image_url, p.is_active, p.version_lock "
             "FROM products p "
             "LEFT JOIN categories c ON c.id = p.category_id "
             "LEFT JOIN branches b ON b.id = p.branch_id WHERE 1=1 "
@@ -193,6 +261,7 @@ class SqlAlchemyCatalogRepository:
                     "id": str(r["id"]),
                     "branch_id": str(r["branch_id"]) if r["branch_id"] else None,
                     "category_id": str(r["category_id"]) if r["category_id"] else None,
+                    "version_lock": int(r["version_lock"]),
                 }
                 for r in rows
             ]
@@ -238,7 +307,7 @@ class SqlAlchemyCatalogRepository:
                         "SELECT p.id, p.branch_id, b.name AS branch_name, p.category_id, "
                         "c.name AS category_name, c.slug AS category_slug, p.sku, p.name, "
                         "p.description, p.price_cents, p.currency, p.stock_qty, p.image_url, "
-                        f"p.is_active {from_clause}{where_sql} "
+                        f"p.is_active, p.version_lock {from_clause}{where_sql} "
                         "ORDER BY p.created_at DESC LIMIT :limit_val OFFSET :offset_val"
                     ),
                     {**params, "limit_val": page_size, "offset_val": offset},
@@ -252,6 +321,7 @@ class SqlAlchemyCatalogRepository:
                     "id": str(r["id"]),
                     "branch_id": str(r["branch_id"]) if r["branch_id"] else None,
                     "category_id": str(r["category_id"]) if r["category_id"] else None,
+                    "version_lock": int(r["version_lock"]),
                 }
                 for r in rows
             ]
@@ -267,7 +337,7 @@ class SqlAlchemyCatalogRepository:
                         "SELECT p.id, p.branch_id, b.name AS branch_name, p.category_id, "
                         "c.name AS category_name, c.slug AS category_slug, p.sku, p.name, "
                         "p.description, p.price_cents, p.currency, p.stock_qty, p.image_url, "
-                        "p.is_active, p.created_at "
+                        "p.is_active, p.version_lock, p.created_at "
                         "FROM products p "
                         "LEFT JOIN categories c ON c.id = p.category_id "
                         "LEFT JOIN branches b ON b.id = p.branch_id "
@@ -300,6 +370,7 @@ class SqlAlchemyCatalogRepository:
                 "id": str(row["id"]),
                 "branch_id": str(row["branch_id"]) if row["branch_id"] else None,
                 "category_id": str(row["category_id"]) if row["category_id"] else None,
+                "version_lock": int(row["version_lock"]),
                 "created_at": row["created_at"].isoformat(),
             }
             branch_stock = [
@@ -402,7 +473,7 @@ class SqlAlchemyCatalogRepository:
                     )
         except IntegrityError as exc:
             raise ConflictError(f"SKU '{data['sku']}' already exists") from exc
-        return {**data, "id": str(pid)}
+        return {**data, "id": str(pid), "version_lock": 1}
 
     def update_product(
         self, ctx: CompanyContext, product_id: UUID, data: dict[str, Any]
@@ -411,7 +482,10 @@ class SqlAlchemyCatalogRepository:
             with company_session(ctx) as conn:
                 existing = (
                     conn.execute(
-                        text("SELECT id, branch_id FROM products WHERE id = :prod_id FOR UPDATE"),
+                        text(
+                            "SELECT id, branch_id, version_lock "
+                            "FROM products WHERE id = :prod_id FOR UPDATE"
+                        ),
                         {"prod_id": product_id},
                     )
                     .mappings()
@@ -476,10 +550,28 @@ class SqlAlchemyCatalogRepository:
                     set_clauses.append("is_active = :active_val")
                     params["active_val"] = bool(data["is_active"])
 
+                expected_version = data.get("version_lock")
                 if set_clauses:
-                    conn.execute(
-                        text(f"UPDATE products SET {', '.join(set_clauses)} WHERE id = :prod_id"),
+                    set_clauses.append("version_lock = version_lock + 1")
+                    where_sql = "WHERE id = :prod_id"
+                    if expected_version is not None:
+                        where_sql += " AND version_lock = :expected_version"
+                        params["expected_version"] = int(expected_version)
+                    res = conn.execute(
+                        text(f"UPDATE products SET {', '.join(set_clauses)} {where_sql}"),
                         params,
+                    )
+                    if res.rowcount == 0:
+                        raise ConflictError(
+                            f"Stale record version: expected v{expected_version}, "
+                            f"current v{int(existing['version_lock'])} — reload and retry"
+                        )
+                elif expected_version is not None and int(existing["version_lock"]) != int(
+                    expected_version
+                ):
+                    raise ConflictError(
+                        f"Stale record version: expected v{expected_version}, "
+                        f"current v{int(existing['version_lock'])} — reload and retry"
                     )
 
                 if explicit_stock is not None and target_branch is not None:

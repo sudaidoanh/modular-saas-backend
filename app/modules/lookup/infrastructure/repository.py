@@ -36,6 +36,7 @@ class SqlAlchemyLookupRepository:
             "summary": str(row["summary"]),
             "details": details,
             "query_fee_cents": int(row["query_fee_cents"]),
+            "version_lock": int(row["version_lock"]),
             "created_at": row["created_at"].isoformat(),
         }
 
@@ -53,13 +54,31 @@ class SqlAlchemyLookupRepository:
             )
             return [dict(r) for r in rows]
 
+    def get_admin_record(self, ctx: CompanyContext, record_id: UUID) -> dict[str, Any]:
+        with company_session(ctx) as conn:
+            row = (
+                conn.execute(
+                    text(
+                        "SELECT id, record_code, category, subject_name, status_badge, summary, "
+                        "details_json, query_fee_cents, version_lock, created_at "
+                        "FROM lookup_records WHERE id = :rec_id"
+                    ),
+                    {"rec_id": record_id},
+                )
+                .mappings()
+                .first()
+            )
+            if not row:
+                raise NotFoundError("Lookup record not found")
+            return self._serialize_admin_record(row)
+
     def list_admin_records(self, ctx: CompanyContext) -> list[dict[str, Any]]:
         with company_session(ctx) as conn:
             rows = (
                 conn.execute(
                     text(
                         "SELECT id, record_code, category, subject_name, status_badge, summary, "
-                        "details_json, query_fee_cents, created_at "
+                        "details_json, query_fee_cents, version_lock, created_at "
                         "FROM lookup_records ORDER BY created_at DESC"
                     )
                 )
@@ -93,7 +112,7 @@ class SqlAlchemyLookupRepository:
                 )
         except IntegrityError as exc:
             raise ConflictError(f"Lookup record '{data['record_code']}' already exists") from exc
-        return {**data, "id": str(rid)}
+        return {**data, "id": str(rid), "version_lock": 1}
 
     def update_record(
         self, ctx: CompanyContext, record_id: UUID, data: dict[str, Any]
@@ -103,7 +122,7 @@ class SqlAlchemyLookupRepository:
                 conn.execute(
                     text(
                         "SELECT id, record_code, category, subject_name, status_badge, summary, "
-                        "details_json, query_fee_cents, created_at "
+                        "details_json, query_fee_cents, version_lock, created_at "
                         "FROM lookup_records WHERE id = :rec_id"
                     ),
                     {"rec_id": record_id},
@@ -155,22 +174,51 @@ class SqlAlchemyLookupRepository:
                 set_clauses.append("query_fee_cents = :fee_val")
                 params["fee_val"] = fee
 
+            expected_version = data.get("version_lock")
             if not set_clauses:
+                if expected_version is not None and int(existing["version_lock"]) != int(
+                    expected_version
+                ):
+                    raise ConflictError(
+                        f"Stale record version: expected v{expected_version}, "
+                        f"current v{int(existing['version_lock'])} — reload and retry"
+                    )
                 return self._serialize_admin_record(existing)
+
+            set_clauses.append("version_lock = version_lock + 1")
+            where_sql = "WHERE id = :rec_id"
+            if expected_version is not None:
+                where_sql += " AND version_lock = :expected_version"
+                params["expected_version"] = int(expected_version)
 
             updated = (
                 conn.execute(
                     text(
                         f"UPDATE lookup_records SET {', '.join(set_clauses)} "
-                        "WHERE id = :rec_id "
+                        f"{where_sql} "
                         "RETURNING id, record_code, category, subject_name, status_badge, "
-                        "summary, details_json, query_fee_cents, created_at"
+                        "summary, details_json, query_fee_cents, version_lock, created_at"
                     ),
                     params,
                 )
                 .mappings()
-                .one()
+                .first()
             )
+            if not updated:
+                cur = (
+                    conn.execute(
+                        text("SELECT version_lock FROM lookup_records WHERE id = :rec_id"),
+                        {"rec_id": record_id},
+                    )
+                    .mappings()
+                    .first()
+                )
+                if cur:
+                    raise ConflictError(
+                        f"Stale record version: expected v{expected_version}, "
+                        f"current v{int(cur['version_lock'])} — reload and retry"
+                    )
+                raise NotFoundError("Lookup record not found")
             return self._serialize_admin_record(updated)
 
     def delete_record(self, ctx: CompanyContext, record_id: UUID) -> None:

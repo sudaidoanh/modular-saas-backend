@@ -10,8 +10,12 @@ CREATE TABLE IF NOT EXISTS public.plans (
     commission_rate_bps INTEGER NOT NULL DEFAULT 100 CHECK (commission_rate_bps >= 0),
     max_branches INTEGER NOT NULL CHECK (max_branches > 0),
     included_modules JSONB NOT NULL DEFAULT '[]'::jsonb,
-    description TEXT NOT NULL DEFAULT ''
+    description TEXT NOT NULL DEFAULT '',
+    version_lock INTEGER NOT NULL DEFAULT 1
 );
+
+ALTER TABLE public.plans
+    ADD COLUMN IF NOT EXISTS version_lock INTEGER NOT NULL DEFAULT 1;
 
 CREATE TABLE IF NOT EXISTS public.companies (
     id UUID PRIMARY KEY,
@@ -21,8 +25,12 @@ CREATE TABLE IF NOT EXISTS public.companies (
     schema_name VARCHAR(80) NOT NULL UNIQUE,
     owner_email VARCHAR(160) NOT NULL,
     status VARCHAR(24) NOT NULL DEFAULT 'active',
+    version_lock INTEGER NOT NULL DEFAULT 1,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE public.companies
+    ADD COLUMN IF NOT EXISTS version_lock INTEGER NOT NULL DEFAULT 1;
 
 CREATE TABLE IF NOT EXISTS public.company_subscriptions (
     id UUID PRIMARY KEY,
@@ -107,25 +115,46 @@ CREATE TABLE IF NOT EXISTS public.customer_otp_codes (
     code_hash VARCHAR(128) NOT NULL,
     expires_at TIMESTAMPTZ NOT NULL,
     consumed_at TIMESTAMPTZ,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE public.customer_otp_codes
+    ADD COLUMN IF NOT EXISTS failed_attempts INTEGER NOT NULL DEFAULT 0;
 
 CREATE INDEX IF NOT EXISTS idx_customer_otp_codes_lookup
     ON public.customer_otp_codes (company_id, lower(email), created_at DESC);
 
+CREATE TABLE IF NOT EXISTS public.platform_idempotency_keys (
+    id UUID PRIMARY KEY,
+    idempotency_key VARCHAR(128) NOT NULL UNIQUE,
+    method VARCHAR(10) NOT NULL,
+    path VARCHAR(255) NOT NULL,
+    request_hash CHAR(64) NOT NULL,
+    status VARCHAR(24) NOT NULL DEFAULT 'processing',
+    response_status INTEGER,
+    response_body JSONB,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '24 hours')
+);
+
 CREATE TABLE IF NOT EXISTS public.schema_migration_history (
     id UUID PRIMARY KEY,
     target_schema VARCHAR(80) NOT NULL,
-    version VARCHAR(32) NOT NULL,
+    version VARCHAR(64) NOT NULL,
     description VARCHAR(200) NOT NULL,
     checksum VARCHAR(64) NOT NULL,
     applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (target_schema, version)
 );
 
+ALTER TABLE public.schema_migration_history
+    ALTER COLUMN version TYPE VARCHAR(64);
+
 GRANT USAGE ON SCHEMA public TO app_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.customer_otp_codes TO app_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.platform_idempotency_keys TO app_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.schema_migration_history TO app_runtime;
 """
 

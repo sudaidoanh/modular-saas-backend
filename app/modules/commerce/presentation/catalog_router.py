@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Header, Query, Response
 
 from app.modules.commerce.application.service import CommerceApplicationService
 from app.modules.commerce.presentation.schemas import (
@@ -22,6 +22,7 @@ from app.shared_kernel.presentation.dependencies import (
     require_module_enabled,
 )
 from app.shared_kernel.presentation.exception_handlers import raise_http_from_domain
+from app.shared_kernel.presentation.idempotency import execute_idempotent
 
 router = APIRouter()
 
@@ -45,14 +46,38 @@ def list_categories(
     return CommerceApplicationService().list_categories(ctx)
 
 
+@router.get("/api/admin/categories/{category_id}")
+def get_category(
+    category_id: UUID,
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
+    _principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_READ)),
+) -> dict[str, Any]:
+    try:
+        return CommerceApplicationService().get_category(ctx, category_id)
+    except DomainError as exc:
+        raise_http_from_domain(exc)
+
+
 @router.post("/api/admin/categories", status_code=201)
 def create_category(
     body: CategoryCreateRequest,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_WRITE)),
 ) -> dict[str, Any]:
+    payload = body.model_dump()
     try:
-        return CommerceApplicationService().create_category(ctx, body.model_dump())
+        return execute_idempotent(
+            idempotency_key,
+            "POST",
+            "/api/admin/categories",
+            payload,
+            response,
+            lambda: CommerceApplicationService().create_category(ctx, payload),
+            ctx=ctx,
+            success_status=201,
+        )
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -110,16 +135,41 @@ def list_products(
     return items
 
 
+@router.get("/api/admin/products/{product_id}")
+def get_product(
+    product_id: UUID,
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
+    principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_READ)),
+) -> dict[str, Any]:
+    try:
+        product = CommerceApplicationService().get_product(ctx, product_id)
+    except DomainError as exc:
+        raise_http_from_domain(exc)
+    enforce_branch_scope(principal, ctx.slug, product["branch_id"])
+    return product
+
+
 @router.post("/api/admin/products", status_code=201)
 def create_product(
     body: ProductCreateRequest,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_WRITE)),
 ) -> dict[str, Any]:
     data = body.model_dump()
     data["branch_id"] = enforce_branch_scope(principal, ctx.slug, body.branch_id)
     try:
-        return CommerceApplicationService().create_product(ctx, data)
+        return execute_idempotent(
+            idempotency_key,
+            "POST",
+            "/api/admin/products",
+            data,
+            response,
+            lambda: CommerceApplicationService().create_product(ctx, data),
+            ctx=ctx,
+            success_status=201,
+        )
     except DomainError as exc:
         raise_http_from_domain(exc)
 

@@ -78,9 +78,9 @@ def test_remaining_five_modules_layers_schemas_and_routes_exist() -> None:
         return sum(len(methods) for methods in probe.openapi()["paths"].values())
 
     assert _count_operations(accounting_router.router) == 6
-    assert _count_operations(hrm_router.router) == 6
-    assert _count_operations(lookup_router.router) == 6
-    assert _count_operations(blog_router.router) == 6
+    assert _count_operations(hrm_router.router) == 7
+    assert _count_operations(lookup_router.router) == 7
+    assert _count_operations(blog_router.router) == 7
     assert _count_operations(async_jobs_router.router) == 5
 
     assert SqlAlchemyAccountingRepository() is not None

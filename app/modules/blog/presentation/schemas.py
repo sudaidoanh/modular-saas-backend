@@ -21,3 +21,4 @@ class BlogPostUpdateRequest(BaseModel):
     seo_title: str | None = None
     seo_description: str | None = None
     is_published: bool | None = None
+    version_lock: int | None = Field(default=None, ge=1)

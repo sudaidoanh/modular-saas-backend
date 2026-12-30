@@ -33,6 +33,7 @@ COMPANY_TABLES: tuple[str, ...] = (
     "async_jobs",
     "audit_logs",
     "outbox_events",
+    "idempotency_keys",
 )
 
 

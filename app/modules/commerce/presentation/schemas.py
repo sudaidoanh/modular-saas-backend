@@ -18,6 +18,7 @@ class CategoryUpdateRequest(BaseModel):
     description: str | None = None
     sort_order: int | None = None
     is_visible: bool | None = None
+    version_lock: int | None = Field(default=None, ge=1)
 
 
 class ProductCreateRequest(BaseModel):
@@ -38,6 +39,7 @@ class ProductUpdateRequest(BaseModel):
     price_cents: int | None = Field(default=None, ge=0)
     stock_qty: int | None = Field(default=None, ge=0)
     is_active: bool | None = None
+    version_lock: int | None = Field(default=None, ge=1)
 
 
 class OrderItemInput(BaseModel):
@@ -55,6 +57,7 @@ class OrderCreateRequest(BaseModel):
 class OrderStatusUpdateRequest(BaseModel):
     status: str
     notes: str | None = None
+    version_lock: int | None = Field(default=None, ge=1)
 
 
 class OrderRefundRequest(BaseModel):

@@ -73,6 +73,9 @@ class CommerceApplicationService:
     def list_categories(self, ctx: CompanyContext) -> list[dict[str, Any]]:
         return self._catalog.list_categories(ctx)
 
+    def get_category(self, ctx: CompanyContext, category_id: UUID) -> dict[str, Any]:
+        return self._catalog.get_category(ctx, category_id)
+
     def create_category(self, ctx: CompanyContext, data: dict[str, Any]) -> dict[str, Any]:
         return self._catalog.create_category(ctx, data)
 
@@ -111,6 +114,9 @@ class CommerceApplicationService:
 
     def get_product_branch_id(self, ctx: CompanyContext, product_id: UUID) -> str | None:
         return self._catalog.get_product_branch_id(ctx, product_id)
+
+    def get_product(self, ctx: CompanyContext, product_id: UUID) -> dict[str, Any]:
+        return self._catalog.get_product(ctx, product_id)
 
     def create_product(
         self,
@@ -198,6 +204,9 @@ class CommerceApplicationService:
     def get_order_branch_id(self, ctx: CompanyContext, order_id: UUID) -> str:
         return self._orders.get_order_branch_id(ctx, order_id)
 
+    def get_order_detail(self, ctx: CompanyContext, order_id: UUID) -> dict[str, Any]:
+        return self._orders.get_order_detail(ctx, order_id)
+
     def update_order_status(
         self,
         ctx: CompanyContext,
@@ -205,12 +214,15 @@ class CommerceApplicationService:
         status: str,
         notes: str | None = None,
         *,
+        expected_version: int | None = None,
         principal: AuthPrincipal | None = None,
     ) -> dict[str, Any]:
         if principal is not None:
             existing_branch_id = self._orders.get_order_branch_id(ctx, order_id)
             _resolve_branch_scope(principal, ctx.slug, existing_branch_id)
-        return self._orders.update_order_status(ctx, order_id, status, notes=notes)
+        return self._orders.update_order_status(
+            ctx, order_id, status, notes=notes, expected_version=expected_version
+        )
 
     def refund_order(
         self,
