@@ -1,0 +1,57 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: msb-worker
+  namespace: modular-saas
+  labels:
+    app: msb-worker
+    app.kubernetes.io/name: modular-saas-backend
+    app.kubernetes.io/component: worker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: msb-worker
+  template:
+    metadata:
+      labels:
+        app: msb-worker
+        app.kubernetes.io/name: modular-saas-backend
+        app.kubernetes.io/component: worker
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: msb-worker
+          image: ghcr.io/sudaidoanh/modular-saas-backend:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - >-
+              while true; do
+              python -m app.organization.audit.application.outbox_worker_cli;
+              sleep "${WORKER_POLL_INTERVAL_SECONDS:-15}";
+              done
+          envFrom:
+            - configMapRef:
+                name: msb-config
+            - secretRef:
+                name: msb-secrets
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"

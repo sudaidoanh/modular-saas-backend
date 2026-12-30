@@ -6,7 +6,7 @@
 
 Standalone **Modular Multi-Tenant Enterprise SaaS Backend** (**DDD + Clean Architecture**) supporting:
 - **Platform Operator Control Plane:** Manage Companies, Subscription Plans (`Starter`, `Growth`, `Enterprise`), Module Entitlements, and **Automated 1% Monthly GMV Commission Billing** (netting refunds, issuing official monthly invoices due on the **1st of every month**).
-- **Organization Core:** Self-managed **Branches (`chi nhánh`)** respecting plan limits, scoped RBAC (`platform_admin`, `company_owner`, `branch_manager`, `accountant`, `seller`, `customer_service`), and 3-layer PostgreSQL isolation (`company_<slug>` + `app_runtime NOBYPASSRLS` + `FORCE ROW LEVEL SECURITY`).
+- **Organization Core:** Self-managed **Branches (`chi nhánh`)** respecting plan limits, scoped RBAC (`platform_admin`, `company_owner`, `branch_manager`, `accountant`, `seller`, `customer_service`), **System-Wide Audit Logs & Transactional Outbox**, and 3-layer PostgreSQL isolation (`company_<slug>` + `app_runtime NOBYPASSRLS` + **22-table `FORCE ROW LEVEL SECURITY`**).
 - **Interlocking Composable Modules:**
   - **Commerce** (branch-scoped catalog, orders, refunds → auto posts Accounting double-entry + 1% commission accrual)
   - **Accounting** (Chart of Accounts, strict balanced Double-Entry Journals `Debit == Credit`, Trial Balance)
@@ -15,7 +15,37 @@ Standalone **Modular Multi-Tenant Enterprise SaaS Backend** (**DDD + Clean Archi
   - **Blog / CMS** (SEO articles embedded into the Company public portal)
   - **Async Jobs** (Dual-Cloud `local` / `aws_floci` / `azure_floci` CSV Import/Export + Worker + DLQ)
 
-See [`docs/DOMAINS.md`](./docs/DOMAINS.md) for full domain classification and Kubernetes deployment topology (`Deployment/msb-api`, `Deployment/msb-worker`, `CronJob/msb-monthly-billing`).
+See [`docs/DOMAINS.md`](./docs/DOMAINS.md) for full domain classification and Kubernetes deployment topology (`Deployment/msb-api`, `Deployment/msb-worker`, `Job/msb-migration`, `CronJob/msb-monthly-billing`).
+
+## Production Operations & Scale
+
+### 22-Table `FORCE ROW LEVEL SECURITY`
+Every tenant schema (`company_<slug>`) enforces 3-layer isolation across all **22 tenant tables** (including `audit_logs` and `outbox_events`): dedicated schema `search_path`, restricted `app_runtime` (`NOBYPASSRLS`) role, and PostgreSQL `FORCE ROW LEVEL SECURITY`. Verify live at `GET /api/admin/isolation-proof`.
+
+### Tenant-Aware Migrations (`migration_cli`)
+Versioned, idempotent DDL migrations tracked in `public.schema_migration_history` across the control plane (`public`) and every company schema (active and suspended):
+
+```bash
+python -m app.shared_kernel.infrastructure.db.migration_cli
+```
+
+Platform operators can also inspect or trigger migrations via `GET /api/platform/migrations/status` and `POST /api/platform/migrations/run`.
+
+### Audit & Transactional Outbox Worker (`outbox_worker_cli`)
+Domain mutations record tenant-scoped `audit_logs` and enqueue durable `outbox_events` inside the same database transaction. The outbox relay worker claims pending events using `FOR UPDATE SKIP LOCKED` with retry and dead-letter handling:
+
+```bash
+python -m app.organization.audit.application.outbox_worker_cli
+```
+
+### Kubernetes Deployment (`deploy/k8s/`)
+Production Kustomize manifests live in `deploy/k8s/` (non-root UID `10001`, dropped Linux capabilities, explicit CPU/memory limits, `/api/health/live` & `/api/health/ready` probes, `ALLOW_SANDBOX_OTP_HINT: "false"`, and `0 0 1 * *` monthly billing CronJob):
+
+```bash
+# 1. Provision real credentials into Secret/msb-secrets (see deploy/k8s/secret.example.yaml — NEVER commit real secrets)
+# 2. Apply namespace, config, migration job, API, worker, billing CronJob, and TLS Ingress:
+kubectl apply -k deploy/k8s
+```
 
 ## Quick Start & CI Verification
 

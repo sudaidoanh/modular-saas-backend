@@ -1,0 +1,56 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: msb-monthly-billing
+  namespace: modular-saas
+  labels:
+    app.kubernetes.io/name: modular-saas-backend
+    app.kubernetes.io/component: monthly-billing
+spec:
+  schedule: "0 0 1 * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 3
+      template:
+        metadata:
+          labels:
+            app: msb-monthly-billing
+            app.kubernetes.io/name: modular-saas-backend
+            app.kubernetes.io/component: monthly-billing
+        spec:
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+          containers:
+            - name: msb-monthly-billing
+              image: ghcr.io/sudaidoanh/modular-saas-backend:latest
+              imagePullPolicy: IfNotPresent
+              command:
+                - python
+                - -m
+                - app.platform.billing.application.monthly_close_cli
+              envFrom:
+                - configMapRef:
+                    name: msb-config
+                - secretRef:
+                    name: msb-secrets
+              securityContext:
+                runAsNonRoot: true
+                runAsUser: 10001
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop:
+                    - ALL
+              resources:
+                requests:
+                  cpu: "100m"
+                  memory: "128Mi"
+                limits:
+                  cpu: "500m"
+                  memory: "512Mi"
