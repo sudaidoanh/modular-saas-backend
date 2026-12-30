@@ -610,6 +610,180 @@ def test_arch702_ignores_stdlib_and_external_outer_layer_names(tmp_path: Path) -
     assert scan_file(clean, rel) == []
 
 
+def test_arch105_blocks_package_level_wildcard_and_shared_db_imports(tmp_path: Path) -> None:
+    rel = "app/modules/commerce/presentation/router.py"
+
+    for snippet in [
+        "from app.modules.commerce import infrastructure\n",
+        "import app.modules.commerce.infrastructure\n",
+        "from .. import infrastructure\n",
+        "from app.modules.commerce.infrastructure import *\n",
+        "from app.shared_kernel.infrastructure.cloud.factory import *\n",
+        "from app.shared_kernel.infrastructure.db.session import company_session\n",
+        "from app.shared_kernel.infrastructure.db import session\n",
+        "from app.shared_kernel.infrastructure import db\n",
+        "import app.shared_kernel.infrastructure.db.session\n",
+        "from app.modules.commerce.infrastructure import CommerceRepo\n",
+    ]:
+        path = _write(tmp_path, rel, snippet)
+        assert "ARCH105" in _rules(scan_file(path, rel)), f"Expected ARCH105 for:\n{snippet}"
+
+
+def test_arch203_and_arch303_block_repo_package_wildcard_and_db_imports(tmp_path: Path) -> None:
+    forbidden_snippets = [
+        "from app.modules.commerce.infrastructure.repository import CommerceRepo\n",
+        "from app.modules.commerce import infrastructure\n",
+        "import app.modules.commerce.infrastructure\n",
+        "from app.modules.commerce.infrastructure import *\n",
+        "from app.shared_kernel.infrastructure.db.session import company_session\n",
+        "from app.shared_kernel.infrastructure import db\n",
+        "import app.shared_kernel.infrastructure.db.session\n",
+    ]
+
+    for rel, expected_rule in [
+        ("app/modules/commerce/presentation/schemas.py", "ARCH203"),
+        ("app/modules/commerce/presentation/validators.py", "ARCH303"),
+    ]:
+        for snippet in forbidden_snippets:
+            path = _write(tmp_path, rel, snippet)
+            assert expected_rule in _rules(scan_file(path, rel)), (
+                f"Expected {expected_rule} in {rel} for:\n{snippet}"
+            )
+
+
+def test_arch801_entrypoint_and_bootstrap_restrictions(tmp_path: Path) -> None:
+    for rel in ("app/main.py", "app/bootstrap/app_factory.py"):
+        for snippet in [
+            "from fastapi import APIRouter\nrouter = APIRouter()\n"
+            "@router.get('/x')\ndef x() -> None:\n    pass\n",
+            "from pydantic import BaseModel\nclass Payload(BaseModel):\n    x: int\n",
+            "from sqlalchemy import text\n",
+            "def f() -> None:\n    text('SELECT 1')\n",
+            "def f(ctx: object) -> None:\n    company_session(ctx)\n",
+            "def f() -> None:\n    control_session()\n",
+            "def f() -> None:\n    admin_transaction()\n",
+        ]:
+            path = _write(tmp_path, rel, snippet)
+            assert "ARCH801" in _rules(scan_file(path, rel)), (
+                f"Expected ARCH801 in {rel} for:\n{snippet}"
+            )
+
+    seed_rel = "app/bootstrap/seed.py"
+    seed_allowed = _write(
+        tmp_path,
+        seed_rel,
+        (
+            "from sqlalchemy import text\n"
+            "from app.shared_kernel.infrastructure.db.session import (\n"
+            "    admin_transaction, company_session, control_session\n"
+            ")\n"
+            "def seed(ctx: object) -> None:\n"
+            "    with admin_transaction() as c:\n"
+            "        c.execute(text('SELECT 1'))\n"
+            "    with control_session() as c:\n"
+            "        c.execute(text('SELECT 1'))\n"
+            "    with company_session(ctx) as c:\n"
+            "        c.execute(text('SELECT 1'))\n"
+        ),
+    )
+    assert scan_file(seed_allowed, seed_rel) == []
+
+    for snippet in [
+        "from pydantic import BaseModel\nclass Bad(BaseModel):\n    x: int\n",
+        "@router.get('/seed')\ndef run() -> None:\n    pass\n",
+    ]:
+        bad_seed = _write(tmp_path, seed_rel, snippet)
+        assert "ARCH801" in _rules(scan_file(bad_seed, seed_rel))
+
+
+def test_arch604_shared_infrastructure_admin_transaction_allowlist(tmp_path: Path) -> None:
+    db_rel = "app/shared_kernel/infrastructure/db/migrations.py"
+    db_ok = _write(
+        tmp_path,
+        db_rel,
+        (
+            "from app.shared_kernel.infrastructure.db.session import admin_transaction\n"
+            "def run() -> None:\n"
+            "    with admin_transaction():\n"
+            "        pass\n"
+        ),
+    )
+    assert scan_file(db_ok, db_rel) == []
+
+    for rel in (
+        "app/shared_kernel/infrastructure/cloud/factory.py",
+        "app/shared_kernel/infrastructure/mail/smtp_mail.py",
+        "app/shared_kernel/infrastructure/payment/sandbox_gateway.py",
+        "app/shared_kernel/infrastructure/security/jwt_service.py",
+        "app/shared_kernel/infrastructure/config.py",
+    ):
+        for snippet in [
+            "def f() -> None:\n    admin_transaction()\n",
+            (
+                "from app.shared_kernel.infrastructure.db.session import admin_transaction as at\n"
+                "def f() -> None:\n"
+                "    at()\n"
+            ),
+        ]:
+            path = _write(tmp_path, rel, snippet)
+            assert "ARCH604" in _rules(scan_file(path, rel)), (
+                f"Expected ARCH604 in {rel} for:\n{snippet}"
+            )
+
+
+def test_arch501_application_forbids_router_decorators(tmp_path: Path) -> None:
+    rel = "app/modules/commerce/application/service.py"
+    for snippet in [
+        "@router.get('/orders')\ndef list_orders() -> None:\n    pass\n",
+        "@api_router.post('/orders')\ndef create_order() -> None:\n    pass\n",
+    ]:
+        path = _write(tmp_path, rel, snippet)
+        assert "ARCH501" in _rules(scan_file(path, rel)), f"Expected ARCH501 for:\n{snippet}"
+
+
+def test_arch502_and_arch602_forbid_pydantic_imports(tmp_path: Path) -> None:
+    for rel, expected_rule in [
+        ("app/modules/commerce/application/service.py", "ARCH502"),
+        ("app/modules/commerce/infrastructure/repository.py", "ARCH602"),
+    ]:
+        for snippet in [
+            "import pydantic\n",
+            "from pydantic import Field\n",
+            "from pydantic import TypeAdapter\n",
+        ]:
+            path = _write(tmp_path, rel, snippet)
+            assert expected_rule in _rules(scan_file(path, rel)), (
+                f"Expected {expected_rule} in {rel} for:\n{snippet}"
+            )
+
+
+def test_arch101_router_forbids_create_model_and_schema_subclasses(tmp_path: Path) -> None:
+    rel = "app/modules/commerce/presentation/router.py"
+    for snippet in [
+        "from pydantic import create_model\nM = create_model('Sneaky', x=(int, ...))\n",
+        "from pydantic import create_model as cm\nM = cm('Sneaky', x=(int, ...))\n",
+        "import pydantic\nM = pydantic.create_model('Sneaky', x=(int, ...))\n",
+        "import pydantic as p\nM = p.create_model('Sneaky', x=(int, ...))\n",
+        (
+            "from .schemas import ProductCreateRequest\n"
+            "class Sneaky(ProductCreateRequest):\n"
+            "    pass\n"
+        ),
+        (
+            "from app.modules.commerce.presentation.orders_schemas import OrderCreate as OC\n"
+            "class Sneaky(OC):\n"
+            "    pass\n"
+        ),
+        (
+            "from app.modules.commerce.presentation import schemas\n"
+            "class Sneaky(schemas.ProductCreateRequest):\n"
+            "    pass\n"
+        ),
+    ]:
+        path = _write(tmp_path, rel, snippet)
+        assert "ARCH101" in _rules(scan_file(path, rel)), f"Expected ARCH101 for:\n{snippet}"
+
+
 def test_full_app_tree_passes_architecture_scanner() -> None:
     scanned_files = collect_files(REPO_ROOT)
     assert len(scanned_files) >= 70, f"Expected >= 70 app files, scanned {len(scanned_files)}"

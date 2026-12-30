@@ -444,7 +444,8 @@ class SqlAlchemyOrderRepository:
                     conn.execute(
                         text(
                             "SELECT product_id, quantity FROM order_items "
-                            "WHERE order_id = :oid AND product_id IS NOT NULL"
+                            "WHERE order_id = :oid AND product_id IS NOT NULL "
+                            "ORDER BY product_id ASC"
                         ),
                         {"oid": order_id},
                     )

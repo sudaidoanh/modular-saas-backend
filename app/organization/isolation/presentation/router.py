@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -15,6 +16,8 @@ from app.shared_kernel.presentation.dependencies import (
     require_company_permission,
 )
 from app.shared_kernel.presentation.exception_handlers import raise_http_from_domain
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["isolation_and_health"])
 
@@ -35,7 +38,8 @@ def readiness() -> dict[str, str]:
         if IsolationApplicationService().check_readiness():
             return {"status": "ready"}
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"DB not ready: {exc}") from exc
+        logger.warning("Database readiness check failed", exc_info=True)
+        raise HTTPException(status_code=503, detail="DB not ready") from exc
     raise HTTPException(status_code=503, detail="DB not ready")
 
 

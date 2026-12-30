@@ -42,22 +42,13 @@ class SqlAlchemyPaymentWebhookRepository:
         event_type: str,
     ) -> bool:
         with control_session() as conn:
-            dup = (
-                conn.execute(
-                    text("SELECT id FROM public.payment_webhook_events WHERE idempotency_key = :k"),
-                    {"k": idempotency_key},
-                )
-                .mappings()
-                .first()
-            )
-            if dup:
-                return False
-            conn.execute(
+            res = conn.execute(
                 text(
                     "INSERT INTO public.payment_webhook_events "
                     "(id, idempotency_key, company_id, flow_type, reference_id, "
                     "event_type, status) "
-                    "VALUES (:id, :k, :cid, :ft, :rid, :et, 'processed')"
+                    "VALUES (:id, :k, :cid, :ft, :rid, :et, 'pending') "
+                    "ON CONFLICT (idempotency_key) DO NOTHING"
                 ),
                 {
                     "id": uuid4(),
@@ -68,7 +59,27 @@ class SqlAlchemyPaymentWebhookRepository:
                     "et": event_type,
                 },
             )
-        return True
+        return bool(res.rowcount and res.rowcount > 0)
+
+    def mark_idempotency_processed(self, idempotency_key: str) -> None:
+        with control_session() as conn:
+            conn.execute(
+                text(
+                    "UPDATE public.payment_webhook_events "
+                    "SET status = 'processed' WHERE idempotency_key = :k"
+                ),
+                {"k": idempotency_key},
+            )
+
+    def release_idempotency_key(self, idempotency_key: str) -> None:
+        with control_session() as conn:
+            conn.execute(
+                text(
+                    "DELETE FROM public.payment_webhook_events "
+                    "WHERE idempotency_key = :k AND status = 'pending'"
+                ),
+                {"k": idempotency_key},
+            )
 
     def settle_order_transaction(
         self,
@@ -134,6 +145,7 @@ class SqlAlchemyPaymentWebhookRepository:
                     PaymentStatus.FAILED.value,
                     "failed",
                 )
+                comm_cents = 0
                 conn.execute(
                     text(
                         "UPDATE orders SET status = :ost, payment_status = :pst, "

@@ -131,6 +131,11 @@ def test_remaining_five_modules_validators() -> None:
     raw, fname = validate_csv_upload(b"sku,name\nA,B\n", "products.csv")
     assert raw == b"sku,name\nA,B\n"
     assert fname == "products.csv"
+    assert validate_csv_upload(b"a,b\n", "../../etc/passwd")[1] == "passwd"
+    assert validate_csv_upload(b"a,b\n", r"..\..\secret\items.csv")[1] == "items.csv"
+    assert validate_csv_upload(b"a,b\n", r"C:\Users\admin\evil.csv")[1] == "evil.csv"
+    assert validate_csv_upload(b"a,b\n", "..")[1] == "products.csv"
+    assert validate_csv_upload(b"a,b\n", "/")[1] == "products.csv"
     with pytest.raises(ValidationError):
         validate_csv_upload(b"", "empty.csv")
     with pytest.raises(ValidationError):

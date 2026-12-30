@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 from scripts.check_architecture import scan_tree
 
 from app.organization.audit.application.service import AuditApplicationService
@@ -134,3 +135,16 @@ def test_organization_application_services_read_paths() -> None:
     logs, total = AuditApplicationService().list_logs_paginated(ctx, page=1, page_size=5)
     assert isinstance(logs, list)
     assert total >= len(logs)
+
+
+def test_health_ready_hides_raw_exception_details(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _boom(_self: IsolationApplicationService) -> bool:
+        raise RuntimeError("psycopg://secret-password@db:5432/internal")
+
+    monkeypatch.setattr(IsolationApplicationService, "check_readiness", _boom)
+    resp = client.get("/api/health/ready")
+    assert resp.status_code == 503
+    assert resp.json() == {"detail": "DB not ready"}
+    assert "secret-password" not in resp.text

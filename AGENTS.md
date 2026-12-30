@@ -16,11 +16,11 @@ This repository is the standalone **Modular Multi-Tenant Enterprise SaaS Backend
 ## Strict File-Role Architecture
 
 Every Python module under `app/` MUST follow the strict file-role separation and line budgets enforced by **`scripts/check_architecture.py`** and documented in **`.gemini/rules/backend-ddd.md`**:
-- **Routers (`presentation/router.py`, `*_router.py`, `<= 260L`):** Thin HTTP dispatch only — no `BaseModel` classes, no Pydantic validators, no SQLAlchemy/DB sessions, and no direct repository imports.
-- **Schemas (`presentation/schemas.py`, `*_schemas.py`, `<= 260L`):** Pure Pydantic DTOs/validators — no FastAPI or SQLAlchemy imports.
-- **Validators (`presentation/validators.py`, `*_validators.py`, `<= 180L`):** Request/upload validation helpers — no `APIRouter`/`FastAPI`, `BaseModel`, or DB access.
-- **Application (`application/{service,*_service,use_cases,*_cli}.py`):** Orchestration only — no FastAPI, `BaseModel`, or raw SQL/DB session calls.
-- **Infrastructure (`infrastructure/{repository,*_repository}.py`):** Persistence only — no FastAPI or `BaseModel`; `admin_transaction()` restricted to control-plane allowlist.
+- **Routers (`presentation/router.py`, `*_router.py`, `<= 260L`):** Thin HTTP dispatch only — no `BaseModel`/`create_model()`/schema subclasses, no Pydantic validators, no SQLAlchemy/DB sessions, and no repository/DB/wildcard `infrastructure` imports.
+- **Schemas (`presentation/schemas.py`, `*_schemas.py`, `<= 260L`):** Pure Pydantic DTOs/validators — no FastAPI, SQLAlchemy, or repository/DB `infrastructure` imports.
+- **Validators (`presentation/validators.py`, `*_validators.py`, `<= 180L`):** Request/upload validation helpers — no `APIRouter`/`FastAPI`, `BaseModel`, or DB/repository access.
+- **Application (`application/{service,*_service,use_cases,*_cli}.py`):** Orchestration only — no FastAPI/`@router.*`, `pydantic`/`BaseModel`, or raw SQL/DB session calls.
+- **Infrastructure (`infrastructure/{repository,*_repository}.py`):** Persistence only — no FastAPI or `pydantic`/`BaseModel`; `admin_transaction()` strictly restricted to the allowlist (`app/shared_kernel/infrastructure/db/*`, `app/platform/companies/infrastructure/repository.py`, `app/bootstrap/seed.py`).
 - **Domain (`domain/{constants,entities,value_objects,exceptions,ports,rules}.py`):** Pure Python — zero framework or outer-layer imports.
 - **Zero Unclassified Files:** Never place stray helper/utility files under `app/` (`ARCH001`).
 

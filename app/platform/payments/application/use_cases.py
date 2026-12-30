@@ -36,15 +36,46 @@ class UnifiedPaymentWebhookUseCase:
         if not self._gateway.verify_webhook_signature(raw_body, signature):
             raise InvalidWebhookSignatureError("Invalid HMAC-SHA256 webhook signature")
 
-        payload = json.loads(raw_body.decode("utf-8"))
-        idempotency_key = str(payload.get("idempotency_key", "")).strip()
-        flow_type = str(payload.get("flow_type", PaymentFlowType.ORDER.value))
-        reference_id = UUID(str(payload["reference_id"]))
-        intent_id = str(payload.get("intent_id", f"pi_{reference_id}"))
-        event_type = str(payload["event_type"])
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValidationError("Invalid JSON webhook payload") from exc
 
+        if not isinstance(payload, dict):
+            raise ValidationError("Webhook payload must be a JSON object")
+
+        raw_idem = payload.get("idempotency_key")
+        idempotency_key = raw_idem.strip() if isinstance(raw_idem, str) else ""
         if not idempotency_key:
             raise ValidationError("idempotency_key is required")
+        if len(idempotency_key) > 128:
+            raise ValidationError("idempotency_key exceeds maximum length of 128 characters")
+
+        raw_flow = payload.get("flow_type", PaymentFlowType.ORDER.value)
+        flow_type = raw_flow.strip() if isinstance(raw_flow, str) else ""
+        supported_flows = {ft.value for ft in PaymentFlowType}
+        if flow_type not in supported_flows:
+            raise ValidationError(f"Unsupported payment flow_type '{flow_type}'")
+
+        raw_ref = payload.get("reference_id")
+        if raw_ref is None or str(raw_ref).strip() == "":
+            raise ValidationError("reference_id is required")
+        try:
+            reference_id = UUID(str(raw_ref).strip())
+        except ValueError as exc:
+            raise ValidationError(f"Invalid reference_id '{raw_ref}'") from exc
+
+        raw_event = payload.get("event_type")
+        event_type = raw_event.strip() if isinstance(raw_event, str) else ""
+        if not event_type:
+            raise ValidationError("event_type is required")
+
+        raw_intent = payload.get("intent_id")
+        intent_id = (
+            raw_intent.strip()
+            if isinstance(raw_intent, str) and raw_intent.strip()
+            else f"pi_{reference_id}"
+        )
 
         recorded = self._repo.record_idempotency_key(
             idempotency_key=idempotency_key,
@@ -61,23 +92,32 @@ class UnifiedPaymentWebhookUseCase:
                 "reference_id": str(reference_id),
             }
 
-        if flow_type == PaymentFlowType.ORDER.value:
-            return self._settle_order(ctx, reference_id, intent_id, event_type, idempotency_key)
-        if flow_type == PaymentFlowType.COMMISSION_INVOICE.value:
-            return self._settle_commission_invoice(
-                ctx, reference_id, intent_id, event_type, idempotency_key
-            )
-        if flow_type == PaymentFlowType.SUBSCRIPTION.value:
-            plan_code = str(payload.get("plan_code", ctx.plan_code))
-            return self._settle_subscription(
-                ctx, reference_id, plan_code, intent_id, event_type, idempotency_key
-            )
-        if flow_type == PaymentFlowType.LOOKUP.value:
-            return self._repo.settle_lookup_transaction(
-                ctx, reference_id, intent_id, event_type, idempotency_key
-            )
+        try:
+            if flow_type == PaymentFlowType.ORDER.value:
+                result = self._settle_order(
+                    ctx, reference_id, intent_id, event_type, idempotency_key
+                )
+            elif flow_type == PaymentFlowType.COMMISSION_INVOICE.value:
+                result = self._settle_commission_invoice(
+                    ctx, reference_id, intent_id, event_type, idempotency_key
+                )
+            elif flow_type == PaymentFlowType.SUBSCRIPTION.value:
+                plan_code = str(payload.get("plan_code", ctx.plan_code))
+                result = self._settle_subscription(
+                    ctx, reference_id, plan_code, intent_id, event_type, idempotency_key
+                )
+            elif flow_type == PaymentFlowType.LOOKUP.value:
+                result = self._repo.settle_lookup_transaction(
+                    ctx, reference_id, intent_id, event_type, idempotency_key
+                )
+            else:
+                raise ValidationError(f"Unsupported payment flow_type '{flow_type}'")
+        except Exception:
+            self._repo.release_idempotency_key(idempotency_key)
+            raise
 
-        raise ValidationError(f"Unsupported payment flow_type '{flow_type}'")
+        self._repo.mark_idempotency_processed(idempotency_key)
+        return result
 
     def _safe_send_email(self, to_email: str, subject: str, body_text: str) -> dict[str, Any]:
         try:

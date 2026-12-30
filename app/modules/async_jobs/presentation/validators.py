@@ -1,8 +1,18 @@
 from __future__ import annotations
 
+from pathlib import PurePosixPath
+
 from app.shared_kernel.domain.exceptions import ValidationError
 
 MAX_CSV_BYTES = 5 * 1024 * 1024  # 5 MiB
+
+
+def _sanitize_csv_filename(filename: str | None) -> str:
+    normalized = (filename or "").replace("\\", "/").replace("\x00", "").strip()
+    basename = PurePosixPath(normalized).name.strip() if normalized else ""
+    if not basename or basename in {".", ".."}:
+        return "products.csv"
+    return basename
 
 
 def validate_csv_upload(raw_csv: bytes, filename: str | None) -> tuple[bytes, str]:
@@ -14,5 +24,4 @@ def validate_csv_upload(raw_csv: bytes, filename: str | None) -> tuple[bytes, st
         raw_csv.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValidationError("Uploaded CSV must be valid UTF-8 text") from exc
-    clean_name = (filename or "products.csv").strip() or "products.csv"
-    return raw_csv, clean_name
+    return raw_csv, _sanitize_csv_filename(filename)

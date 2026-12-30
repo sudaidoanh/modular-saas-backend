@@ -41,6 +41,14 @@ CONTROL_PLANE_ADMIN_TX_ALLOWLIST: frozenset[str] = frozenset(
     }
 )
 
+SHARED_INFRA_ADMIN_TX_ALLOWLIST_PREFIX: str = "app/shared_kernel/infrastructure/db/"
+
+BOOTSTRAP_DB_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "app/bootstrap/seed.py",
+    }
+)
+
 ALL_DB_SESSION_CALLS: frozenset[str] = frozenset(
     {
         "text",
@@ -280,6 +288,27 @@ def _is_pydantic_validator_decorator(dec: ast.expr, symbol_map: dict[str, set[st
     )
 
 
+def _is_schema_module_ref(expr: ast.expr, symbol_map: dict[str, set[str]]) -> bool:
+    for cand in _resolve_candidates(expr, symbol_map):
+        segs = [s for s in cand.split(".") if s]
+        for idx, seg in enumerate(segs[:-1]):
+            if seg == "presentation":
+                nxt = segs[idx + 1]
+                if nxt == "schemas" or (nxt.endswith("_schemas") and nxt != "_schemas"):
+                    return True
+    return False
+
+
+def _is_create_model_call(call: ast.Call, symbol_map: dict[str, set[str]]) -> bool:
+    candidates = _resolve_candidates(call.func, symbol_map)
+    return any(
+        c == "create_model"
+        or c == "pydantic.create_model"
+        or (c.startswith("pydantic.") and c.endswith(".create_model"))
+        for c in candidates
+    )
+
+
 def _is_router_decorator(dec: ast.expr, router_vars: set[str]) -> bool:
     target = dec.func if isinstance(dec, ast.Call) else dec
     if not isinstance(target, ast.Attribute):
@@ -287,7 +316,9 @@ def _is_router_decorator(dec: ast.expr, router_vars: set[str]) -> bool:
     parts = _extract_dotted(target)
     if not parts or len(parts) < 2:
         return False
-    return parts[0] == "router" or parts[0] in router_vars or "router" in parts[:-1]
+    return parts[0] in router_vars or any(
+        p == "router" or p.endswith("_router") for p in parts[:-1]
+    )
 
 
 def _match_forbidden_db_call(
@@ -312,27 +343,55 @@ def _match_forbidden_db_call(
     return None
 
 
+def _is_shared_kernel_db_path(mod: str) -> bool:
+    segs = [s for s in mod.split(".") if s]
+    return len(segs) >= 4 and segs[:4] == ["app", "shared_kernel", "infrastructure", "db"]
+
+
 def _path_is_repo_module(mod: str) -> bool:
     segs = [s for s in mod.split(".") if s]
     for idx, seg in enumerate(segs[:-1]):
         if seg == "infrastructure":
-            nxt = segs[idx + 1]
-            if nxt == "repository" or (nxt.endswith("_repository") and nxt != "_repository"):
-                return True
+            for nxt in segs[idx + 1 :]:
+                if nxt == "repository" or (nxt.endswith("_repository") and nxt != "_repository"):
+                    return True
     return False
 
 
 def _is_repository_module_import(entry: _ImportEntry) -> bool:
-    if _path_is_repo_module(entry.resolved_module):
+    resolved_segs = [s for s in entry.resolved_module.split(".") if s]
+    # Wildcard import from ANY *.infrastructure* module
+    if entry.is_from and entry.imported_name == "*":
+        return "infrastructure" in resolved_segs
+
+    combined = (
+        f"{entry.resolved_module}.{entry.imported_name}"
+        if (entry.is_from and entry.resolved_module)
+        else (entry.imported_name if entry.is_from else entry.resolved_module)
+    )
+    combined_segs = [s for s in combined.split(".") if s]
+
+    # Package-level infrastructure import (e.g. import app.x.infrastructure)
+    if combined_segs and combined_segs[-1] == "infrastructure":
         return True
-    if entry.is_from and entry.imported_name != "*":
-        combined = (
-            f"{entry.resolved_module}.{entry.imported_name}"
-            if entry.resolved_module
-            else entry.imported_name
-        )
-        return _path_is_repo_module(combined)
-    return False
+    if not entry.is_from and resolved_segs and resolved_segs[-1] == "infrastructure":
+        return True
+
+    # Any import from app.shared_kernel.infrastructure.db*
+    if _is_shared_kernel_db_path(entry.resolved_module) or _is_shared_kernel_db_path(combined):
+        return True
+
+    # Direct repository module import (including nested *_repository)
+    if _path_is_repo_module(entry.resolved_module) or _path_is_repo_module(combined):
+        return True
+
+    # Non-shared_kernel app.*.infrastructure import (blocks __init__.py re-exports)
+    return (
+        len(resolved_segs) >= 2
+        and resolved_segs[0] == "app"
+        and "infrastructure" in resolved_segs
+        and resolved_segs[:3] != ["app", "shared_kernel", "infrastructure"]
+    )
 
 
 def _is_outer_layer_import(entry: _ImportEntry) -> bool:
@@ -422,6 +481,112 @@ def _check_router_decorators(
                         message=f"@router.* decorator is forbidden in {role}",
                     )
                 )
+    return violations
+
+
+def _check_pydantic_imports(
+    imports: list[_ImportEntry],
+    norm_rel: str,
+    rule: str,
+    role: str,
+) -> list[Violation]:
+    violations: list[Violation] = []
+    seen_lines: set[int] = set()
+    for entry in imports:
+        if entry.top_package == "pydantic" and entry.lineno not in seen_lines:
+            seen_lines.add(entry.lineno)
+            violations.append(
+                Violation(
+                    file=norm_rel,
+                    line=entry.lineno,
+                    rule=rule,
+                    message=f"Pydantic import is forbidden in {role}",
+                )
+            )
+    return violations
+
+
+def _check_repository_imports(
+    imports: list[_ImportEntry],
+    norm_rel: str,
+    rule: str,
+    role: str,
+) -> list[Violation]:
+    violations: list[Violation] = []
+    seen_lines: set[int] = set()
+    for entry in imports:
+        if _is_repository_module_import(entry) and entry.lineno not in seen_lines:
+            seen_lines.add(entry.lineno)
+            violations.append(
+                Violation(
+                    file=norm_rel,
+                    line=entry.lineno,
+                    rule=rule,
+                    message=(
+                        f"Direct repository/DB infrastructure import '{entry.resolved_module}' "
+                        f"is forbidden in {role}"
+                    ),
+                )
+            )
+    return violations
+
+
+def _check_admin_transaction_calls(
+    tree: ast.AST,
+    symbol_map: dict[str, set[str]],
+    norm_rel: str,
+) -> list[Violation]:
+    violations: list[Violation] = []
+    for call_node in ast.walk(tree):
+        if isinstance(call_node, ast.Call):
+            matched = _match_forbidden_db_call(
+                call_node, symbol_map, frozenset({"admin_transaction"})
+            )
+            if matched is not None:
+                violations.append(
+                    Violation(
+                        file=norm_rel,
+                        line=call_node.lineno,
+                        rule="ARCH604",
+                        message=(
+                            "Call to 'admin_transaction()' is forbidden outside "
+                            "control-plane allowlist"
+                        ),
+                    )
+                )
+    return violations
+
+
+def _check_router_schema_bypasses(
+    tree: ast.AST,
+    symbol_map: dict[str, set[str]],
+    norm_rel: str,
+) -> list[Violation]:
+    violations: list[Violation] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and any(
+            _is_schema_module_ref(base, symbol_map) for base in node.bases
+        ):
+            violations.append(
+                Violation(
+                    file=norm_rel,
+                    line=node.lineno,
+                    rule="ARCH101",
+                    message=(
+                        f"Subclass '{node.name}' of presentation schema is forbidden in "
+                        "presentation_router"
+                    ),
+                )
+            )
+        elif isinstance(node, ast.Call) and _is_create_model_call(node, symbol_map):
+            violations.append(
+                Violation(
+                    file=norm_rel,
+                    line=node.lineno,
+                    rule="ARCH101",
+                    message="Pydantic create_model() is forbidden in presentation_router",
+                )
+            )
     return violations
 
 
@@ -579,8 +744,17 @@ def scan_file(path: Path, rel_path: str) -> list[Violation]:
 
     imports, symbol_map, router_vars = _collect_imports_and_symbols(tree, norm_rel)
 
-    if role == "presentation_router":
+    if role in {"entrypoint", "bootstrap"}:
+        violations.extend(_check_router_decorators(tree, router_vars, norm_rel, "ARCH801", role))
+        violations.extend(_check_basemodel_subclasses(tree, symbol_map, norm_rel, "ARCH801", role))
+        if norm_rel not in BOOTSTRAP_DB_ALLOWLIST:
+            violations.extend(
+                _check_sqlalchemy_and_db_calls(tree, imports, symbol_map, norm_rel, "ARCH801", role)
+            )
+
+    elif role == "presentation_router":
         violations.extend(_check_basemodel_subclasses(tree, symbol_map, norm_rel, "ARCH101", role))
+        violations.extend(_check_router_schema_bypasses(tree, symbol_map, norm_rel))
         for node in _iter_decorated_nodes(tree):
             for dec in node.decorator_list:
                 if _is_pydantic_validator_decorator(dec, symbol_map):
@@ -599,21 +773,7 @@ def scan_file(path: Path, rel_path: str) -> list[Violation]:
             _check_sqlalchemy_and_db_calls(tree, imports, symbol_map, norm_rel, "ARCH103", role)
         )
         violations.extend(_check_repository_classes(tree, norm_rel, "ARCH104", role))
-        seen_repo_lines: set[int] = set()
-        for entry in imports:
-            if _is_repository_module_import(entry) and entry.lineno not in seen_repo_lines:
-                seen_repo_lines.add(entry.lineno)
-                violations.append(
-                    Violation(
-                        file=norm_rel,
-                        line=entry.lineno,
-                        rule="ARCH105",
-                        message=(
-                            f"Direct repository import '{entry.resolved_module}' is forbidden "
-                            "in presentation_router"
-                        ),
-                    )
-                )
+        violations.extend(_check_repository_imports(imports, norm_rel, "ARCH105", role))
 
     elif role == "presentation_schemas":
         violations.extend(_check_fastapi_imports(imports, norm_rel, "ARCH201", role))
@@ -622,6 +782,7 @@ def scan_file(path: Path, rel_path: str) -> list[Violation]:
             _check_sqlalchemy_and_db_calls(tree, imports, symbol_map, norm_rel, "ARCH203", role)
         )
         violations.extend(_check_repository_classes(tree, norm_rel, "ARCH203", role))
+        violations.extend(_check_repository_imports(imports, norm_rel, "ARCH203", role))
 
     elif role == "presentation_validators":
         violations.extend(
@@ -632,6 +793,7 @@ def scan_file(path: Path, rel_path: str) -> list[Violation]:
             _check_sqlalchemy_and_db_calls(tree, imports, symbol_map, norm_rel, "ARCH303", role)
         )
         violations.extend(_check_repository_classes(tree, norm_rel, "ARCH303", role))
+        violations.extend(_check_repository_imports(imports, norm_rel, "ARCH303", role))
 
     elif role == "presentation_dependencies":
         violations.extend(
@@ -647,6 +809,8 @@ def scan_file(path: Path, rel_path: str) -> list[Violation]:
 
     elif role == "application":
         violations.extend(_check_fastapi_imports(imports, norm_rel, "ARCH501", role))
+        violations.extend(_check_router_decorators(tree, router_vars, norm_rel, "ARCH501", role))
+        violations.extend(_check_pydantic_imports(imports, norm_rel, "ARCH502", role))
         violations.extend(_check_basemodel_subclasses(tree, symbol_map, norm_rel, "ARCH502", role))
         violations.extend(
             _check_sqlalchemy_and_db_calls(tree, imports, symbol_map, norm_rel, "ARCH503", role)
@@ -654,31 +818,18 @@ def scan_file(path: Path, rel_path: str) -> list[Violation]:
 
     elif role == "infrastructure_repository":
         violations.extend(_check_fastapi_imports(imports, norm_rel, "ARCH601", role))
+        violations.extend(_check_pydantic_imports(imports, norm_rel, "ARCH602", role))
         violations.extend(_check_basemodel_subclasses(tree, symbol_map, norm_rel, "ARCH602", role))
         violations.extend(_check_router_decorators(tree, router_vars, norm_rel, "ARCH603", role))
         if norm_rel not in CONTROL_PLANE_ADMIN_TX_ALLOWLIST:
-            for call_node in ast.walk(tree):
-                if isinstance(call_node, ast.Call):
-                    matched = _match_forbidden_db_call(
-                        call_node, symbol_map, frozenset({"admin_transaction"})
-                    )
-                    if matched is not None:
-                        violations.append(
-                            Violation(
-                                file=norm_rel,
-                                line=call_node.lineno,
-                                rule="ARCH604",
-                                message=(
-                                    "Call to 'admin_transaction()' is forbidden outside "
-                                    "control-plane allowlist"
-                                ),
-                            )
-                        )
+            violations.extend(_check_admin_transaction_calls(tree, symbol_map, norm_rel))
 
     elif role == "shared_infrastructure":
         violations.extend(_check_fastapi_imports(imports, norm_rel, "ARCH605", role))
         violations.extend(_check_basemodel_subclasses(tree, symbol_map, norm_rel, "ARCH605", role))
         violations.extend(_check_router_decorators(tree, router_vars, norm_rel, "ARCH605", role))
+        if not norm_rel.startswith(SHARED_INFRA_ADMIN_TX_ALLOWLIST_PREFIX):
+            violations.extend(_check_admin_transaction_calls(tree, symbol_map, norm_rel))
 
     elif role == "domain":
         seen_framework_lines: set[int] = set()
