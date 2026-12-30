@@ -15,11 +15,13 @@ flowchart TD
         Branches["Branches (Chi nhanh)\nSelf-managed operational units"]
         RBAC["Identity & Scoped RBAC\nPlatform · Company · Branch"]
         UI["Workspace UI, Menu & SSR SEO"]
-        Outbox["Domain Events / Outbox"]
+        Portal["Customer Portal\nOTP Auth & Order Tracking"]
+        Audit["Audit Logs & Transactional Outbox"]
     end
 
     subgraph Modules["Tier 3 — Composable Business Modules (Subscription-Gated)"]
         Commerce["Commerce\nCatalog · Branch Orders · Refunds"]
+        Inventory["Inventory\nPer-Branch Stock · Transfers · Ledger"]
         Accounting["Accounting\nChart of Accounts · Balanced Journals (Dr=Cr)"]
         HRM["HRM\nBranch Staff Directory"]
         Lookup["Paid Lookup\nPay-per-query Verified Records"]
@@ -29,10 +31,12 @@ flowchart TD
 
     Commerce -- "Order Paid / Refunded (+1% / -1%)" --> Billing
     Commerce -- "Auto Double-Entry Journal" --> Accounting
+    Inventory -- "Syncs Product Stock" --> Commerce
     Billing -- "Owner Pays 1st-of-Month Invoice" --> Accounting
     Lookup -- "Paid Query Fee" --> Accounting
     HRM -- "Assigns Staff" --> Branches
     Blog -- "Embeds Articles" --> UI
+    Portal -- "Tracks Orders" --> Commerce
 ```
 
 ---
@@ -42,15 +46,19 @@ flowchart TD
 | Tier | Context / Module | DDD Type | Storage Boundary | Runtime Workload | Real-World Business Invariants |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Platform** | `app/platform/plans` | Core | `public.{plans,company_subscriptions}` | API | Plan limits (`max_branches`, `included_modules`) enforced on provisioning & module access |
+| **Platform** | `app/platform/companies` | Core | `public.companies` + `company_<slug>` DDL | API + Migration Job | Sole allowlisted `admin_transaction()` provisioning boundary for tenant schema creation |
 | **Platform** | `app/platform/billing` | Core | `public.{commission_accruals,monthly_commission_invoices}` | API + 1st-of-Month CronJob | 1% (`100 bps`) accrual on settled sales, negative reversal on refunds, itemized monthly invoice due 1st of month |
 | **Platform** | `app/platform/payments` | Supporting | `public.payment_webhook_events` + `company_<slug>.payment_ledger` | API | Unified HMAC-SHA256 webhook verification + idempotency across all 4 payment flows |
 | **Organization** | `app/organization/identity` | Generic | `public.{users,company_memberships}` | API | Scoped RBAC (`platform_admin`, `company_owner`, `branch_manager`, `accountant`, `seller`, `customer_service`) |
 | **Organization** | `app/organization/branches` | Core | `company_<slug>.branches` | API | Plan `max_branches` enforcement, self-managed branch code/address/status |
 | **Organization** | `app/organization/workspace` | Core | `company_<slug>.workspace_ui_configs` | API | Dynamic SSR SEO, custom header menu, homepage blocks, module-aware sidebar |
+| **Organization** | `app/organization/customer_portal` | Supporting | `public.customer_otp_codes` + `company_<slug>.{orders,order_items}` | API | Email OTP challenge/verify flow (10-min TTL, one-time consumption) + scoped customer order tracking |
+| **Organization** | `app/organization/audit` | Supporting | `company_<slug>.{audit_logs,outbox_events}` | API + Outbox Worker | Atomic audit trail + transactional outbox relay (`FOR UPDATE SKIP LOCKED`) with retry & DLQ |
 | **Organization** | `app/organization/isolation` | Supporting | Introspection on `company_<slug>` | API | Live 3-layer proof (`company_<slug>` + `app_runtime NOBYPASSRLS` + `FORCE RLS` spoof test) |
-| **Module** | `app/modules/commerce` | Core | `company_<slug>.{categories,products,orders,order_items}` | API | Branch-scoped orders, atomic stock decrement, triggers Accounting journal + 1% Commission accrual |
-| **Module** | `app/modules/accounting` | Core | `company_<slug>.{chart_of_accounts,journal_entries,journal_lines}` | API | Strict Double-Entry bookkeeping (`SUM(debit) == SUM(credit)`) + Trial Balance |
-| **Module** | `app/modules/hrm` | Supporting | `company_<slug>.employees` | API | Branch-assigned employees, department, title, base compensation |
+| **Module** | `app/modules/commerce` | Core | `company_<slug>.{categories,products,orders,order_items,order_refunds}` | API | Branch-scoped orders, atomic stock decrement, partial/full refunds, triggers Accounting journal + 1% Commission accrual |
+| **Module** | `app/modules/inventory` | Core | `company_<slug>.{branch_inventory,stock_transfers}` | API | Per-branch stock balances, non-negative enforcement, atomic inter-branch transfers, product stock sync |
+| **Module** | `app/modules/accounting` | Core | `company_<slug>.{chart_of_accounts,journal_entries,journal_lines,accounting_period_locks}` | API | Strict Double-Entry bookkeeping (`SUM(debit) == SUM(credit)`), Period Locks & Trial Balance / P&L / Balance Sheet |
+| **Module** | `app/modules/hrm` | Supporting | `company_<slug>.{employees,payroll_runs}` | API | Branch-assigned employees, department, title, base compensation & monthly payroll runs |
 | **Module** | `app/modules/lookup` | Core | `company_<slug>.{lookup_records,lookup_orders}` | API | Pay-per-query verification service settled via Payment Engine + Accounting revenue posting |
 | **Module** | `app/modules/blog` | Supporting | `company_<slug>.blog_posts` | API | Published articles with slug/SEO rendered inside Company public portal |
 | **Module** | `app/modules/async_jobs` | Supporting | `company_<slug>.async_jobs` + Cloud Ports | API + Worker Pod | Dual-Cloud `local` / `aws_floci` / `azure_floci` CSV Import/Export + DLQ |
@@ -63,4 +71,36 @@ flowchart TD
 | :--- | :--- | :--- |
 | `Deployment/msb-api` | `uvicorn app.main:app --host 0.0.0.0 --port 8000` | HTTP API (`/api/health/live`, `/api/health/ready`) |
 | `Deployment/msb-worker` | `python -m app.modules.async_jobs.application.worker_cli` | Queue consumer (`relay-fast`, `pdf-batch`, DLQ) |
+| `Deployment/msb-outbox-worker` | `python -m app.organization.audit.application.outbox_worker_cli` | Transactional outbox relay with `FOR UPDATE SKIP LOCKED` |
+| `Job/msb-migration` | `python -m app.shared_kernel.infrastructure.db.migration_cli` | Versioned DDL migrations across `public` + all `company_<slug>` schemas |
 | `CronJob/msb-monthly-billing` (`0 0 1 * *`) | `python -m app.platform.billing.application.monthly_close_cli` | Generates 1% GMV Commission Invoices on the 1st of every month |
+
+---
+
+## 4. File-Role Clean Architecture Matrix & Automated AST Gate (`scripts/check_architecture.py`)
+
+Every non-`__init__.py` Python file under `app/` is statically verified on every CI run (`.github/workflows/ci.yml` → `Architecture & File-Role Gate`) and in `tests/ops/test_architecture_rules.py` using Python's `ast` module. Any unclassified file under `app/` fails immediately with `ARCH001`.
+
+| Role | Allowed Path / Filename Pattern | Max Lines (`ARCH002`) | Enforced Boundary Rules |
+| :--- | :--- | :---: | :--- |
+| **`entrypoint`** | `app/main.py` | — | `ARCH801` no `@router.*`, `BaseModel` subclasses, or `sqlalchemy`/DB session calls |
+| **`bootstrap`** | `app/bootstrap/app_factory.py`, `app/bootstrap/seed.py` | — | `ARCH801` no `@router.*` or `BaseModel` subclasses; no `sqlalchemy`/DB session calls in `app_factory.py` (`app/bootstrap/seed.py` allowlisted for startup DB seeding) |
+| **`presentation_router`** | `**/presentation/router.py`, `*_router.py` | `260` | `ARCH101` no `BaseModel`/`create_model()`/schema subclasses; `ARCH102` no `@field_validator`/`@model_validator`; `ARCH103` no `sqlalchemy`/DB session calls; `ARCH104` no `*Repository` classes; `ARCH105` no repository, package-level `infrastructure`, wildcard `*.infrastructure*`, or `shared_kernel.infrastructure.db*` imports |
+| **`presentation_schemas`** | `**/presentation/schemas.py`, `*_schemas.py` | `260` | `ARCH201` no `fastapi` imports; `ARCH202` no `@router.*` decorators; `ARCH203` no `sqlalchemy`/DB sessions, `*Repository` classes, or repository/DB/wildcard `infrastructure` imports |
+| **`presentation_validators`** | `**/presentation/validators.py`, `*_validators.py` | `180` | `ARCH301` no `APIRouter`/`FastAPI`/`@router.*`; `ARCH302` no `BaseModel`; `ARCH303` no `sqlalchemy`/DB sessions, `*Repository` classes, or repository/DB/wildcard `infrastructure` imports |
+| **`presentation_dependencies`** | `**/presentation/dependencies.py` | `220` | `ARCH401` no `sqlalchemy`/DB session calls or `BaseModel` subclasses |
+| **`presentation_exception_handlers`** | `app/shared_kernel/presentation/exception_handlers.py` | `120` | `ARCH402` no `sqlalchemy`/DB session calls or `BaseModel` subclasses |
+| **`application`** | `**/application/{service,*_service,use_cases,*_cli}.py` | — | `ARCH501` no `fastapi` imports or `@router.*` decorators; `ARCH502` no `pydantic` imports or `BaseModel` subclasses; `ARCH503` no `sqlalchemy`/DB session calls |
+| **`infrastructure_repository`** | `**/infrastructure/{repository,*_repository}.py` | — | `ARCH601` no `fastapi` imports; `ARCH602` no `pydantic` imports or `BaseModel` subclasses; `ARCH603` no `@router.*` decorators; `ARCH604` no `admin_transaction()` outside allowlist (`app/shared_kernel/infrastructure/db/*`, `app/platform/companies/infrastructure/repository.py`, `app/bootstrap/seed.py`) |
+| **`shared_infrastructure`** | `app/shared_kernel/infrastructure/config.py`, `app/shared_kernel/infrastructure/{cloud,db,mail,payment,security}/*.py` | — | `ARCH605` no `fastapi` imports, `BaseModel` subclasses (`BaseSettings` permitted in `config.py`), or `@router.*` decorators; `ARCH604` no `admin_transaction()` outside `app/shared_kernel/infrastructure/db/*` |
+| **`domain`** | `**/domain/{constants,entities,value_objects,exceptions,ports,rules}.py` | — | `ARCH701` no `fastapi`/`sqlalchemy`/`pydantic`/`pydantic_settings` imports; `ARCH702` no outer-layer `app.*.{application,infrastructure,presentation}` imports |
+
+### Running the Architecture Gate Locally
+
+```bash
+# Scan the entire app/ tree (fails non-zero on any violation):
+python scripts/check_architecture.py
+
+# Scan a specific bounded context (fails exit code 2 if scope path does not exist):
+python scripts/check_architecture.py --scope app/modules/commerce
+```

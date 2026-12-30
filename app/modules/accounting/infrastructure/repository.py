@@ -5,29 +5,17 @@ from datetime import UTC, date, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends
-from pydantic import BaseModel, Field
 from sqlalchemy import Connection, text
 from sqlalchemy.exc import IntegrityError
 
 from app.organization.audit.infrastructure.repository import SqlAlchemyAuditRepository
-from app.shared_kernel.domain.constants import ModuleKey, Permission
 from app.shared_kernel.domain.exceptions import (
     ConflictError,
-    DomainError,
     NotFoundError,
     ValidationError,
 )
-from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
+from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.session import company_session
-from app.shared_kernel.presentation.dependencies import (
-    enforce_branch_scope,
-    require_company_permission,
-    require_module_enabled,
-)
-from app.shared_kernel.presentation.exception_handlers import raise_http_from_domain
-
-router = APIRouter(prefix="/api/admin/accounting", tags=["accounting"])
 
 PERIOD_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 
@@ -77,24 +65,6 @@ DEFAULT_ACCOUNTS: tuple[tuple[str, str, str], ...] = (
     ("5200", "Platform 1% GMV Commission Expense", "expense"),
     ("5300", "Employee Payroll Expense", "expense"),
 )
-
-
-class ManualJournalLine(BaseModel):
-    account_code: str
-    debit_cents: int = Field(default=0, ge=0)
-    credit_cents: int = Field(default=0, ge=0)
-    memo: str = ""
-
-
-class ManualJournalRequest(BaseModel):
-    branch_id: str | None = None
-    description: str = Field(..., min_length=3, max_length=240)
-    entry_date: date | None = None
-    lines: list[ManualJournalLine] = Field(..., min_length=2)
-
-
-class PeriodLockCreateRequest(BaseModel):
-    period_month: str = Field(..., pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
 
 
 class SqlAlchemyAccountingRepository:
@@ -523,107 +493,3 @@ class SqlAlchemyAccountingRepository:
         return self.get_trial_balance(
             ctx, branch_id=branch_id, date_from=date_from, date_to=date_to
         )
-
-
-@router.get("/trial-balance")
-def trial_balance(
-    branch_id: str | None = None,
-    date_from: date | None = None,
-    date_to: date | None = None,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ACCOUNTING)),
-    principal: AuthPrincipal = Depends(require_company_permission(Permission.ACCOUNTING_READ)),
-) -> dict[str, Any]:
-    effective_branch = enforce_branch_scope(principal, ctx.slug, branch_id)
-    try:
-        return SqlAlchemyAccountingRepository().get_trial_balance(
-            ctx, branch_id=effective_branch, date_from=date_from, date_to=date_to
-        )
-    except DomainError as exc:
-        raise_http_from_domain(exc)
-
-
-@router.get("/statements")
-def financial_statements(
-    branch_id: str | None = None,
-    date_from: date | None = None,
-    date_to: date | None = None,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ACCOUNTING)),
-    principal: AuthPrincipal = Depends(require_company_permission(Permission.ACCOUNTING_READ)),
-) -> dict[str, Any]:
-    effective_branch = enforce_branch_scope(principal, ctx.slug, branch_id)
-    try:
-        return SqlAlchemyAccountingRepository().get_financial_statements(
-            ctx, branch_id=effective_branch, date_from=date_from, date_to=date_to
-        )
-    except DomainError as exc:
-        raise_http_from_domain(exc)
-
-
-@router.post("/journals", status_code=201)
-def create_manual_journal(
-    body: ManualJournalRequest,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ACCOUNTING)),
-    principal: AuthPrincipal = Depends(require_company_permission(Permission.ACCOUNTING_WRITE)),
-) -> dict[str, Any]:
-    effective_branch = enforce_branch_scope(principal, ctx.slug, body.branch_id)
-    lines = [(ln.account_code, ln.debit_cents, ln.credit_cents, ln.memo) for ln in body.lines]
-    try:
-        bid = _parse_uuid(effective_branch, "branch_id") if effective_branch else None
-        return SqlAlchemyAccountingRepository().post_balanced_journal(
-            ctx=ctx,
-            branch_id=bid,
-            reference_type="manual_adjustment",
-            reference_id=uuid4(),
-            description=body.description,
-            lines=lines,
-            entry_date=body.entry_date,
-        )
-    except DomainError as exc:
-        raise_http_from_domain(exc)
-
-
-@router.get("/period-locks")
-def list_period_locks(
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ACCOUNTING)),
-    _principal: AuthPrincipal = Depends(require_company_permission(Permission.ACCOUNTING_READ)),
-) -> list[dict[str, Any]]:
-    try:
-        return SqlAlchemyAccountingRepository().list_period_locks(ctx)
-    except DomainError as exc:
-        raise_http_from_domain(exc)
-
-
-@router.post("/period-locks", status_code=201)
-def create_period_lock(
-    body: PeriodLockCreateRequest,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ACCOUNTING)),
-    principal: AuthPrincipal = Depends(require_company_permission(Permission.ACCOUNTING_WRITE)),
-) -> dict[str, Any]:
-    role = principal.role_for_company(ctx.slug)
-    try:
-        return SqlAlchemyAccountingRepository().create_period_lock(
-            ctx,
-            period_month=body.period_month,
-            locked_by_email=principal.email,
-            actor_role=role.value if role else "",
-        )
-    except DomainError as exc:
-        raise_http_from_domain(exc)
-
-
-@router.delete("/period-locks/{period_month}", status_code=204)
-def delete_period_lock(
-    period_month: str,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ACCOUNTING)),
-    principal: AuthPrincipal = Depends(require_company_permission(Permission.ACCOUNTING_WRITE)),
-) -> None:
-    role = principal.role_for_company(ctx.slug)
-    try:
-        SqlAlchemyAccountingRepository().delete_period_lock(
-            ctx,
-            period_month=period_month,
-            actor_email=principal.email,
-            actor_role=role.value if role else "",
-        )
-    except DomainError as exc:
-        raise_http_from_domain(exc)

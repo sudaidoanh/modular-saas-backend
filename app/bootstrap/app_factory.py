@@ -7,7 +7,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.bootstrap.seed import bootstrap_and_seed
-from app.modules.accounting.infrastructure.repository import router as accounting_router
+from app.modules.accounting.presentation.router import router as accounting_router
 from app.modules.async_jobs.presentation.router import router as async_jobs_router
 from app.modules.blog.presentation.router import router as blog_router
 from app.modules.commerce.presentation.router import router as commerce_router

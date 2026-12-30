@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
-from app.organization.branches.presentation.router import SqlAlchemyBranchRepository
+from app.organization.branches.infrastructure.repository import SqlAlchemyBranchRepository
 from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
 from app.shared_kernel.infrastructure.db.session import company_session, control_session
 from tests.conftest import login_as

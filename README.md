@@ -1,21 +1,23 @@
 # Modular Enterprise SaaS Backend (`modular-saas-backend`)
 
-[![Backend CI](https://img.shields.io/badge/CI-Ruff_%C2%B7_Mypy_%C2%B7_Pytest_%C2%B7_Docker-053758?style=flat-square)](./.github/workflows/ci.yml)
+[![Backend CI](https://img.shields.io/badge/CI-AST_Arch_Gate_%C2%B7_Ruff_%C2%B7_Mypy_%C2%B7_Pytest_%C2%B7_Docker-053758?style=flat-square)](./.github/workflows/ci.yml)
 [![FastAPI](https://img.shields.io/badge/FastAPI-Python_3.13-009688?style=flat-square&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL_16-Schema%2BFORCE_RLS-336791?style=flat-square&logo=postgresql&logoColor=white)](https://www.postgresql.org)
 
 Standalone **Modular Multi-Tenant Enterprise SaaS Backend** (**DDD + Clean Architecture**) supporting:
 - **Platform Operator Control Plane:** Manage Companies, Subscription Plans (`Starter`, `Growth`, `Enterprise`), Module Entitlements, and **Automated 1% Monthly GMV Commission Billing** (netting refunds, issuing official monthly invoices due on the **1st of every month**).
-- **Organization Core:** Self-managed **Branches (`chi nhánh`)** respecting plan limits, scoped RBAC (`platform_admin`, `company_owner`, `branch_manager`, `accountant`, `seller`, `customer_service`), **System-Wide Audit Logs & Transactional Outbox**, and 3-layer PostgreSQL isolation (`company_<slug>` + `app_runtime NOBYPASSRLS` + **22-table `FORCE ROW LEVEL SECURITY`**).
+- **Organization Core:** Self-managed **Branches (`chi nhánh`)** respecting plan limits, scoped RBAC (`platform_admin`, `company_owner`, `branch_manager`, `accountant`, `seller`, `customer_service`), **Customer Portal** (OTP auth & order tracking), **System-Wide Audit Logs & Transactional Outbox**, and 3-layer PostgreSQL isolation (`company_<slug>` + `app_runtime NOBYPASSRLS` + **22-table `FORCE ROW LEVEL SECURITY`**).
 - **Interlocking Composable Modules:**
   - **Commerce** (branch-scoped catalog, orders, refunds → auto posts Accounting double-entry + 1% commission accrual)
+  - **Inventory** (per-branch stock balances, non-negative enforcement, inter-branch transfers, movement ledger)
   - **Accounting** (Chart of Accounts, strict balanced Double-Entry Journals `Debit == Credit`, Trial Balance)
   - **HRM** (branch-scoped employee directory & payroll base)
   - **Paid Lookup** (end-user pay-per-query verification service settled via Payment Engine + Accounting)
   - **Blog / CMS** (SEO articles embedded into the Company public portal)
   - **Async Jobs** (Dual-Cloud `local` / `aws_floci` / `azure_floci` CSV Import/Export + Worker + DLQ)
+- **Automated AST File-Role Architecture Gate (`scripts/check_architecture.py`):** Zero-dependency static AST gate enforced in CI (`Architecture & File-Role Gate`) and pytest across 100% of `app/`, guaranteeing strict `presentation/{router,schemas,validators}` -> `application` -> `domain` <- `infrastructure` boundaries, line budgets, and fail-closed `admin_transaction()` isolation.
 
-See [`docs/DOMAINS.md`](./docs/DOMAINS.md) for full domain classification and Kubernetes deployment topology (`Deployment/msb-api`, `Deployment/msb-worker`, `Job/msb-migration`, `CronJob/msb-monthly-billing`).
+See [`docs/DOMAINS.md`](./docs/DOMAINS.md) for full domain classification, the File-Role Clean Architecture Matrix, and Kubernetes deployment topology (`Deployment/msb-api`, `Deployment/msb-worker`, `Job/msb-migration`, `CronJob/msb-monthly-billing`).
 
 ## Production Operations & Scale
 
@@ -51,6 +53,6 @@ kubectl apply -k deploy/k8s
 
 ```bash
 docker compose up -d --build
-# Local strict CI gates:
-ruff format --check . && ruff check . && mypy app && pytest -v && docker build -t modular-saas-backend:local .
+# Local strict CI gates (including AST File-Role Architecture Gate):
+python scripts/check_architecture.py && ruff format --check . && ruff check . && mypy app scripts/check_architecture.py && pytest -v && docker build -t modular-saas-backend:local .
 ```

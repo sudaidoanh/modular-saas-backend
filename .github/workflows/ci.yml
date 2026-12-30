@@ -11,6 +11,17 @@ permissions:
   contents: read
 
 jobs:
+  architecture-gate:
+    name: Architecture & File-Role Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Enforce DDD layer separation and file-role rules
+        run: python scripts/check_architecture.py
+
   format-and-lint:
     name: Format & Lint (Ruff)
     runs-on: ubuntu-latest
@@ -37,7 +48,7 @@ jobs:
       - name: Install dependencies
         run: pip install -e ".[dev]"
       - name: Run Mypy
-        run: mypy app
+        run: mypy app scripts/check_architecture.py
 
   domain-tests:
     name: Domain Tests (PostgreSQL 16 + FORCE RLS)
