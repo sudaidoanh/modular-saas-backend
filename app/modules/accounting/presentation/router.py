@@ -83,6 +83,7 @@ def create_manual_journal(
     effective_branch = enforce_branch_scope(principal, ctx.slug, body.branch_id)
     lines = [(ln.account_code, ln.debit_cents, ln.credit_cents, ln.memo) for ln in body.lines]
     payload = body.model_dump()
+    payload["branch_id"] = effective_branch
     try:
         validate_journal_lines_balanced(lines)
         bid = parse_uuid(effective_branch, "branch_id") if effective_branch else None

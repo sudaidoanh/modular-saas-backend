@@ -90,35 +90,27 @@ def invite_team_member(
 ) -> dict[str, Any]:
     payload = body.model_dump()
     try:
+        validate_team_invite_input(body.email, body.full_name, body.role, body.branch_id)
         return execute_idempotent(
             idempotency_key,
             "POST",
             "/api/admin/team",
             payload,
             response,
-            lambda: _do_invite_member(ctx, principal, body),
+            lambda: IdentityApplicationService().invite_member(
+                ctx,
+                principal,
+                email=body.email,
+                full_name=body.full_name,
+                password=body.password,
+                role=body.role,
+                branch_id=body.branch_id,
+            ),
             ctx=ctx,
             success_status=201,
         )
     except DomainError as exc:
         raise_http_from_domain(exc)
-
-
-def _do_invite_member(
-    ctx: CompanyContext,
-    principal: AuthPrincipal,
-    body: TeamInviteRequest,
-) -> dict[str, Any]:
-    validate_team_invite_input(body.email, body.full_name, body.role, body.branch_id)
-    return IdentityApplicationService().invite_member(
-        ctx,
-        principal,
-        email=body.email,
-        full_name=body.full_name,
-        password=body.password,
-        role=body.role,
-        branch_id=body.branch_id,
-    )
 
 
 @router.patch("/api/admin/team/{user_id}")

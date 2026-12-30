@@ -162,6 +162,7 @@ def run_monthly_payroll(
     payload = body.model_dump()
     try:
         effective_branch = resolve_hrm_branch_scope(principal, ctx.slug, body.branch_id)
+        payload["branch_id"] = effective_branch
         validate_pay_month(body.pay_month)
         return execute_idempotent(
             idempotency_key,

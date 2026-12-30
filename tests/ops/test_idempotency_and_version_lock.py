@@ -6,10 +6,14 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text
 
 from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
+from app.shared_kernel.infrastructure.db.idempotency_repository import (
+    SqlAlchemyIdempotencyRepository,
+)
 from app.shared_kernel.infrastructure.db.session import (
     company_session,
     control_session,
 )
+from app.shared_kernel.presentation.idempotency import _hash_payload
 from tests.conftest import login_as
 
 
@@ -156,6 +160,45 @@ def test_idempotency_key_replay_conflict_release_and_tenant_isolation(
             json={**branch_payload, "name": "Mutated Branch Name"},
         )
         assert conflict_branch.status_code == 409, conflict_branch.text
+
+        # Same key + different endpoint path -> 409 Conflict
+        cross_path_conflict = client.post(
+            "/api/admin/categories",
+            headers={**kuro_headers, "Idempotency-Key": release_key},
+            json={"name": "Cross Path Cat", "slug": f"xp-cat-{uuid4().hex[:6]}"},
+        )
+        assert cross_path_conflict.status_code == 409, cross_path_conflict.text
+
+        # In-progress (status == "processing") with matching key/method/path/hash -> 409 Conflict
+        in_prog_key = f"idem-prog-{uuid4().hex[:10]}"
+        idem_keys_kuro.append(in_prog_key)
+        in_prog_payload = {
+            "code": f"IPB-{uuid4().hex[:4].upper()}",
+            "name": "In Progress Branch",
+            "city": "",
+            "address": "",
+            "manager_name": "",
+            "is_headquarters": False,
+        }
+        idem_repo = SqlAlchemyIdempotencyRepository()
+        state, _, _ = idem_repo.begin_request(
+            in_prog_key,
+            "POST",
+            "/api/admin/branches",
+            _hash_payload(in_prog_payload),
+            ctx=_kuro_ctx(),
+        )
+        assert state == "acquired"
+        try:
+            in_prog_resp = client.post(
+                "/api/admin/branches",
+                headers={**kuro_headers, "Idempotency-Key": in_prog_key},
+                json=in_prog_payload,
+            )
+            assert in_prog_resp.status_code == 409, in_prog_resp.text
+            assert "in progress" in in_prog_resp.json()["detail"].lower()
+        finally:
+            idem_repo.abort_request(in_prog_key, ctx=_kuro_ctx())
 
         # Cross-tenant isolation: volt-labs can use the EXACT same Idempotency-Key without conflict
         idem_keys_volt.append(release_key)
@@ -520,6 +563,19 @@ def test_version_lock_optimistic_concurrency_across_all_mutable_entities(
     created_lookup_id: str | None = None
 
     original_layout = client.get("/api/admin/layout", headers=owner_headers).json()
+    layout_payload = {
+        "brand_name": original_layout["brand_name"],
+        "tagline": original_layout["tagline"],
+        "accent_color": original_layout["accent_color"],
+        "surface_theme": original_layout["surface_theme"],
+        "seo_title": original_layout["seo_title"],
+        "seo_description": original_layout["seo_description"],
+        "seo_keywords": original_layout["seo_keywords"],
+        "header_menu": original_layout["header_menu"],
+        "homepage_blocks": original_layout["homepage_blocks"],
+        "sidebar_items": original_layout["sidebar_items"],
+        "dashboard_panels": original_layout["dashboard_panels"],
+    }
     overview = client.get("/api/platform/overview", headers=platform_headers).json()
     volt_company = next(c for c in overview["companies"] if c["slug"] == "volt-labs")
     starter_plan = next(p for p in overview["plans"] if p["code"] == "starter")
@@ -783,19 +839,6 @@ def test_version_lock_optimistic_concurrency_across_all_mutable_entities(
 
         # 8. Workspace UI Config OCC
         v0 = int(original_layout["version_lock"])
-        layout_payload = {
-            "brand_name": original_layout["brand_name"],
-            "tagline": original_layout["tagline"],
-            "accent_color": original_layout["accent_color"],
-            "surface_theme": original_layout["surface_theme"],
-            "seo_title": original_layout["seo_title"],
-            "seo_description": original_layout["seo_description"],
-            "seo_keywords": original_layout["seo_keywords"],
-            "header_menu": original_layout["header_menu"],
-            "homepage_blocks": original_layout["homepage_blocks"],
-            "sidebar_items": original_layout["sidebar_items"],
-            "dashboard_panels": original_layout["dashboard_panels"],
-        }
         w_u1 = client.put(
             "/api/admin/layout",
             headers=owner_headers,
@@ -869,7 +912,12 @@ def test_version_lock_optimistic_concurrency_across_all_mutable_entities(
         assert pl_u2.status_code == 200
         assert pl_u2.json()["version_lock"] == plan_v0 + 2
     finally:
-        # Ensure volt-labs & starter plan are always restored
+        # Ensure workspace layout, volt-labs & starter plan are always restored
+        client.put(
+            "/api/admin/layout",
+            headers=owner_headers,
+            json=layout_payload,
+        )
         client.patch(
             f"/api/platform/companies/{volt_company['id']}/status",
             headers=platform_headers,
@@ -1165,5 +1213,159 @@ def test_single_record_detail_endpoints_rbac_isolation_and_branch_scope(
             if lookup_id:
                 conn.execute(
                     text("DELETE FROM lookup_records WHERE id = :id"), {"id": UUID(lookup_id)}
+                )
+            conn.execute(text("DELETE FROM branches WHERE id = :id"), {"id": UUID(branch_b_id)})
+
+
+def test_cross_branch_idempotency_scoping_prevents_response_leak(client: TestClient) -> None:
+    owner_token = login_as(client, "owner@kuro.dev")
+    owner_headers = {"Authorization": f"Bearer {owner_token}", "X-Company-Slug": "kuro-group"}
+
+    branches = [
+        b
+        for b in client.get("/api/admin/branches", headers=owner_headers).json()
+        if b.get("is_active", True)
+    ]
+    branch_a_id = branches[0]["id"]
+
+    br_b = client.post(
+        "/api/admin/branches",
+        headers=owner_headers,
+        json={"code": f"CBI-{uuid4().hex[:4].upper()}", "name": "Cross Branch Idem B"},
+    )
+    assert br_b.status_code == 201, br_b.text
+    branch_b_id = br_b.json()["id"]
+
+    pw = "TempPassword123!"
+    bm_a_email = f"cbi-bma-{uuid4().hex[:8]}@kuro.dev"
+    bm_b_email = f"cbi-bmb-{uuid4().hex[:8]}@kuro.dev"
+    acc_a_email = f"cbi-acca-{uuid4().hex[:8]}@kuro.dev"
+    acc_b_email = f"cbi-accb-{uuid4().hex[:8]}@kuro.dev"
+    created_user_ids: list[str] = []
+    created_emp_ids: list[str] = []
+    created_payroll_ids: list[str] = []
+    created_journal_ids: list[str] = []
+    idem_keys: list[str] = []
+    pay_month = "2023-05"
+
+    try:
+        for email, role, bid in (
+            (bm_a_email, "branch_manager", branch_a_id),
+            (bm_b_email, "branch_manager", branch_b_id),
+            (acc_a_email, "accountant", branch_a_id),
+            (acc_b_email, "accountant", branch_b_id),
+        ):
+            inv = client.post(
+                "/api/admin/team",
+                headers=owner_headers,
+                json={
+                    "email": email,
+                    "full_name": f"Scoped {role}",
+                    "password": pw,
+                    "role": role,
+                    "branch_id": bid,
+                },
+            )
+            assert inv.status_code == 201, inv.text
+            created_user_ids.append(inv.json()["user_id"])
+
+        for bid in (branch_a_id, branch_b_id):
+            emp = client.post(
+                "/api/admin/hrm/employees",
+                headers=owner_headers,
+                json={
+                    "branch_id": bid,
+                    "employee_code": f"CB-{uuid4().hex[:6].upper()}",
+                    "full_name": "Scoped Payroll Staff",
+                    "email": f"cbi-emp-{uuid4().hex[:6]}@kuro.dev",
+                    "department": "Ops",
+                    "job_title": "Staff",
+                    "monthly_salary_cents": 120000,
+                },
+            )
+            assert emp.status_code == 201, emp.text
+            created_emp_ids.append(emp.json()["id"])
+
+        bm_a_headers = {
+            "Authorization": f"Bearer {login_as(client, bm_a_email, pw)}",
+            "X-Company-Slug": "kuro-group",
+        }
+        bm_b_headers = {
+            "Authorization": f"Bearer {login_as(client, bm_b_email, pw)}",
+            "X-Company-Slug": "kuro-group",
+        }
+        acc_a_headers = {
+            "Authorization": f"Bearer {login_as(client, acc_a_email, pw)}",
+            "X-Company-Slug": "kuro-group",
+        }
+        acc_b_headers = {
+            "Authorization": f"Bearer {login_as(client, acc_b_email, pw)}",
+            "X-Company-Slug": "kuro-group",
+        }
+
+        # 1. HRM Payroll: Branch A & Branch B managers omit branch_id with same Idempotency-Key
+        #    Branch B manager MUST receive 409 Conflict (never Branch A's cached payroll run!)
+        payroll_key = f"idem-cbi-pay-{uuid4().hex[:10]}"
+        idem_keys.append(payroll_key)
+        p_a = client.post(
+            "/api/admin/hrm/payroll/run",
+            headers={**bm_a_headers, "Idempotency-Key": payroll_key},
+            json={"pay_month": pay_month},
+        )
+        assert p_a.status_code == 201, p_a.text
+        created_payroll_ids.append(p_a.json()["id"])
+        created_journal_ids.append(p_a.json()["journal_entry_id"])
+        assert p_a.json()["branch_id"] == branch_a_id
+
+        p_b = client.post(
+            "/api/admin/hrm/payroll/run",
+            headers={**bm_b_headers, "Idempotency-Key": payroll_key},
+            json={"pay_month": pay_month},
+        )
+        assert p_b.status_code == 409, p_b.text
+        assert p_b.headers.get("Idempotency-Replayed") is None
+
+        # 2. Accounting Journals: Branch A & Branch B accountants omit branch_id with same key
+        #    Branch B accountant MUST receive 409 Conflict (never Branch A's cached journal!)
+        journal_key = f"idem-cbi-jrn-{uuid4().hex[:10]}"
+        idem_keys.append(journal_key)
+        journal_body = {
+            "description": "Cross-branch idempotency test journal",
+            "lines": [
+                {"account_code": "1120", "debit_cents": 2500, "credit_cents": 0},
+                {"account_code": "4100", "debit_cents": 0, "credit_cents": 2500},
+            ],
+        }
+        j_a = client.post(
+            "/api/admin/accounting/journals",
+            headers={**acc_a_headers, "Idempotency-Key": journal_key},
+            json=journal_body,
+        )
+        assert j_a.status_code == 201, j_a.text
+        created_journal_ids.append(j_a.json()["id"])
+
+        j_b = client.post(
+            "/api/admin/accounting/journals",
+            headers={**acc_b_headers, "Idempotency-Key": journal_key},
+            json=journal_body,
+        )
+        assert j_b.status_code == 409, j_b.text
+        assert j_b.headers.get("Idempotency-Replayed") is None
+    finally:
+        for uid in created_user_ids:
+            client.delete(f"/api/admin/team/{uid}", headers=owner_headers)
+        for email in (bm_a_email, bm_b_email, acc_a_email, acc_b_email):
+            _cleanup_user(email)
+        with company_session(_kuro_ctx()) as conn:
+            for pid in created_payroll_ids:
+                conn.execute(text("DELETE FROM payroll_runs WHERE id = :id"), {"id": UUID(pid)})
+            for jid in created_journal_ids:
+                conn.execute(text("DELETE FROM journal_entries WHERE id = :id"), {"id": UUID(jid)})
+            for eid in created_emp_ids:
+                conn.execute(text("DELETE FROM employees WHERE id = :id"), {"id": UUID(eid)})
+            for key in idem_keys:
+                conn.execute(
+                    text("DELETE FROM idempotency_keys WHERE idempotency_key = :k"),
+                    {"k": key},
                 )
             conn.execute(text("DELETE FROM branches WHERE id = :id"), {"id": UUID(branch_b_id)})
