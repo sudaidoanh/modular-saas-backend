@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Header, Response
 from fastapi.responses import HTMLResponse
 
 from app.platform.application.service import PlatformApplicationService
@@ -20,6 +20,7 @@ from app.shared_kernel.presentation.dependencies import (
     require_company_permission,
 )
 from app.shared_kernel.presentation.exception_handlers import raise_http_from_domain
+from app.shared_kernel.presentation.idempotency import execute_idempotent
 
 router = APIRouter()
 
@@ -35,12 +36,24 @@ def company_billing_overview(
 @router.post("/api/admin/billing/close-month")
 def company_generate_monthly_invoice(
     body: MonthlyCloseRequest,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ctx: CompanyContext = Depends(get_company_context),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.COMPANY_BILLING)),
 ) -> dict[str, Any]:
+    payload = body.model_dump()
     try:
-        return PlatformApplicationService().generate_company_monthly_invoice(
-            ctx, body.billing_month
+        return execute_idempotent(
+            idempotency_key,
+            "POST",
+            "/api/admin/billing/close-month",
+            payload,
+            response,
+            lambda: PlatformApplicationService().generate_company_monthly_invoice(
+                ctx, body.billing_month
+            ),
+            ctx=ctx,
+            success_status=200,
         )
     except DomainError as exc:
         raise_http_from_domain(exc)

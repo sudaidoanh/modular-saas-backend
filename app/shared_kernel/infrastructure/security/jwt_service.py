@@ -34,10 +34,15 @@ def verify_password(password: str, stored_hash: str) -> bool:
         return False
 
 
+# Precomputed hash used on unknown-email logins to equalize PBKDF2 timing (OWASP A07)
+DUMMY_PASSWORD_HASH: str = hash_password("dummy-timing-equalization-secret")
+
+
 def create_access_token(principal: AuthPrincipal) -> str:
     settings = get_settings()
     now = datetime.now(UTC)
     payload: dict[str, Any] = {
+        "token_use": "access",
         "sub": str(principal.user_id),
         "email": principal.email,
         "full_name": principal.full_name,
@@ -60,7 +65,7 @@ def decode_access_token(token: str) -> AuthPrincipal:
         raise AuthenticationError(f"Invalid or expired token: {exc}") from exc
 
     token_use = payload.get("token_use")
-    if token_use not in (None, "access"):
+    if token_use != "access":
         if token_use == "customer_portal":
             raise AuthenticationError("Customer portal tokens cannot access admin APIs")
         raise AuthenticationError(f"Invalid access token use: '{token_use}'")

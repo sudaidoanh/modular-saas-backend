@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Header, Response
 
 from app.modules.accounting.application.service import AccountingApplicationService
 from app.modules.accounting.presentation.schemas import (
@@ -25,6 +25,7 @@ from app.shared_kernel.presentation.dependencies import (
     require_module_enabled,
 )
 from app.shared_kernel.presentation.exception_handlers import raise_http_from_domain
+from app.shared_kernel.presentation.idempotency import execute_idempotent
 
 router = APIRouter(prefix="/api/admin/accounting", tags=["accounting"])
 
@@ -74,20 +75,33 @@ def financial_statements(
 @router.post("/journals", status_code=201)
 def create_manual_journal(
     body: ManualJournalRequest,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ACCOUNTING)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ACCOUNTING_WRITE)),
 ) -> dict[str, Any]:
     effective_branch = enforce_branch_scope(principal, ctx.slug, body.branch_id)
     lines = [(ln.account_code, ln.debit_cents, ln.credit_cents, ln.memo) for ln in body.lines]
+    payload = body.model_dump()
+    payload["branch_id"] = effective_branch
     try:
         validate_journal_lines_balanced(lines)
         bid = parse_uuid(effective_branch, "branch_id") if effective_branch else None
-        return AccountingApplicationService().create_manual_journal(
+        return execute_idempotent(
+            idempotency_key,
+            "POST",
+            "/api/admin/accounting/journals",
+            payload,
+            response,
+            lambda: AccountingApplicationService().create_manual_journal(
+                ctx=ctx,
+                branch_id=bid,
+                description=body.description,
+                lines=lines,
+                entry_date=body.entry_date,
+            ),
             ctx=ctx,
-            branch_id=bid,
-            description=body.description,
-            lines=lines,
-            entry_date=body.entry_date,
+            success_status=201,
         )
     except DomainError as exc:
         raise_http_from_domain(exc)

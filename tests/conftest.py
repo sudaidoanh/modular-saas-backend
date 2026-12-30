@@ -6,6 +6,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.shared_kernel.infrastructure.security.rate_limiter import security_rate_limiter
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limiter() -> Iterator[None]:
+    security_rate_limiter.reset()
+    yield
+    security_rate_limiter.reset()
 
 
 @pytest.fixture(scope="session")

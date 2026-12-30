@@ -60,10 +60,10 @@ def test_organization_schemas_and_routers_exist_with_expected_routes() -> None:
     assert hasattr(customer_portal_schemas, "CustomerOtpRequest")
     assert hasattr(customer_portal_schemas, "CustomerOtpVerifyRequest")
 
-    assert len(branches_router.router.routes) == 4
+    assert len(branches_router.router.routes) == 5
     assert len(workspace_router.router.routes) == 4
     assert len(isolation_router.router.routes) == 5
-    assert len(identity_router.router.routes) == 7
+    assert len(identity_router.router.routes) == 8
     assert len(customer_portal_router.router.routes) == 4
     assert len(audit_router.router.routes) == 3
 

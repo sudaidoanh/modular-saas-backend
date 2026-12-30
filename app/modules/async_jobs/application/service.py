@@ -16,6 +16,7 @@ from app.shared_kernel.domain.exceptions import ValidationError
 from app.shared_kernel.domain.ports import MailPort
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.cloud.factory import CloudServices
+from app.shared_kernel.infrastructure.security.sanitizers import sanitize_csv_cell
 
 
 class AsyncJobsApplicationService:
@@ -129,13 +130,13 @@ class AsyncJobsApplicationService:
         for r in rows:
             writer.writerow(
                 [
-                    r["order_number"],
-                    r["customer_name"],
-                    r["customer_email"],
-                    r["status"],
-                    r["payment_status"],
-                    r["total_cents"],
-                    r["commission_cents"],
+                    sanitize_csv_cell(r["order_number"]),
+                    sanitize_csv_cell(r["customer_name"]),
+                    sanitize_csv_cell(r["customer_email"]),
+                    sanitize_csv_cell(r["status"]),
+                    sanitize_csv_cell(r["payment_status"]),
+                    sanitize_csv_cell(r["total_cents"]),
+                    sanitize_csv_cell(r["commission_cents"]),
                 ]
             )
         return buf.getvalue().encode("utf-8")

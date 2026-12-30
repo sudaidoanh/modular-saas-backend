@@ -40,6 +40,11 @@ CONTROL_MIGRATIONS: tuple[MigrationStep, ...] = (
         description="Versioned multi-tenant schema migration ledger",
         scope="control",
     ),
+    MigrationStep(
+        version="0004_idempotency_and_security",
+        description="Platform idempotency keys, control version_lock & OTP attempt tracking",
+        scope="control",
+    ),
 )
 
 COMPANY_MIGRATIONS: tuple[MigrationStep, ...] = (
@@ -61,6 +66,11 @@ COMPANY_MIGRATIONS: tuple[MigrationStep, ...] = (
     MigrationStep(
         version="0004_audit_outbox_22_tables",
         description="System-wide audit logs & transactional outbox events",
+        scope="company",
+    ),
+    MigrationStep(
+        version="0005_version_lock_and_idempotency_23_tables",
+        description="Optimistic version_lock columns & tenant idempotency_keys with FORCE RLS",
         scope="company",
     ),
 )

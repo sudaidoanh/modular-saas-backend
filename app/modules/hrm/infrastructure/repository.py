@@ -37,7 +37,7 @@ class SqlAlchemyHrmRepository:
                 text(
                     "SELECT e.id, e.branch_id, b.name AS branch_name, e.employee_code, "
                     "e.full_name, e.email, e.department, e.job_title, e.monthly_salary_cents, "
-                    "e.status, e.hired_at "
+                    "e.status, e.version_lock, e.hired_at "
                     "FROM employees e JOIN branches b ON b.id = e.branch_id "
                     "WHERE e.id = :emp_id"
                 ),
@@ -52,15 +52,21 @@ class SqlAlchemyHrmRepository:
             **dict(row),
             "id": str(row["id"]),
             "branch_id": str(row["branch_id"]),
+            "version_lock": int(row["version_lock"]),
             "hired_at": row["hired_at"].isoformat(),
         }
+
+    def get_employee(self, ctx: CompanyContext, employee_id: UUID) -> dict[str, Any]:
+        with company_session(ctx) as conn:
+            return self._fetch_employee_by_id(conn, employee_id)
 
     def list_employees(
         self, ctx: CompanyContext, branch_id: str | None = None
     ) -> list[dict[str, Any]]:
         query = (
             "SELECT e.id, e.branch_id, b.name AS branch_name, e.employee_code, e.full_name, "
-            "e.email, e.department, e.job_title, e.monthly_salary_cents, e.status, e.hired_at "
+            "e.email, e.department, e.job_title, e.monthly_salary_cents, e.status, "
+            "e.version_lock, e.hired_at "
             "FROM employees e JOIN branches b ON b.id = e.branch_id "
         )
         params: dict[str, Any] = {}
@@ -75,6 +81,7 @@ class SqlAlchemyHrmRepository:
                     **dict(r),
                     "id": str(r["id"]),
                     "branch_id": str(r["branch_id"]),
+                    "version_lock": int(r["version_lock"]),
                     "hired_at": r["hired_at"].isoformat(),
                 }
                 for r in rows
@@ -117,7 +124,8 @@ class SqlAlchemyHrmRepository:
                     text(
                         "SELECT e.id, e.branch_id, b.name AS branch_name, e.employee_code, "
                         "e.full_name, e.email, e.department, e.job_title, "
-                        f"e.monthly_salary_cents, e.status, e.hired_at {from_clause}{where_sql} "
+                        "e.monthly_salary_cents, e.status, e.version_lock, e.hired_at "
+                        f"{from_clause}{where_sql} "
                         "ORDER BY e.hired_at DESC, e.employee_code ASC "
                         "LIMIT :limit_val OFFSET :offset_val"
                     ),
@@ -131,6 +139,7 @@ class SqlAlchemyHrmRepository:
                     **dict(r),
                     "id": str(r["id"]),
                     "branch_id": str(r["branch_id"]),
+                    "version_lock": int(r["version_lock"]),
                     "hired_at": r["hired_at"].isoformat(),
                 }
                 for r in rows
@@ -180,18 +189,22 @@ class SqlAlchemyHrmRepository:
                 )
         except IntegrityError as exc:
             raise ConflictError(f"Employee code '{data['employee_code']}' already exists") from exc
-        return {**data, "id": str(eid), "branch_id": str(bid)}
+        return {**data, "id": str(eid), "branch_id": str(bid), "version_lock": 1}
 
     def update_employee(
         self, ctx: CompanyContext, employee_id: UUID, data: dict[str, Any]
     ) -> dict[str, Any]:
         try:
             with company_session(ctx) as conn:
-                exists = conn.execute(
-                    text("SELECT 1 FROM employees WHERE id = :emp_id"),
-                    {"emp_id": employee_id},
-                ).first()
-                if not exists:
+                existing = (
+                    conn.execute(
+                        text("SELECT version_lock FROM employees WHERE id = :emp_id FOR UPDATE"),
+                        {"emp_id": employee_id},
+                    )
+                    .mappings()
+                    .first()
+                )
+                if not existing:
                     raise NotFoundError("Employee not found")
 
                 set_clauses: list[str] = []
@@ -247,10 +260,28 @@ class SqlAlchemyHrmRepository:
                     set_clauses.append("status = :status_val")
                     params["status_val"] = clean_status
 
+                expected_version = data.get("version_lock")
                 if set_clauses:
-                    conn.execute(
-                        text(f"UPDATE employees SET {', '.join(set_clauses)} WHERE id = :emp_id"),
+                    set_clauses.append("version_lock = version_lock + 1")
+                    where_sql = "WHERE id = :emp_id"
+                    if expected_version is not None:
+                        where_sql += " AND version_lock = :expected_version"
+                        params["expected_version"] = int(expected_version)
+                    res = conn.execute(
+                        text(f"UPDATE employees SET {', '.join(set_clauses)} {where_sql}"),
                         params,
+                    )
+                    if res.rowcount == 0:
+                        raise ConflictError(
+                            f"Stale record version: expected v{expected_version}, "
+                            f"current v{int(existing['version_lock'])} — reload and retry"
+                        )
+                elif expected_version is not None and int(existing["version_lock"]) != int(
+                    expected_version
+                ):
+                    raise ConflictError(
+                        f"Stale record version: expected v{expected_version}, "
+                        f"current v{int(existing['version_lock'])} — reload and retry"
                     )
                 return self._fetch_employee_by_id(conn, employee_id)
         except IntegrityError as exc:

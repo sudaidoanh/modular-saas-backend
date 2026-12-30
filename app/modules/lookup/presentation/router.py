@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Header, Response
 
 from app.modules.lookup.application.service import LookupApplicationService
 from app.modules.lookup.presentation.schemas import (
@@ -20,6 +20,7 @@ from app.shared_kernel.presentation.dependencies import (
     require_module_enabled,
 )
 from app.shared_kernel.presentation.exception_handlers import raise_http_from_domain
+from app.shared_kernel.presentation.idempotency import execute_idempotent
 
 router = APIRouter(tags=["lookup"])
 
@@ -34,13 +35,25 @@ def list_lookup_previews(
 @router.post("/api/public/lookup/orders", status_code=201)
 def create_lookup_order(
     body: LookupOrderCreateRequest,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.LOOKUP)),
 ) -> dict[str, Any]:
+    payload = body.model_dump()
     try:
-        return LookupApplicationService().create_paid_lookup_order(
-            ctx,
-            record_code=body.record_code,
-            requester_email=body.requester_email,
+        return execute_idempotent(
+            idempotency_key,
+            "POST",
+            "/api/public/lookup/orders",
+            payload,
+            response,
+            lambda: LookupApplicationService().create_paid_lookup_order(
+                ctx,
+                record_code=body.record_code,
+                requester_email=body.requester_email,
+            ),
+            ctx=ctx,
+            success_status=201,
         )
     except DomainError as exc:
         raise_http_from_domain(exc)
@@ -54,14 +67,39 @@ def list_admin_lookup_records(
     return LookupApplicationService().list_admin_records(ctx)
 
 
-@router.post("/api/admin/lookup/records", status_code=201)
-def create_lookup_record(
-    body: LookupRecordCreateRequest,
+@router.get("/api/admin/lookup/records/{record_id}")
+@router.get("/api/admin/lookup/{record_id}", include_in_schema=False)
+def get_admin_lookup_record(
+    record_id: UUID,
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.LOOKUP)),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.LOOKUP_MANAGE)),
 ) -> dict[str, Any]:
     try:
-        return LookupApplicationService().create_record(ctx, body.model_dump())
+        return LookupApplicationService().get_admin_record(ctx, record_id)
+    except DomainError as exc:
+        raise_http_from_domain(exc)
+
+
+@router.post("/api/admin/lookup/records", status_code=201)
+def create_lookup_record(
+    body: LookupRecordCreateRequest,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.LOOKUP)),
+    _principal: AuthPrincipal = Depends(require_company_permission(Permission.LOOKUP_MANAGE)),
+) -> dict[str, Any]:
+    payload = body.model_dump()
+    try:
+        return execute_idempotent(
+            idempotency_key,
+            "POST",
+            "/api/admin/lookup/records",
+            payload,
+            response,
+            lambda: LookupApplicationService().create_record(ctx, payload),
+            ctx=ctx,
+            success_status=201,
+        )
     except DomainError as exc:
         raise_http_from_domain(exc)
 

@@ -14,6 +14,9 @@ class BranchApplicationService:
     def list_branches(self, ctx: CompanyContext) -> list[dict[str, Any]]:
         return self._branches.list_branches(ctx)
 
+    def get_branch(self, ctx: CompanyContext, branch_id: UUID) -> dict[str, Any]:
+        return self._branches.get_branch(ctx, branch_id)
+
     def create_branch(self, ctx: CompanyContext, data: dict[str, Any]) -> dict[str, Any]:
         return self._branches.create_branch(ctx, data)
 

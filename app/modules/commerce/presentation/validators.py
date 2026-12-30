@@ -8,7 +8,12 @@ from fastapi import HTTPException
 from app.shared_kernel.domain.constants import OrderStatus
 from app.shared_kernel.domain.exceptions import ValidationError
 from app.shared_kernel.domain.value_objects import AuthPrincipal
+from app.shared_kernel.infrastructure.security.sanitizers import validate_safe_url
 from app.shared_kernel.presentation.dependencies import enforce_branch_scope
+
+
+def validate_product_image_url(image_url: str | None) -> str | None:
+    return validate_safe_url(image_url, "image_url", allow_relative=True)
 
 
 def parse_uuid(value: str, field_name: str) -> UUID:

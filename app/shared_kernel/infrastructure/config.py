@@ -7,6 +7,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.shared_kernel.domain.constants import CloudProviderKind
 
+DEV_DEFAULT_JWT_SECRET = "dev-modular-saas-jwt-secret-change-in-prod"
+DEV_DEFAULT_PAYMENT_WEBHOOK_SECRET = "dev-sandbox-hmac-secret-2026"
+MIN_PRODUCTION_SECRET_LENGTH = 32
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -15,6 +19,13 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
+    environment: str = "development"
+    max_request_body_bytes: int = 2_097_152
+    rate_limit_enabled: bool = True
+    login_rate_limit_max: int = 10
+    otp_rate_limit_max: int = 5
+    otp_max_failed_attempts: int = 5
+
     admin_database_url: str = (
         "postgresql+psycopg://msb_admin:msb_admin_dev_password@localhost:5439/modular_saas"
     )
@@ -22,9 +33,9 @@ class Settings(BaseSettings):
         "postgresql+psycopg://app_runtime:app_runtime_dev_password@localhost:5439/modular_saas"
     )
 
-    jwt_secret: str = "dev-modular-saas-jwt-secret-change-in-prod"
+    jwt_secret: str = DEV_DEFAULT_JWT_SECRET
     jwt_expire_minutes: int = 480
-    payment_webhook_secret: str = "dev-sandbox-hmac-secret-2026"
+    payment_webhook_secret: str = DEV_DEFAULT_PAYMENT_WEBHOOK_SECRET
     allow_sandbox_otp_hint: bool = True
 
     smtp_host: str = "localhost"
@@ -58,6 +69,34 @@ class Settings(BaseSettings):
     azure_storage_account: str = "flociaze2e01st"
     azure_key_vault_name: str = "flociaze2e01-kv"
     azure_servicebus_namespace: str = "sb-flociaze2e-01"
+
+
+def validate_production_security(settings: Settings) -> None:
+    """Fail-closed validation preventing insecure dev defaults in production (OWASP A02/A05)."""
+    if settings.environment.strip().lower() != "production":
+        return
+
+    jwt_secret = settings.jwt_secret.strip()
+    if jwt_secret == DEV_DEFAULT_JWT_SECRET or len(jwt_secret) < MIN_PRODUCTION_SECRET_LENGTH:
+        raise RuntimeError(
+            "Production security error: jwt_secret must be a non-default secret "
+            f"of at least {MIN_PRODUCTION_SECRET_LENGTH} characters"
+        )
+
+    webhook_secret = settings.payment_webhook_secret.strip()
+    if (
+        webhook_secret == DEV_DEFAULT_PAYMENT_WEBHOOK_SECRET
+        or len(webhook_secret) < MIN_PRODUCTION_SECRET_LENGTH
+    ):
+        raise RuntimeError(
+            "Production security error: payment_webhook_secret must be a non-default secret "
+            f"of at least {MIN_PRODUCTION_SECRET_LENGTH} characters"
+        )
+
+    if settings.allow_sandbox_otp_hint:
+        raise RuntimeError(
+            "Production security error: allow_sandbox_otp_hint must be False in production"
+        )
 
 
 @lru_cache

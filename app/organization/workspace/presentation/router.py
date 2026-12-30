@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends
 
 from app.organization.workspace.application.service import WorkspaceApplicationService
 from app.organization.workspace.presentation.schemas import WorkspaceLayoutUpdateRequest
+from app.organization.workspace.presentation.validators import validate_workspace_layout_payload
 from app.shared_kernel.domain.constants import Permission
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
@@ -68,9 +69,10 @@ def update_admin_layout(
 ) -> dict[str, Any]:
     role = principal.role_for_company(ctx.slug)
     try:
+        validated = validate_workspace_layout_payload(body.model_dump())
         return WorkspaceApplicationService().update_layout(
             ctx,
-            body.model_dump(),
+            validated,
             actor_email=principal.email,
             actor_role=role.value if role else "",
         )

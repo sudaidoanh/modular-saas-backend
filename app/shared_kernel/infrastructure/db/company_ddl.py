@@ -33,8 +33,12 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 manager_name VARCHAR(120) NOT NULL DEFAULT '',
                 is_headquarters BOOLEAN NOT NULL DEFAULT FALSE,
                 is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                version_lock INTEGER NOT NULL DEFAULT 1,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
+
+            ALTER TABLE {safe}.branches
+                ADD COLUMN IF NOT EXISTS version_lock INTEGER NOT NULL DEFAULT 1;
 
             CREATE TABLE IF NOT EXISTS {safe}.workspace_ui_configs (
                 id UUID PRIMARY KEY,
@@ -50,8 +54,12 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 homepage_blocks_json JSONB NOT NULL DEFAULT '[]'::jsonb,
                 sidebar_items_json JSONB NOT NULL DEFAULT '[]'::jsonb,
                 dashboard_panels_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+                version_lock INTEGER NOT NULL DEFAULT 1,
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
+
+            ALTER TABLE {safe}.workspace_ui_configs
+                ADD COLUMN IF NOT EXISTS version_lock INTEGER NOT NULL DEFAULT 1;
 
             CREATE TABLE IF NOT EXISTS {safe}.categories (
                 id UUID PRIMARY KEY,
@@ -62,8 +70,12 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 icon VARCHAR(32) NOT NULL DEFAULT 'tag',
                 sort_order INTEGER NOT NULL DEFAULT 0,
                 is_visible BOOLEAN NOT NULL DEFAULT TRUE,
+                version_lock INTEGER NOT NULL DEFAULT 1,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
+
+            ALTER TABLE {safe}.categories
+                ADD COLUMN IF NOT EXISTS version_lock INTEGER NOT NULL DEFAULT 1;
 
             CREATE TABLE IF NOT EXISTS {safe}.products (
                 id UUID PRIMARY KEY,
@@ -78,8 +90,12 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 stock_qty INTEGER NOT NULL DEFAULT 0 CHECK (stock_qty >= 0),
                 image_url TEXT NOT NULL DEFAULT '',
                 is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                version_lock INTEGER NOT NULL DEFAULT 1,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
+
+            ALTER TABLE {safe}.products
+                ADD COLUMN IF NOT EXISTS version_lock INTEGER NOT NULL DEFAULT 1;
 
             CREATE TABLE IF NOT EXISTS {safe}.branch_inventory (
                 id UUID PRIMARY KEY,
@@ -118,6 +134,7 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 refunded_cents INTEGER NOT NULL DEFAULT 0 CHECK (refunded_cents >= 0),
                 currency VARCHAR(8) NOT NULL DEFAULT 'USD',
                 notes TEXT NOT NULL DEFAULT '',
+                version_lock INTEGER NOT NULL DEFAULT 1,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
@@ -125,6 +142,9 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
             ALTER TABLE {safe}.orders
                 ADD COLUMN IF NOT EXISTS refunded_cents INTEGER NOT NULL DEFAULT 0
                 CHECK (refunded_cents >= 0);
+
+            ALTER TABLE {safe}.orders
+                ADD COLUMN IF NOT EXISTS version_lock INTEGER NOT NULL DEFAULT 1;
 
             CREATE TABLE IF NOT EXISTS {safe}.order_items (
                 id UUID PRIMARY KEY,
@@ -218,8 +238,12 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 job_title VARCHAR(80) NOT NULL,
                 monthly_salary_cents INTEGER NOT NULL CHECK (monthly_salary_cents >= 0),
                 status VARCHAR(24) NOT NULL DEFAULT 'active',
+                version_lock INTEGER NOT NULL DEFAULT 1,
                 hired_at DATE NOT NULL DEFAULT CURRENT_DATE
             );
+
+            ALTER TABLE {safe}.employees
+                ADD COLUMN IF NOT EXISTS version_lock INTEGER NOT NULL DEFAULT 1;
 
             CREATE TABLE IF NOT EXISTS {safe}.payroll_runs (
                 id UUID PRIMARY KEY,
@@ -246,8 +270,12 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 summary TEXT NOT NULL DEFAULT '',
                 details_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
                 query_fee_cents INTEGER NOT NULL DEFAULT 250 CHECK (query_fee_cents >= 0),
+                version_lock INTEGER NOT NULL DEFAULT 1,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
+
+            ALTER TABLE {safe}.lookup_records
+                ADD COLUMN IF NOT EXISTS version_lock INTEGER NOT NULL DEFAULT 1;
 
             CREATE TABLE IF NOT EXISTS {safe}.lookup_orders (
                 id UUID PRIMARY KEY,
@@ -268,12 +296,20 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 title VARCHAR(180) NOT NULL,
                 excerpt TEXT NOT NULL DEFAULT '',
                 content_md TEXT NOT NULL DEFAULT '',
+                cover_image_url TEXT NOT NULL DEFAULT '',
                 seo_title VARCHAR(160) NOT NULL DEFAULT '',
                 seo_description VARCHAR(300) NOT NULL DEFAULT '',
                 author_name VARCHAR(120) NOT NULL DEFAULT '',
                 is_published BOOLEAN NOT NULL DEFAULT TRUE,
+                version_lock INTEGER NOT NULL DEFAULT 1,
                 published_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
+
+            ALTER TABLE {safe}.blog_posts
+                ADD COLUMN IF NOT EXISTS cover_image_url TEXT NOT NULL DEFAULT '';
+
+            ALTER TABLE {safe}.blog_posts
+                ADD COLUMN IF NOT EXISTS version_lock INTEGER NOT NULL DEFAULT 1;
 
             CREATE TABLE IF NOT EXISTS {safe}.async_jobs (
                 id UUID PRIMARY KEY,
@@ -319,6 +355,21 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 available_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 processed_at TIMESTAMPTZ,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+
+            CREATE TABLE IF NOT EXISTS {safe}.idempotency_keys (
+                id UUID PRIMARY KEY,
+                company_id UUID NOT NULL,
+                idempotency_key VARCHAR(128) NOT NULL,
+                method VARCHAR(10) NOT NULL,
+                path VARCHAR(255) NOT NULL,
+                request_hash CHAR(64) NOT NULL,
+                status VARCHAR(24) NOT NULL DEFAULT 'processing',
+                response_status INTEGER,
+                response_body JSONB,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '24 hours'),
+                UNIQUE (company_id, idempotency_key)
             );
             """
         )

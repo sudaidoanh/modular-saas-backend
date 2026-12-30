@@ -31,6 +31,9 @@ class HrmApplicationService:
     def get_employee_branch_id(self, ctx: CompanyContext, employee_id: UUID) -> str:
         return self._hrm.get_employee_branch_id(ctx, employee_id)
 
+    def get_employee(self, ctx: CompanyContext, employee_id: UUID) -> dict[str, Any]:
+        return self._hrm.get_employee(ctx, employee_id)
+
     def create_employee(self, ctx: CompanyContext, data: dict[str, Any]) -> dict[str, Any]:
         return self._hrm.create_employee(ctx, data)
 

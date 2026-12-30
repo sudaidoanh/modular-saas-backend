@@ -124,6 +124,9 @@ def classify_file(rel_path: str) -> str | None:
     if norm == "app/shared_kernel/presentation/exception_handlers.py":
         return "presentation_exception_handlers"
 
+    if norm == "app/shared_kernel/presentation/idempotency.py":
+        return "presentation_dependencies"
+
     if len(parts) >= 3:
         parent = parts[-2]
         if parent == "presentation":

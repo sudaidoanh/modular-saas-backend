@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Header, Response
 
 from app.platform.application.service import PlatformApplicationService
 from app.platform.presentation.schemas import (
@@ -22,6 +22,7 @@ from app.shared_kernel.presentation.dependencies import (
     require_platform_admin,
 )
 from app.shared_kernel.presentation.exception_handlers import raise_http_from_domain
+from app.shared_kernel.presentation.idempotency import execute_idempotent
 
 router = APIRouter()
 
@@ -45,15 +46,27 @@ def platform_overview(
 @router.post("/api/platform/companies", status_code=201)
 def provision_company(
     body: ProvisionCompanyRequest,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     _admin: AuthPrincipal = Depends(require_platform_admin),
 ) -> dict[str, Any]:
+    payload = body.model_dump()
     try:
-        return PlatformApplicationService().provision_company(
-            slug=body.slug,
-            name=body.name,
-            industry=body.industry,
-            owner_email=body.owner_email,
-            plan_code=body.plan_code,
+        return execute_idempotent(
+            idempotency_key,
+            "POST",
+            "/api/platform/companies",
+            payload,
+            response,
+            lambda: PlatformApplicationService().provision_company(
+                slug=body.slug,
+                name=body.name,
+                industry=body.industry,
+                owner_email=body.owner_email,
+                plan_code=body.plan_code,
+            ),
+            ctx=None,
+            success_status=201,
         )
     except DomainError as exc:
         raise_http_from_domain(exc)
@@ -66,7 +79,9 @@ def update_company_status(
     _admin: AuthPrincipal = Depends(require_platform_admin),
 ) -> dict[str, Any]:
     try:
-        return PlatformApplicationService().update_company_status(company_id, body.status)
+        return PlatformApplicationService().update_company_status(
+            company_id, body.status, expected_version=body.version_lock
+        )
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -88,9 +103,24 @@ def update_plan(
 @router.post("/api/platform/billing/close-month")
 def trigger_platform_monthly_close(
     body: MonthlyCloseRequest,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     _admin: AuthPrincipal = Depends(require_platform_admin),
 ) -> dict[str, Any]:
-    return PlatformApplicationService().trigger_monthly_close(body.billing_month)
+    payload = body.model_dump()
+    try:
+        return execute_idempotent(
+            idempotency_key,
+            "POST",
+            "/api/platform/billing/close-month",
+            payload,
+            response,
+            lambda: PlatformApplicationService().trigger_monthly_close(body.billing_month),
+            ctx=None,
+            success_status=200,
+        )
+    except DomainError as exc:
+        raise_http_from_domain(exc)
 
 
 @router.post("/api/platform/billing/mark-overdue")

@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Header, Request, Response
 
 from app.organization.identity.application.service import IdentityApplicationService
 from app.organization.identity.presentation.schemas import (
@@ -26,14 +26,16 @@ from app.shared_kernel.presentation.dependencies import (
     require_company_permission,
 )
 from app.shared_kernel.presentation.exception_handlers import raise_http_from_domain
+from app.shared_kernel.presentation.idempotency import execute_idempotent
 
 router = APIRouter(tags=["identity"])
 
 
 @router.post("/api/auth/login")
-def login(body: LoginRequest) -> dict[str, Any]:
+def login(body: LoginRequest, request: Request) -> dict[str, Any]:
+    client_ip = request.client.host if request.client and request.client.host else "unknown"
     try:
-        return IdentityApplicationService().login(body.email, body.password)
+        return IdentityApplicationService().login(body.email, body.password, client_ip=client_ip)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -67,22 +69,46 @@ def list_team(
         raise_http_from_domain(exc)
 
 
+@router.get("/api/admin/team/{user_id}")
+def get_team_member(
+    user_id: UUID,
+    ctx: CompanyContext = Depends(get_company_context),
+    _principal: AuthPrincipal = Depends(require_company_permission(Permission.TEAM_MANAGE)),
+) -> dict[str, Any]:
+    try:
+        return IdentityApplicationService().get_team_member(ctx, user_id)
+    except DomainError as exc:
+        raise_http_from_domain(exc)
+
+
 @router.post("/api/admin/team", status_code=201)
 def invite_team_member(
     body: TeamInviteRequest,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ctx: CompanyContext = Depends(get_company_context),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.TEAM_MANAGE)),
 ) -> dict[str, Any]:
+    payload = body.model_dump()
     try:
         validate_team_invite_input(body.email, body.full_name, body.role, body.branch_id)
-        return IdentityApplicationService().invite_member(
-            ctx,
-            principal,
-            email=body.email,
-            full_name=body.full_name,
-            password=body.password,
-            role=body.role,
-            branch_id=body.branch_id,
+        return execute_idempotent(
+            idempotency_key,
+            "POST",
+            "/api/admin/team",
+            payload,
+            response,
+            lambda: IdentityApplicationService().invite_member(
+                ctx,
+                principal,
+                email=body.email,
+                full_name=body.full_name,
+                password=body.password,
+                role=body.role,
+                branch_id=body.branch_id,
+            ),
+            ctx=ctx,
+            success_status=201,
         )
     except DomainError as exc:
         raise_http_from_domain(exc)

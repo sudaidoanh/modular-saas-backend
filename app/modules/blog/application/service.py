@@ -22,6 +22,9 @@ class BlogApplicationService:
     ) -> list[dict[str, Any]]:
         return self._blog.list_posts(ctx, published_only=published_only)
 
+    def get_post(self, ctx: CompanyContext, post_id: UUID) -> dict[str, Any]:
+        return self._blog.get_post(ctx, post_id)
+
     def get_public_blog_post_detail(self, ctx: CompanyContext, slug: str) -> dict[str, Any]:
         post = self._blog.get_published_post_by_slug(ctx, slug)
         ui_config = self._workspaces.get_ui_config(ctx)

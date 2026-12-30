@@ -10,9 +10,10 @@ from app.platform.billing.infrastructure.repository import SqlAlchemyBillingRepo
 from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
 from app.platform.payments.application.use_cases import UnifiedPaymentWebhookUseCase
 from app.platform.plans.infrastructure.repository import SqlAlchemyPlanRepository
-from app.shared_kernel.domain.exceptions import NotFoundError
+from app.shared_kernel.domain.exceptions import AuthorizationError, NotFoundError
 from app.shared_kernel.domain.ports import MailPort, PaymentGatewayPort
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.config import get_settings
 from app.shared_kernel.infrastructure.db.migrations import get_migration_status, run_all_migrations
 
 
@@ -69,10 +70,18 @@ class PlatformApplicationService:
             "schema_name": ctx.schema_name,
             "plan_code": ctx.plan_code,
             "enabled_modules": sorted(m.value for m in ctx.enabled_modules),
+            "version_lock": 1,
         }
 
-    def update_company_status(self, company_id: UUID, status: str) -> dict[str, Any]:
-        return self._companies.update_company_status(company_id, status)
+    def update_company_status(
+        self,
+        company_id: UUID,
+        status: str,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        return self._companies.update_company_status(
+            company_id, status, expected_version=expected_version
+        )
 
     def update_plan(self, plan_code: str, updates: dict[str, Any]) -> dict[str, Any]:
         return self._plans.update_plan(plan_code, updates)
@@ -127,6 +136,8 @@ class PlatformApplicationService:
         gateway: PaymentGatewayPort,
         mail: MailPort,
     ) -> dict[str, Any]:
+        if get_settings().environment.strip().lower() == "production":
+            raise AuthorizationError("Sandbox payment simulation is disabled in production")
         raw = json.dumps(payload).encode("utf-8")
         sig = gateway.sign_webhook_payload(raw)
         result = UnifiedPaymentWebhookUseCase(gateway, mail).execute(ctx, raw, sig)

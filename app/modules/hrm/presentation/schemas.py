@@ -21,6 +21,7 @@ class EmployeeUpdateRequest(BaseModel):
     job_title: str | None = None
     monthly_salary_cents: int | None = Field(default=None, ge=0)
     status: str | None = None
+    version_lock: int | None = Field(default=None, ge=1)
 
 
 class PayrollRunRequest(BaseModel):

@@ -9,6 +9,7 @@ from app.organization.branches.infrastructure.repository import SqlAlchemyBranch
 from app.organization.workspace.infrastructure.repository import SqlAlchemyWorkspaceRepository
 from app.shared_kernel.domain.constants import ModuleKey
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.security.sanitizers import validate_safe_url
 
 
 class WorkspaceApplicationService:
@@ -77,9 +78,28 @@ class WorkspaceApplicationService:
         actor_email: str,
         actor_role: str,
     ) -> dict[str, Any]:
+        sanitized = dict(payload)
+        raw_menu = sanitized.get("header_menu")
+        if isinstance(raw_menu, list):
+            clean_menu: list[dict[str, Any]] = []
+            for item in raw_menu:
+                if isinstance(item, dict):
+                    copied = dict(item)
+                    if "href" in copied:
+                        safe_href = validate_safe_url(
+                            str(copied["href"]) if copied["href"] is not None else None,
+                            "header_menu.href",
+                            allow_relative=True,
+                            allow_anchor=True,
+                        )
+                        copied["href"] = safe_href or "#"
+                    clean_menu.append(copied)
+                else:
+                    clean_menu.append(item)
+            sanitized["header_menu"] = clean_menu
         return self._workspaces.update_config(
             ctx,
-            payload,
+            sanitized,
             actor_email=actor_email,
             actor_role=actor_role,
         )

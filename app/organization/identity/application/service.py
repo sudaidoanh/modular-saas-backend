@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import Any
 from uuid import UUID
 
@@ -11,7 +12,13 @@ from app.organization.identity.infrastructure.repository import (
     SqlAlchemyIdentityRepository,
     serialize_principal,
 )
+from app.shared_kernel.domain.exceptions import AuthenticationError, RateLimitError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
+from app.shared_kernel.infrastructure.config import get_settings
+from app.shared_kernel.infrastructure.security.rate_limiter import security_rate_limiter
+from app.shared_kernel.infrastructure.security.sanitizers import sanitize_log_value
+
+logger = logging.getLogger(__name__)
 
 
 class IdentityApplicationService:
@@ -25,8 +32,37 @@ class IdentityApplicationService:
         self._audit = audit or SqlAlchemyAuditRepository()
         self._outbox = outbox or SqlAlchemyOutboxRepository()
 
-    def login(self, email: str, password: str) -> dict[str, Any]:
-        return self._identity.authenticate(email, password)
+    def login(self, email: str, password: str, *, client_ip: str = "unknown") -> dict[str, Any]:
+        norm_email = email.strip().lower()
+        settings = get_settings()
+        if settings.rate_limit_enabled:
+            allowed, retry_after = security_rate_limiter.check_and_record(
+                "auth_login",
+                f"{client_ip}:{norm_email}",
+                limit=settings.login_rate_limit_max,
+                window_seconds=60,
+            )
+            if not allowed:
+                logger.warning(
+                    "security.auth.login_rate_limited email=%s client_ip=%s retry_after=%s",
+                    sanitize_log_value(norm_email),
+                    sanitize_log_value(client_ip),
+                    retry_after,
+                )
+                raise RateLimitError(
+                    "Too many login attempts; please try again later",
+                    retry_after_seconds=retry_after,
+                )
+
+        try:
+            return self._identity.authenticate(email, password)
+        except AuthenticationError:
+            logger.warning(
+                "security.auth.login_failed email=%s client_ip=%s",
+                sanitize_log_value(norm_email),
+                sanitize_log_value(client_ip),
+            )
+            raise
 
     def get_me(self, principal: AuthPrincipal) -> dict[str, Any]:
         return serialize_principal(principal)
@@ -38,6 +74,9 @@ class IdentityApplicationService:
 
     def list_team(self, ctx: CompanyContext) -> list[dict[str, Any]]:
         return self._identity.list_team(ctx)
+
+    def get_team_member(self, ctx: CompanyContext, user_id: UUID) -> dict[str, Any]:
+        return self._identity.get_team_member(ctx, user_id)
 
     def invite_member(
         self,

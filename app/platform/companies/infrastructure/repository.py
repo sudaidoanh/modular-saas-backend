@@ -54,7 +54,7 @@ class SqlAlchemyCompanyRepository:
                 conn.execute(
                     text(
                         "SELECT c.id, c.slug, c.name, c.industry, c.schema_name, c.owner_email, "
-                        "c.status, c.created_at, s.plan_code, s.enabled_modules, "
+                        "c.status, c.version_lock, c.created_at, s.plan_code, s.enabled_modules, "
                         "p.monthly_price_cents, p.max_branches "
                         "FROM public.companies c "
                         "JOIN public.company_subscriptions s ON s.company_id = c.id "
@@ -69,6 +69,7 @@ class SqlAlchemyCompanyRepository:
                 {
                     **dict(r),
                     "id": str(r["id"]),
+                    "version_lock": int(r["version_lock"]),
                     "created_at": r["created_at"].isoformat(),
                 }
                 for r in rows
@@ -163,23 +164,54 @@ class SqlAlchemyCompanyRepository:
             )
         return plan
 
-    def update_company_status(self, company_id: UUID, status: str) -> dict[str, Any]:
+    def update_company_status(
+        self,
+        company_id: UUID,
+        status: str,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
         if status not in {"active", "suspended"}:
             raise ValidationError(
                 f"Invalid company status '{status}': expected 'active' or 'suspended'"
             )
+        params: dict[str, Any] = {"st": status, "id": company_id}
+        where_sql = "WHERE id = :id"
+        if expected_version is not None:
+            where_sql += " AND version_lock = :expected_version"
+            params["expected_version"] = int(expected_version)
+
         with control_session() as conn:
             row = (
                 conn.execute(
                     text(
-                        "UPDATE public.companies SET status = :st WHERE id = :id "
-                        "RETURNING id, slug, name, industry, schema_name, owner_email, status"
+                        "UPDATE public.companies "
+                        "SET status = :st, version_lock = version_lock + 1 "
+                        f"{where_sql} "
+                        "RETURNING id, slug, name, industry, schema_name, owner_email, "
+                        "status, version_lock"
                     ),
-                    {"st": status, "id": company_id},
+                    params,
                 )
                 .mappings()
                 .first()
             )
             if not row:
+                cur = (
+                    conn.execute(
+                        text("SELECT version_lock FROM public.companies WHERE id = :id"),
+                        {"id": company_id},
+                    )
+                    .mappings()
+                    .first()
+                )
+                if cur:
+                    raise ConflictError(
+                        f"Stale record version: expected v{expected_version}, "
+                        f"current v{int(cur['version_lock'])} — reload and retry"
+                    )
                 raise NotFoundError(f"Company '{company_id}' not found")
-            return {**dict(row), "id": str(row["id"])}
+            return {
+                **dict(row),
+                "id": str(row["id"]),
+                "version_lock": int(row["version_lock"]),
+            }

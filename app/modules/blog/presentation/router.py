@@ -3,14 +3,17 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Header, Response
 
 from app.modules.blog.application.service import BlogApplicationService
 from app.modules.blog.presentation.schemas import (
     BlogPostCreateRequest,
     BlogPostUpdateRequest,
 )
-from app.modules.blog.presentation.validators import validate_blog_update_payload
+from app.modules.blog.presentation.validators import (
+    validate_blog_create_payload,
+    validate_blog_update_payload,
+)
 from app.shared_kernel.domain.constants import ModuleKey, Permission
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
@@ -19,6 +22,7 @@ from app.shared_kernel.presentation.dependencies import (
     require_module_enabled,
 )
 from app.shared_kernel.presentation.exception_handlers import raise_http_from_domain
+from app.shared_kernel.presentation.idempotency import execute_idempotent
 
 router = APIRouter(tags=["blog"])
 
@@ -49,14 +53,39 @@ def list_admin_blog(
     return BlogApplicationService().list_posts(ctx, published_only=False)
 
 
-@router.post("/api/admin/blog", status_code=201)
-def create_blog_post(
-    body: BlogPostCreateRequest,
+@router.get("/api/admin/blog/{post_id}")
+def get_admin_blog_post(
+    post_id: UUID,
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.BLOG)),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.BLOG_WRITE)),
 ) -> dict[str, Any]:
     try:
-        return BlogApplicationService().create_post(ctx, body.model_dump())
+        return BlogApplicationService().get_post(ctx, post_id)
+    except DomainError as exc:
+        raise_http_from_domain(exc)
+
+
+@router.post("/api/admin/blog", status_code=201)
+def create_blog_post(
+    body: BlogPostCreateRequest,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.BLOG)),
+    _principal: AuthPrincipal = Depends(require_company_permission(Permission.BLOG_WRITE)),
+) -> dict[str, Any]:
+    payload = body.model_dump()
+    try:
+        payload = validate_blog_create_payload(payload)
+        return execute_idempotent(
+            idempotency_key,
+            "POST",
+            "/api/admin/blog",
+            payload,
+            response,
+            lambda: BlogApplicationService().create_post(ctx, payload),
+            ctx=ctx,
+            success_status=201,
+        )
     except DomainError as exc:
         raise_http_from_domain(exc)
 

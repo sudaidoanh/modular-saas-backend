@@ -18,3 +18,4 @@ class BranchUpdateRequest(BaseModel):
     address: str | None = None
     manager_name: str | None = Field(default=None, max_length=120)
     is_active: bool | None = None
+    version_lock: int | None = Field(default=None, ge=1)

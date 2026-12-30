@@ -11,7 +11,7 @@ from app.shared_kernel.domain.constants import (
     DEFAULT_SURFACE_THEME,
     ModuleKey,
 )
-from app.shared_kernel.domain.exceptions import NotFoundError
+from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.session import company_session
 
@@ -45,6 +45,7 @@ class SqlAlchemyWorkspaceRepository:
                 "homepage_blocks": row["homepage_blocks_json"],
                 "sidebar_items": row["sidebar_items_json"],
                 "dashboard_panels": row["dashboard_panels_json"],
+                "version_lock": int(row["version_lock"]),
                 "updated_at": row["updated_at"].isoformat(),
             }
 
@@ -101,8 +102,28 @@ class SqlAlchemyWorkspaceRepository:
         actor_email: str = "system",
         actor_role: str = "",
     ) -> dict[str, Any]:
+        expected_version = payload.get("version_lock")
+        params: dict[str, Any] = {
+            "cid": ctx.company_id,
+            "brand": payload["brand_name"],
+            "tag": payload.get("tagline", ""),
+            "acc": payload.get("accent_color", DEFAULT_ACCENT_COLOR),
+            "thm": payload.get("surface_theme", DEFAULT_SURFACE_THEME),
+            "st": payload.get("seo_title", ""),
+            "sd": payload.get("seo_description", ""),
+            "sk": payload.get("seo_keywords", ""),
+            "menu": json.dumps(payload.get("header_menu", [])),
+            "blocks": json.dumps(payload.get("homepage_blocks", [])),
+            "side": json.dumps(payload.get("sidebar_items", [])),
+            "pan": json.dumps(payload.get("dashboard_panels", [])),
+        }
+        where_sql = "WHERE company_id = :cid"
+        if expected_version is not None:
+            where_sql += " AND version_lock = :expected_version"
+            params["expected_version"] = int(expected_version)
+
         with company_session(ctx) as conn:
-            conn.execute(
+            res = conn.execute(
                 text(
                     "UPDATE workspace_ui_configs SET brand_name = :brand, tagline = :tag, "
                     "accent_color = :acc, surface_theme = :thm, seo_title = :st, "
@@ -110,24 +131,29 @@ class SqlAlchemyWorkspaceRepository:
                     "header_menu_json = CAST(:menu AS jsonb), "
                     "homepage_blocks_json = CAST(:blocks AS jsonb), "
                     "sidebar_items_json = CAST(:side AS jsonb), "
-                    "dashboard_panels_json = CAST(:pan AS jsonb), updated_at = NOW() "
-                    "WHERE company_id = :cid"
+                    "dashboard_panels_json = CAST(:pan AS jsonb), "
+                    "version_lock = version_lock + 1, updated_at = NOW() "
+                    f"{where_sql}"
                 ),
-                {
-                    "cid": ctx.company_id,
-                    "brand": payload["brand_name"],
-                    "tag": payload.get("tagline", ""),
-                    "acc": payload.get("accent_color", DEFAULT_ACCENT_COLOR),
-                    "thm": payload.get("surface_theme", DEFAULT_SURFACE_THEME),
-                    "st": payload.get("seo_title", ""),
-                    "sd": payload.get("seo_description", ""),
-                    "sk": payload.get("seo_keywords", ""),
-                    "menu": json.dumps(payload.get("header_menu", [])),
-                    "blocks": json.dumps(payload.get("homepage_blocks", [])),
-                    "side": json.dumps(payload.get("sidebar_items", [])),
-                    "pan": json.dumps(payload.get("dashboard_panels", [])),
-                },
+                params,
             )
+            if res.rowcount == 0:
+                current_row = (
+                    conn.execute(
+                        text(
+                            "SELECT version_lock FROM workspace_ui_configs WHERE company_id = :cid"
+                        ),
+                        {"cid": ctx.company_id},
+                    )
+                    .mappings()
+                    .first()
+                )
+                if current_row:
+                    raise ConflictError(
+                        f"Stale record version: expected v{expected_version}, "
+                        f"current v{int(current_row['version_lock'])} — reload and retry"
+                    )
+                raise NotFoundError("Workspace UI config not found")
             SqlAlchemyAuditRepository().record_event(
                 ctx=ctx,
                 actor_email=actor_email,

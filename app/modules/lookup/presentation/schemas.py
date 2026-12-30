@@ -22,6 +22,7 @@ class LookupRecordUpdateRequest(BaseModel):
     summary: str | None = None
     details: dict[str, Any] | None = None
     query_fee_cents: int | None = Field(default=None, ge=0)
+    version_lock: int | None = Field(default=None, ge=1)
 
 
 class LookupOrderCreateRequest(BaseModel):
