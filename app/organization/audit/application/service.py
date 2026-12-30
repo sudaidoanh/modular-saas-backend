@@ -6,8 +6,13 @@ from app.organization.audit.infrastructure.repository import (
     SqlAlchemyAuditRepository,
     SqlAlchemyOutboxRepository,
 )
+from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
 from app.shared_kernel.domain.constants import AuthRealm
-from app.shared_kernel.domain.exceptions import AuthenticationError, AuthorizationError
+from app.shared_kernel.domain.exceptions import (
+    AuthenticationError,
+    AuthorizationError,
+    NotFoundError,
+)
 from app.shared_kernel.domain.ports import MailPort
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.realtime.dynamic_outbox_queue import dynamic_outbox_queue
@@ -43,6 +48,10 @@ class AuditApplicationService:
             or principal.role_for_company(norm_slug) is None
         ):
             raise AuthorizationError("Forbidden: tenant isolation enforced")
+        try:
+            SqlAlchemyCompanyRepository().get_active_company_by_slug(norm_slug)
+        except NotFoundError as exc:
+            raise AuthorizationError("Forbidden: company workspace is not active") from exc
         return principal
 
     def list_logs_paginated(

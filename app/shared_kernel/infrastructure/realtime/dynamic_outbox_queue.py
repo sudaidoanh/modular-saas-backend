@@ -346,8 +346,7 @@ class DynamicOutboxQueueManager:
                 if len(stopped) >= excess_allowed:
                     break
                 if (
-                    part.q.empty()
-                    and not part.busy
+                    part.q.unfinished_tasks == 0
                     and (now - part.last_active_monotonic) >= self._scale_down_idle_seconds
                 ):
                     part.stop_event.set()
@@ -417,11 +416,15 @@ class DynamicOutboxQueueManager:
             }
 
     def _worker_loop(self, partition: _QueuePartition) -> None:
-        while not partition.stop_event.is_set():
+        while True:
             try:
                 job = partition.q.get(timeout=0.1)
             except queue.Empty:
-                if len(self._partitions) > self._min_queues:
+                if partition.stop_event.is_set():
+                    break
+                with self._lock:
+                    should_rebalance = len(self._partitions) > self._min_queues
+                if should_rebalance:
                     self.rebalance_idle()
                 continue
 
@@ -463,9 +466,9 @@ class DynamicOutboxQueueManager:
                     self._total_failed += failed
                     self._total_dead_lettered += dead_lettered
                     self._pending_jobs = max(0, self._pending_jobs - 1)
+                    partition.q.task_done()
                     if self._pending_jobs == 0:
                         self._idle_cond.notify_all()
-                partition.q.task_done()
 
             if relayed > 0:
                 notification_hub.publish_tenant(

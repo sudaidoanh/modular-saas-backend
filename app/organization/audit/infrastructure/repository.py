@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import Connection, event, text
+from sqlalchemy import Connection, text
 
 from app.shared_kernel.domain.exceptions import ValidationError
 from app.shared_kernel.domain.ports import MailPort
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.session import company_session
 from app.shared_kernel.infrastructure.realtime.dynamic_outbox_queue import dynamic_outbox_queue
+
+logger = logging.getLogger(__name__)
 
 
 def _parse_uuid(value: str, field_name: str) -> UUID:
@@ -238,18 +241,6 @@ class SqlAlchemyOutboxRepository:
             "created_at": row["created_at"].isoformat(),
         }
 
-    @staticmethod
-    def _schedule_post_commit_dispatch(conn: Connection, company_slug: str, event_id: str) -> None:
-        pending = conn.info.get("pending_outbox_dispatches")
-        if isinstance(pending, list):
-            pending.append((company_slug, event_id))
-            return
-
-        def _on_commit(_committed_conn: Connection) -> None:
-            dynamic_outbox_queue.dispatch_if_enabled(company_slug, event_id)
-
-        event.listen(conn, "commit", _on_commit, once=True)
-
     def enqueue_event(
         self,
         ctx: CompanyContext,
@@ -270,7 +261,9 @@ class SqlAlchemyOutboxRepository:
                 payload=payload,
                 max_attempts=max_attempts,
             )
-            self._schedule_post_commit_dispatch(conn, ctx.slug, str(row["id"]))
+            pending = conn.info.get("pending_outbox_dispatches")
+            if isinstance(pending, list):
+                pending.append((ctx.slug, str(row["id"])))
             return row
         with company_session(ctx) as session_conn:
             row = self._insert_outbox_row(
@@ -282,8 +275,16 @@ class SqlAlchemyOutboxRepository:
                 payload=payload,
                 max_attempts=max_attempts,
             )
-            self._schedule_post_commit_dispatch(session_conn, ctx.slug, str(row["id"]))
-            return row
+        try:
+            dynamic_outbox_queue.dispatch_if_enabled(ctx.slug, str(row["id"]))
+        except Exception:
+            logger.warning(
+                "Post-commit outbox dispatch failed for company=%s event=%s",
+                ctx.slug,
+                row["id"],
+                exc_info=True,
+            )
+        return row
 
     def list_events_paginated(
         self,

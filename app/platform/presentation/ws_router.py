@@ -54,7 +54,7 @@ async def platform_notifications_ws(websocket: WebSocket) -> None:
                 continue
             if isinstance(msg, dict) and msg.get("type") == "ping":
                 await websocket.send_json({"type": "pong"})
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
         await notification_hub.unregister(channel, websocket)

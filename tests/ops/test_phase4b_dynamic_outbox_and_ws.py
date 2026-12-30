@@ -227,7 +227,7 @@ def test_platform_websocket_isolation_and_live_delivery(client: TestClient) -> N
             headers={"Authorization": f"Bearer {platform_token}"},
         )
         assert stats_resp.status_code == 200
-        assert stats_resp.json()["platform_connections"] >= 1
+        assert stats_resp.json()["connections"]["platform_connections"] >= 1
 
         ws.send_json({"type": "ping"})
         assert ws.receive_json() == {"type": "pong"}
@@ -344,8 +344,9 @@ def test_rest_notifications_and_queue_telemetry_rbac(client: TestClient) -> None
     plat_q_body = plat_q.json()
     assert "active_queues" in plat_q_body
     assert "total_depth" in plat_q_body
-    assert "platform_connections" in plat_q_body
-    assert "tenant_connections" in plat_q_body
+    assert isinstance(plat_q_body.get("connections"), dict)
+    assert "platform_connections" in plat_q_body["connections"]
+    assert "tenant_connections" in plat_q_body["connections"]
 
     assert client.get("/api/platform/ops/outbox-queues", headers=kuro_headers).status_code == 403
 
@@ -452,3 +453,62 @@ def test_notification_hub_prunes_dead_sockets_without_blocking_live_subscribers(
         assert hub.connection_stats()["tenant_connections"] == 1
 
     asyncio.run(_run())
+
+
+def test_suspended_company_owner_rejected_from_tenant_websocket(client: TestClient) -> None:
+    platform_token = login_as(client, "platform@nexus.dev")
+    platform_headers = {"Authorization": f"Bearer {platform_token}"}
+    volt_token = login_as(client, "owner@volt.dev")
+
+    companies_resp = client.get("/api/platform/companies?q=volt", headers=platform_headers)
+    assert companies_resp.status_code == 200, companies_resp.text
+    volt_company = next(c for c in companies_resp.json() if "volt" in str(c["slug"]))
+    volt_id = str(volt_company["id"])
+    volt_slug = str(volt_company["slug"])
+    original_status = str(volt_company["status"])
+
+    try:
+        suspend_resp = client.patch(
+            f"/api/platform/companies/{volt_id}/status",
+            headers=platform_headers,
+            json={"status": "suspended"},
+        )
+        assert suspend_resp.status_code == 200, suspend_resp.text
+
+        with (
+            pytest.raises(WebSocketDisconnect) as suspended_exc,
+            client.websocket_connect(f"/api/ws/tenant/{volt_slug}?token={volt_token}"),
+        ):
+            pass
+        assert suspended_exc.value.code == 4403
+    finally:
+        restore_resp = client.patch(
+            f"/api/platform/companies/{volt_id}/status",
+            headers=platform_headers,
+            json={"status": original_status},
+        )
+        assert restore_resp.status_code == 200, restore_resp.text
+
+
+def test_dynamic_outbox_queue_stop_drains_queued_jobs_cleanly() -> None:
+    processed: list[str] = []
+
+    def _processor(company_slug: str, event_id: str | None) -> dict[str, int]:
+        time.sleep(0.02)
+        processed.append(f"{company_slug}:{event_id}")
+        return {"relayed_count": 1, "failed_count": 0, "dead_lettered_count": 0}
+
+    manager = DynamicOutboxQueueManager(
+        min_queues=1,
+        max_queues=2,
+        scale_up_depth_threshold=4,
+        processor=_processor,
+    )
+    manager.start()
+    for i in range(6):
+        manager.enqueue("kuro-group", f"drain-{i}")
+
+    manager.stop(timeout=5.0)
+    assert len(processed) == 6
+    assert manager.wait_until_idle(timeout=1.0)
+    assert manager.get_metrics()["total_relayed"] == 6

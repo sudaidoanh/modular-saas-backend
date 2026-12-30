@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 
@@ -14,6 +15,8 @@ from app.shared_kernel.infrastructure.db.engine import (
     get_app_engine,
     get_owner_engine,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @contextmanager
@@ -151,4 +154,12 @@ def company_session(company_ctx: CompanyContext) -> Iterator[Connection]:
         )
 
         for company_slug, event_id in pending_dispatches:
-            dynamic_outbox_queue.dispatch_if_enabled(company_slug, event_id)
+            try:
+                dynamic_outbox_queue.dispatch_if_enabled(company_slug, event_id)
+            except Exception:
+                logger.warning(
+                    "Post-commit outbox dispatch failed for company=%s event=%s",
+                    company_slug,
+                    event_id,
+                    exc_info=True,
+                )

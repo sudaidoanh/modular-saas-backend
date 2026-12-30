@@ -56,7 +56,7 @@ async def tenant_notifications_ws(websocket: WebSocket, company_slug: str) -> No
                 continue
             if isinstance(msg, dict) and msg.get("type") == "ping":
                 await websocket.send_json({"type": "pong"})
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
         await notification_hub.unregister(channel, websocket)

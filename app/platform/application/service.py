@@ -206,7 +206,7 @@ class PlatformApplicationService:
     def get_outbox_queue_telemetry(self) -> dict[str, Any]:
         return {
             **dynamic_outbox_queue.get_metrics(include_company_details=False),
-            **notification_hub.connection_stats(),
+            "connections": notification_hub.connection_stats(),
         }
 
     def list_platform_notifications(self, *, limit: int = 30) -> dict[str, Any]:
