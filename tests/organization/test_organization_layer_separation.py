@@ -33,6 +33,13 @@ from app.organization.identity.presentation.validators import (
 )
 from app.organization.isolation.application.service import IsolationApplicationService
 from app.organization.isolation.presentation import router as isolation_router
+from app.organization.maintenance.application.service import MaintenanceApplicationService
+from app.organization.maintenance.presentation import router as maintenance_router
+from app.organization.maintenance.presentation import schemas as maintenance_schemas
+from app.organization.maintenance.presentation.validators import (
+    validate_technician_email_and_ttl,
+    validate_traceable_module_code,
+)
 from app.organization.workspace.application.service import WorkspaceApplicationService
 from app.organization.workspace.presentation import router as workspace_router
 from app.organization.workspace.presentation import schemas as workspace_schemas
@@ -61,6 +68,14 @@ def test_organization_schemas_and_routers_exist_with_expected_routes() -> None:
         assert hasattr(identity_schemas, name)
     assert hasattr(customer_portal_schemas, "CustomerOtpRequest")
     assert hasattr(customer_portal_schemas, "CustomerOtpVerifyRequest")
+    for name in (
+        "TechnicianCreateRequest",
+        "TechnicianExpiryUpdateRequest",
+        "AccessRequestCreateRequest",
+        "AccessRequestApproveRequest",
+        "AccessRequestReviewNoteRequest",
+    ):
+        assert hasattr(maintenance_schemas, name)
 
     assert len(branches_router.router.routes) == 5
     assert len(workspace_router.router.routes) == 9
@@ -69,6 +84,7 @@ def test_organization_schemas_and_routers_exist_with_expected_routes() -> None:
     assert len(customer_portal_router.router.routes) == 4
     assert len(audit_router.router.routes) == 7
     assert len(audit_ws_router.router.routes) == 1
+    assert len(maintenance_router.router.routes) == 11
 
 
 def test_organization_validators_enforce_scope_and_domain_invariants() -> None:
@@ -102,6 +118,8 @@ def test_organization_validators_enforce_scope_and_domain_invariants() -> None:
     assert validate_company_role("seller") == Role.SELLER
     with pytest.raises(ValidationError):
         validate_company_role("platform_admin")
+    with pytest.raises(ValidationError):
+        validate_company_role("maintenance_tech")
 
     actor_id = uuid4()
     with pytest.raises(ValidationError):
@@ -114,6 +132,13 @@ def test_organization_validators_enforce_scope_and_domain_invariants() -> None:
     assert normalize_customer_email("  Alice@Example.TEST ") == "alice@example.test"
     with pytest.raises(ValidationError):
         normalize_customer_email("nope")
+
+    assert validate_traceable_module_code("Commerce") == "commerce"
+    with pytest.raises(ValidationError):
+        validate_traceable_module_code("unknown_module")
+    validate_technician_email_and_ttl("tech@kuro.dev", "Tech Name", 3)
+    with pytest.raises(ValidationError):
+        validate_technician_email_and_ttl("tech@kuro.dev", "Tech Name", 99)
 
 
 def test_organization_application_services_read_paths() -> None:
@@ -138,6 +163,9 @@ def test_organization_application_services_read_paths() -> None:
     logs, total = AuditApplicationService().list_logs_paginated(ctx, page=1, page_size=5)
     assert isinstance(logs, list)
     assert total >= len(logs)
+
+    techs = MaintenanceApplicationService().list_technicians(ctx)
+    assert isinstance(techs, list)
 
 
 def test_health_ready_hides_raw_exception_details(

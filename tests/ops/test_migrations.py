@@ -14,7 +14,7 @@ from app.shared_kernel.infrastructure.db.session import admin_transaction
 from tests.conftest import login_as
 
 
-def test_isolation_proof_reports_23_forced_rls_tables(client: TestClient) -> None:
+def test_isolation_proof_reports_25_forced_rls_tables(client: TestClient) -> None:
     for email, slug in (("owner@kuro.dev", "kuro-group"), ("owner@volt.dev", "volt-labs")):
         token = login_as(client, email)
         headers = {"Authorization": f"Bearer {token}", "X-Company-Slug": slug}
@@ -25,10 +25,16 @@ def test_isolation_proof_reports_23_forced_rls_tables(client: TestClient) -> Non
         assert layer3["all_tables_forced"] is True
         tables = {t["table_name"]: t for t in layer3["tables"]}
         if slug == "kuro-group":
-            assert len(tables) == 23
+            assert len(tables) == 25
         else:
             assert len(tables) >= len(CORE_COMPANY_TABLES)
-        for table_name in ("audit_logs", "outbox_events", "idempotency_keys"):
+        for table_name in (
+            "audit_logs",
+            "outbox_events",
+            "idempotency_keys",
+            "maintenance_access_requests",
+            "tenant_messages",
+        ):
             assert table_name in tables
             assert tables[table_name]["rls_enabled"] is True
             assert tables[table_name]["rls_forced"] is True
@@ -49,10 +55,10 @@ def test_platform_migrations_status_and_rbac(client: TestClient) -> None:
     assert resp.status_code == 200, resp.text
     body = resp.json()
 
-    assert body["latest_control_version"] == "0005_phase4a_modular_billing_retention"
-    assert body["latest_company_version"] == "0006_phase3_i18n_logo_indexes"
-    assert body["total_control_migrations"] == 5
-    assert body["total_company_migrations"] == 6
+    assert body["latest_control_version"] == "0007_phase4c_messaging_and_support_kanban"
+    assert body["latest_company_version"] == "0008_phase4c_tenant_messages"
+    assert body["total_control_migrations"] == 7
+    assert body["total_company_migrations"] == 8
     assert body["tenant_migrations_managed_by"] == DB_OWNER_ROLE
 
     schemas_by_name = {s["target_schema"]: s for s in body["schemas"]}
@@ -60,9 +66,9 @@ def test_platform_migrations_status_and_rbac(client: TestClient) -> None:
     pub = schemas_by_name["public"]
     assert pub["company_slug"] is None
     assert pub["status"] == "active"
-    assert pub["applied_count"] == 5
-    assert pub["expected_count"] == 5
-    assert pub["latest_version"] == "0005_phase4a_modular_billing_retention"
+    assert pub["applied_count"] == 7
+    assert pub["expected_count"] == 7
+    assert pub["latest_version"] == "0007_phase4c_messaging_and_support_kanban"
     assert pub["up_to_date"] is True
     assert pub["last_applied_at"] is not None
 
@@ -71,9 +77,9 @@ def test_platform_migrations_status_and_rbac(client: TestClient) -> None:
     for schema_name, entry in schemas_by_name.items():
         if schema_name == "public":
             continue
-        assert entry["applied_count"] == 6
-        assert entry["expected_count"] == 6
-        assert entry["latest_version"] == "0006_phase3_i18n_logo_indexes"
+        assert entry["applied_count"] == 8
+        assert entry["expected_count"] == 8
+        assert entry["latest_version"] == "0008_phase4c_tenant_messages"
         assert entry["up_to_date"] is True
         assert entry["last_applied_at"] is not None
         assert entry["executed_by_role"] == DB_OWNER_ROLE
@@ -91,9 +97,9 @@ def test_platform_migrations_run_idempotent_and_migrates_suspended_companies(
     assert second.status_code == 200, second.text
     second_body = second.json()
     assert second_body["applied_count"] == 0
-    assert second_body["skipped_count"] == 5
-    assert second_body["latest_control_version"] == "0005_phase4a_modular_billing_retention"
-    assert second_body["latest_company_version"] == "0006_phase3_i18n_logo_indexes"
+    assert second_body["skipped_count"] == 7
+    assert second_body["latest_control_version"] == "0007_phase4c_messaging_and_support_kanban"
+    assert second_body["latest_company_version"] == "0008_phase4c_tenant_messages"
     assert len(second_body["schemas"]) == 1
     assert second_body["schemas"][0]["target_schema"] == "public"
 
@@ -114,7 +120,7 @@ def test_platform_migrations_run_idempotent_and_migrates_suspended_companies(
                 text(
                     "DELETE FROM public.schema_migration_history "
                     "WHERE target_schema = :schema "
-                    "AND version = '0006_phase3_i18n_logo_indexes'"
+                    "AND version = '0008_phase4c_tenant_messages'"
                 ),
                 {"schema": volt.schema_name},
             )
@@ -126,7 +132,7 @@ def test_platform_migrations_run_idempotent_and_migrates_suspended_companies(
         )
         assert volt_before["status"] == "suspended"
         assert volt_before["up_to_date"] is False
-        assert volt_before["applied_count"] == 5
+        assert volt_before["applied_count"] == 7
 
         # Platform Admin run only checks public -> 0 applied on tenant schema
         plat_run = client.post("/api/platform/migrations/run", headers=platform_headers)
@@ -147,7 +153,7 @@ def test_platform_migrations_run_idempotent_and_migrates_suspended_companies(
         )
         assert volt_after["status"] == "suspended"
         assert volt_after["up_to_date"] is True
-        assert volt_after["applied_count"] == 6
+        assert volt_after["applied_count"] == 8
         assert volt_after["executed_by_role"] == DB_OWNER_ROLE
     finally:
         client.patch(
@@ -170,8 +176,8 @@ def test_migration_cli_prints_json_summary(
     captured = capsys.readouterr()
     payload = json.loads(captured.out)
     assert payload["applied_count"] == 0
-    assert payload["latest_control_version"] == "0005_phase4a_modular_billing_retention"
-    assert payload["latest_company_version"] == "0006_phase3_i18n_logo_indexes"
+    assert payload["latest_control_version"] == "0007_phase4c_messaging_and_support_kanban"
+    assert payload["latest_company_version"] == "0008_phase4c_tenant_messages"
     assert payload["tenant_migrations_managed_by"] == DB_OWNER_ROLE
     assert isinstance(payload["schemas"], list)
     assert any(s["target_schema"] == "public" for s in payload["schemas"])

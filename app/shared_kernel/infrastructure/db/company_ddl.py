@@ -15,6 +15,8 @@ CORE_COMPANY_TABLES: tuple[str, ...] = (
     "audit_logs",
     "outbox_events",
     "idempotency_keys",
+    "maintenance_access_requests",
+    "tenant_messages",
 )
 
 MODULE_TABLE_GROUPS: dict[ModuleKey, tuple[str, ...]] = {
@@ -213,6 +215,46 @@ def _core_ddl(safe: str) -> str:
             expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '24 hours'),
             UNIQUE (company_id, idempotency_key)
         );
+
+        CREATE TABLE IF NOT EXISTS {safe}.maintenance_access_requests (
+            id UUID PRIMARY KEY,
+            company_id UUID NOT NULL,
+            technician_user_id UUID NOT NULL,
+            technician_email VARCHAR(160) NOT NULL,
+            technician_name VARCHAR(120) NOT NULL DEFAULT '',
+            module_code VARCHAR(32) NOT NULL,
+            reason TEXT NOT NULL DEFAULT '',
+            status VARCHAR(24) NOT NULL DEFAULT 'pending',
+            requested_duration_hours INTEGER NOT NULL DEFAULT 24
+                CHECK (requested_duration_hours > 0),
+            approved_by_email VARCHAR(160),
+            approved_at TIMESTAMPTZ,
+            expires_at TIMESTAMPTZ,
+            revoked_at TIMESTAMPTZ,
+            review_note TEXT NOT NULL DEFAULT '',
+            version_lock INTEGER NOT NULL DEFAULT 1,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_maint_req_company_tech_mod_status
+            ON {safe}.maintenance_access_requests (
+                company_id, technician_user_id, module_code, status, created_at DESC
+            );
+
+        CREATE TABLE IF NOT EXISTS {safe}.tenant_messages (
+            id UUID PRIMARY KEY,
+            company_id UUID NOT NULL,
+            room_key VARCHAR(80) NOT NULL DEFAULT 'general',
+            sender_user_id UUID NOT NULL,
+            sender_email VARCHAR(160) NOT NULL,
+            sender_name VARCHAR(120) NOT NULL DEFAULT '',
+            recipient_user_id UUID,
+            body TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_tenant_messages_company_room_created
+            ON {safe}.tenant_messages (company_id, room_key, created_at DESC);
 
         CREATE INDEX IF NOT EXISTS idx_audit_logs_company_branch_created
             ON {safe}.audit_logs (company_id, branch_id, created_at DESC);

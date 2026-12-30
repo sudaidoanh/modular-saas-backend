@@ -13,6 +13,10 @@ def validate_company_role(role: str) -> Role:
         raise ValidationError(f"Unsupported company role '{role}'") from exc
     if parsed == Role.PLATFORM_ADMIN:
         raise ValidationError("Cannot assign platform_admin role via company team management")
+    if parsed == Role.MAINTENANCE_TECH:
+        raise ValidationError(
+            "Temporary maintenance accounts must be provisioned via Trace & Maintain"
+        )
     return parsed
 
 

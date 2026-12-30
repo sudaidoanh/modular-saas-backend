@@ -113,11 +113,15 @@ class AuditApplicationService:
         company_slug: str,
         *,
         limit: int = 30,
+        user_id: str | None = None,
+        role: str | None = None,
     ) -> dict[str, Any]:
         channel = f"tenant:{company_slug.strip().lower()}"
         return {
-            "unread_count": notification_hub.unread_count(channel),
-            "notifications": notification_hub.list_notifications(channel, limit=limit),
+            "unread_count": notification_hub.unread_count(channel, user_id=user_id, role=role),
+            "notifications": notification_hub.list_notifications(
+                channel, limit=limit, user_id=user_id, role=role
+            ),
         }
 
     def mark_tenant_notifications_read(self, company_slug: str) -> dict[str, int]:

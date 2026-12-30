@@ -38,7 +38,12 @@ def serialize_principal(principal: AuthPrincipal) -> dict[str, Any]:
             {}
             if principal.is_platform_admin
             else {
-                slug: {"role": claim.role.value, "branch_id": claim.branch_id}
+                slug: {
+                    "role": claim.role.value,
+                    "branch_id": claim.branch_id,
+                    "is_temp_maintenance": claim.is_temp_maintenance,
+                    "expires_at": claim.expires_at,
+                }
                 for slug, claim in principal.memberships.items()
             }
         ),
@@ -52,6 +57,10 @@ def _parse_company_role(role: str) -> Role:
         raise ValidationError(f"Unsupported company role '{role}'") from exc
     if parsed == Role.PLATFORM_ADMIN:
         raise ValidationError("Cannot assign platform_admin role via company team management")
+    if parsed == Role.MAINTENANCE_TECH:
+        raise ValidationError(
+            "Temporary maintenance accounts must be provisioned via Trace & Maintain"
+        )
     return parsed
 
 
@@ -82,7 +91,11 @@ class SqlAlchemyIdentityRepository:
                 rows = (
                     conn.execute(
                         text(
-                            "SELECT c.slug, m.role, m.branch_id "
+                            "SELECT c.slug, m.role, m.branch_id, m.is_temp_maintenance, "
+                            "m.expires_at, m.revoked_at, "
+                            "(m.revoked_at IS NOT NULL OR "
+                            "(m.expires_at IS NOT NULL AND m.expires_at <= NOW())) "
+                            "AS is_inactive "
                             "FROM public.company_memberships m "
                             "JOIN public.companies c ON c.id = m.company_id "
                             "WHERE m.user_id = :uid"
@@ -92,12 +105,22 @@ class SqlAlchemyIdentityRepository:
                     .mappings()
                     .all()
                 )
+                active_rows = [r for r in rows if not bool(r["is_inactive"])]
+                has_expired_or_revoked_temp = any(
+                    bool(r["is_temp_maintenance"]) and bool(r["is_inactive"]) for r in rows
+                )
+                if not active_rows and has_expired_or_revoked_temp:
+                    raise AuthenticationError(
+                        "Temporary maintenance account has expired or been revoked"
+                    )
                 memberships = {
                     str(r["slug"]): MembershipClaim(
                         role=Role(str(r["role"])),
                         branch_id=str(r["branch_id"]) if r["branch_id"] else None,
+                        is_temp_maintenance=bool(r["is_temp_maintenance"]),
+                        expires_at=r["expires_at"].isoformat() if r["expires_at"] else None,
                     )
-                    for r in rows
+                    for r in active_rows
                 }
 
         principal = AuthPrincipal(
@@ -475,7 +498,8 @@ class SqlAlchemyIdentityRepository:
             existing = (
                 conn.execute(
                     text(
-                        "SELECT m.user_id, u.email, u.full_name, m.role, m.branch_id "
+                        "SELECT m.user_id, u.email, u.full_name, m.role, m.branch_id, "
+                        "m.is_temp_maintenance "
                         "FROM public.company_memberships m "
                         "JOIN public.users u ON u.id = m.user_id "
                         "WHERE m.company_id = :cid AND m.user_id = :uid"
@@ -488,6 +512,13 @@ class SqlAlchemyIdentityRepository:
             if not existing:
                 raise NotFoundError(
                     f"Team member '{target_user_id}' not found in company '{ctx.slug}'"
+                )
+            if (
+                bool(existing["is_temp_maintenance"])
+                or str(existing["role"]) == Role.MAINTENANCE_TECH.value
+            ):
+                raise ValidationError(
+                    "Temporary maintenance accounts must be managed via Trace & Maintain"
                 )
 
             new_role = parsed_role.value if parsed_role is not None else str(existing["role"])
@@ -534,14 +565,32 @@ class SqlAlchemyIdentityRepository:
             raise ValidationError("Cannot revoke your own company membership")
 
         with control_session() as conn:
-            result = conn.execute(
+            existing = (
+                conn.execute(
+                    text(
+                        "SELECT role, is_temp_maintenance FROM public.company_memberships "
+                        "WHERE company_id = :cid AND user_id = :uid"
+                    ),
+                    {"cid": ctx.company_id, "uid": target_user_id},
+                )
+                .mappings()
+                .first()
+            )
+            if not existing:
+                raise NotFoundError(
+                    f"Team member '{target_user_id}' not found in company '{ctx.slug}'"
+                )
+            if (
+                bool(existing["is_temp_maintenance"])
+                or str(existing["role"]) == Role.MAINTENANCE_TECH.value
+            ):
+                raise ValidationError(
+                    "Temporary maintenance accounts must be managed via Trace & Maintain"
+                )
+            conn.execute(
                 text(
                     "DELETE FROM public.company_memberships "
                     "WHERE company_id = :cid AND user_id = :uid"
                 ),
                 {"cid": ctx.company_id, "uid": target_user_id},
             )
-            if result.rowcount == 0:
-                raise NotFoundError(
-                    f"Team member '{target_user_id}' not found in company '{ctx.slug}'"
-                )

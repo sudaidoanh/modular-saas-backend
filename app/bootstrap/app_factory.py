@@ -24,9 +24,12 @@ from app.organization.branches.presentation.router import router as branches_rou
 from app.organization.customer_portal.presentation.router import router as customer_portal_router
 from app.organization.identity.presentation.router import router as identity_router
 from app.organization.isolation.presentation.router import router as isolation_router
+from app.organization.maintenance.presentation.router import router as maintenance_router
+from app.organization.messaging.presentation.router import router as messaging_router
 from app.organization.workspace.presentation.router import router as workspace_router
 from app.platform.presentation.router import router as platform_router
 from app.platform.presentation.ws_router import router as platform_ws_router
+from app.platform.support.presentation.router import router as platform_support_router
 from app.shared_kernel.infrastructure.config import get_settings, validate_production_security
 from app.shared_kernel.infrastructure.realtime.dynamic_outbox_queue import dynamic_outbox_queue
 from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
@@ -214,9 +217,12 @@ def create_app() -> FastAPI:
         audit_router,
         audit_ws_router,
         identity_router,
+        maintenance_router,
+        messaging_router,
         customer_portal_router,
         platform_router,
         platform_ws_router,
+        platform_support_router,
         branches_router,
         workspace_router,
         commerce_router,

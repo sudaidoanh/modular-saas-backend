@@ -33,7 +33,11 @@ class SqlAlchemyPrincipalRepository:
                 rows = (
                     conn.execute(
                         text(
-                            "SELECT c.slug, m.role, m.branch_id "
+                            "SELECT c.slug, m.role, m.branch_id, m.is_temp_maintenance, "
+                            "m.expires_at, m.revoked_at, "
+                            "(m.revoked_at IS NOT NULL OR "
+                            "(m.expires_at IS NOT NULL AND m.expires_at <= NOW())) "
+                            "AS is_inactive "
                             "FROM public.company_memberships m "
                             "JOIN public.companies c ON c.id = m.company_id "
                             "WHERE m.user_id = :uid"
@@ -43,12 +47,20 @@ class SqlAlchemyPrincipalRepository:
                     .mappings()
                     .all()
                 )
+                active_rows = [r for r in rows if not bool(r["is_inactive"])]
+                has_inactive_temp = any(
+                    bool(r["is_temp_maintenance"]) and bool(r["is_inactive"]) for r in rows
+                )
+                if not active_rows and has_inactive_temp:
+                    return None
                 memberships = {
                     str(r["slug"]): MembershipClaim(
                         role=Role(str(r["role"])),
                         branch_id=str(r["branch_id"]) if r["branch_id"] else None,
+                        is_temp_maintenance=bool(r["is_temp_maintenance"]),
+                        expires_at=r["expires_at"].isoformat() if r["expires_at"] else None,
                     )
-                    for r in rows
+                    for r in active_rows
                 }
 
         return AuthPrincipal(

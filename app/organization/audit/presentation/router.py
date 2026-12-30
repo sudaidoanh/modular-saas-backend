@@ -6,8 +6,8 @@ from fastapi import APIRouter, Depends, Query, Response
 
 from app.organization.audit.application.service import AuditApplicationService
 from app.organization.audit.presentation.validators import require_company_wide_outbox_scope
-from app.shared_kernel.domain.constants import MAX_PAGE, MAX_PAGE_SIZE, Permission
-from app.shared_kernel.domain.exceptions import DomainError
+from app.shared_kernel.domain.constants import MAX_PAGE, MAX_PAGE_SIZE, Permission, Role
+from app.shared_kernel.domain.exceptions import AuthorizationError, DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.mail.smtp_mail import SmtpMailAdapter
 from app.shared_kernel.presentation.dependencies import (
@@ -109,14 +109,24 @@ def dispatch_pending_outbox(
 def list_tenant_notifications(
     limit: int = Query(default=30, ge=1, le=50),
     ctx: CompanyContext = Depends(get_company_context),
-    _principal: AuthPrincipal = Depends(require_company_permission(Permission.DASHBOARD_VIEW)),
+    principal: AuthPrincipal = Depends(require_company_permission(Permission.DASHBOARD_VIEW)),
 ) -> dict[str, Any]:
-    return AuditApplicationService().list_tenant_notifications(ctx.slug, limit=limit)
+    role = principal.role_for_company(ctx.slug)
+    return AuditApplicationService().list_tenant_notifications(
+        ctx.slug,
+        limit=limit,
+        user_id=str(principal.user_id),
+        role=role.value if role is not None else None,
+    )
 
 
 @router.post("/api/admin/notifications/read-all")
 def mark_tenant_notifications_read(
     ctx: CompanyContext = Depends(get_company_context),
-    _principal: AuthPrincipal = Depends(require_company_permission(Permission.DASHBOARD_VIEW)),
+    principal: AuthPrincipal = Depends(require_company_permission(Permission.DASHBOARD_VIEW)),
 ) -> dict[str, int]:
+    if principal.role_for_company(ctx.slug) == Role.MAINTENANCE_TECH:
+        raise_http_from_domain(
+            AuthorizationError("Temporary maintenance accounts are strictly read-only")
+        )
     return AuditApplicationService().mark_tenant_notifications_read(ctx.slug)

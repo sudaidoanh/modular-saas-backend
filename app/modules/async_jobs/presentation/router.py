@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, File, Query, Response, UploadFile
 from app.modules.async_jobs.application.service import AsyncJobsApplicationService
 from app.modules.async_jobs.presentation.validators import validate_csv_upload
 from app.shared_kernel.domain.constants import MAX_PAGE, MAX_PAGE_SIZE, ModuleKey, Permission
-from app.shared_kernel.domain.exceptions import DomainError
+from app.shared_kernel.domain.exceptions import AuthorizationError, DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.cloud.factory import CloudServices
 from app.shared_kernel.infrastructure.mail.smtp_mail import SmtpMailAdapter
@@ -53,11 +53,18 @@ def export_orders(
 
 @router.post("/process")
 def process_jobs(
-    _principal: AuthPrincipal = Depends(require_company_permission(Permission.DASHBOARD_VIEW)),
+    principal: AuthPrincipal = Depends(require_company_permission(Permission.DASHBOARD_VIEW)),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ASYNC_JOBS)),
     cloud: CloudServices = Depends(get_cloud_services),
     mail: SmtpMailAdapter = Depends(get_mail_adapter),
 ) -> dict[str, Any]:
+    if not (
+        principal.can(ctx.slug, Permission.JOBS_IMPORT)
+        or principal.can(ctx.slug, Permission.JOBS_EXPORT)
+    ):
+        raise_http_from_domain(
+            AuthorizationError("Forbidden: missing jobs:import or jobs:export permission")
+        )
     return AsyncJobsApplicationService(cloud, mail).process_pending(ctx)
 
 

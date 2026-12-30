@@ -59,6 +59,7 @@ class IsolationApplicationService:
         sub_details = self._companies.get_company_subscription_details(ctx.company_id)
         retention_notices = self._companies.list_retention_notices(ctx.company_id)
         role = principal.role_for_company(ctx.slug)
+        claim = principal.memberships.get(ctx.slug) if not principal.is_platform_admin else None
         return {
             "company": {
                 "id": str(ctx.company_id),
@@ -92,6 +93,8 @@ class IsolationApplicationService:
                 "full_name": principal.full_name,
                 "role": role.value if role else None,
                 "branch_scope_id": principal.branch_scope_for(ctx.slug),
+                "is_temp_maintenance": claim.is_temp_maintenance if claim else False,
+                "expires_at": claim.expires_at if claim else None,
                 "permissions": sorted(p.value for p in permissions_for_role(role)) if role else [],
             },
         }

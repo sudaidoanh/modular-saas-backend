@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import inspect
 import logging
 import threading
 from collections import deque
+from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol
 from uuid import uuid4
@@ -12,10 +16,53 @@ logger = logging.getLogger(__name__)
 
 MAX_CHANNEL_NOTIFICATIONS = 50
 VALID_SEVERITIES = frozenset({"info", "success", "warning", "error"})
+_INTERNAL_NOTIFICATION_KEYS = frozenset({"_target_user_ids", "_exclude_roles"})
 
 
 class WebSocketSender(Protocol):
     async def send_json(self, data: dict[str, Any]) -> None: ...
+
+
+@dataclass(frozen=True)
+class _ConnectionMeta:
+    user_id: str | None = None
+    role: str | None = None
+    expires_at: datetime | None = None
+
+
+def _normalize_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def _is_visible_to(
+    item: dict[str, Any],
+    *,
+    user_id: str | None = None,
+    role: str | None = None,
+) -> bool:
+    target_user_ids: frozenset[str] | None = item.get("_target_user_ids")
+    if target_user_ids is not None and (user_id is None or user_id not in target_user_ids):
+        return False
+    exclude_roles: frozenset[str] | None = item.get("_exclude_roles")
+    return not (exclude_roles is not None and role is not None and role in exclude_roles)
+
+
+def _strip_internal_keys(item: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in item.items() if k not in _INTERNAL_NOTIFICATION_KEYS}
+
+
+async def _safe_close_ws(ws: WebSocketSender, *, code: int, reason: str) -> None:
+    close_fn = getattr(ws, "close", None)
+    if not callable(close_fn):
+        return
+    try:
+        res = close_fn(code=code, reason=reason)
+        if inspect.isawaitable(res):
+            await res
+    except Exception:
+        pass
 
 
 class RealtimeNotificationHub:
@@ -26,33 +73,163 @@ class RealtimeNotificationHub:
         self._lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._buffers: dict[str, deque[dict[str, Any]]] = {}
-        self._connections: dict[str, set[WebSocketSender]] = {}
+        self._connections: dict[str, dict[WebSocketSender, _ConnectionMeta]] = {}
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop | None) -> None:
         with self._lock:
             self._loop = loop
 
-    async def register(self, channel: str, ws: WebSocketSender) -> None:
+    async def register(
+        self,
+        channel: str,
+        ws: WebSocketSender,
+        *,
+        user_id: str | None = None,
+        role: str | None = None,
+        expires_at: datetime | None = None,
+    ) -> None:
+        meta = _ConnectionMeta(
+            user_id=str(user_id) if user_id is not None else None,
+            role=str(role) if role is not None else None,
+            expires_at=_normalize_utc(expires_at),
+        )
         with self._lock:
-            self._connections.setdefault(channel, set()).add(ws)
+            if self._loop is None:
+                with contextlib.suppress(RuntimeError):
+                    self._loop = asyncio.get_running_loop()
+            self._connections.setdefault(channel, {})[ws] = meta
 
     async def unregister(self, channel: str, ws: WebSocketSender) -> None:
         with self._lock:
             conns = self._connections.get(channel)
             if conns is not None:
-                conns.discard(ws)
+                conns.pop(ws, None)
                 if not conns:
                     self._connections.pop(channel, None)
 
-    async def _broadcast(self, channel: str, payload: dict[str, Any]) -> None:
+    def get_connection_expiry(self, channel: str, ws: WebSocketSender) -> datetime | None:
         with self._lock:
-            targets = list(self._connections.get(channel, ()))
+            conns = self._connections.get(channel)
+            if conns is None:
+                return None
+            meta = conns.get(ws)
+            return meta.expires_at if meta is not None else None
 
-        if not targets:
+    def update_user_expiry(self, user_id: str, expires_at: datetime | None) -> int:
+        target_uid = str(user_id)
+        norm_exp = _normalize_utc(expires_at)
+        updated = 0
+        with self._lock:
+            for conns in self._connections.values():
+                for ws, meta in list(conns.items()):
+                    if meta.user_id == target_uid:
+                        conns[ws] = _ConnectionMeta(
+                            user_id=meta.user_id,
+                            role=meta.role,
+                            expires_at=norm_exp,
+                        )
+                        updated += 1
+        return updated
+
+    async def _close_sockets(self, sockets: list[WebSocketSender], code: int, reason: str) -> None:
+        for ws in sockets:
+            await _safe_close_ws(ws, code=code, reason=reason)
+
+    def evict_user(
+        self,
+        user_id: str,
+        code: int = 4401,
+        reason: str = "Session expired or revoked",
+    ) -> int:
+        target_uid = str(user_id)
+        evicted: list[WebSocketSender] = []
+        with self._lock:
+            for channel in list(self._connections.keys()):
+                conns = self._connections[channel]
+                for ws, meta in list(conns.items()):
+                    if meta.user_id == target_uid:
+                        evicted.append(ws)
+                        conns.pop(ws, None)
+                if not conns:
+                    self._connections.pop(channel, None)
+            loop = self._loop
+
+        if evicted and loop is not None and not loop.is_closed():
+            try:
+                try:
+                    running_loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    running_loop = None
+
+                if running_loop is loop:
+                    loop.create_task(self._close_sockets(evicted, code, reason))
+                else:
+                    fut = asyncio.run_coroutine_threadsafe(
+                        self._close_sockets(evicted, code, reason), loop
+                    )
+                    with contextlib.suppress(Exception):
+                        fut.result(timeout=1.0)
+            except RuntimeError:
+                logger.debug(
+                    "Skipping WS eviction close for user_id=%s; event loop closed", target_uid
+                )
+
+        return len(evicted)
+
+    async def _broadcast(self, channel: str, stored_notification: dict[str, Any]) -> None:
+        now = datetime.now(UTC)
+        expired_targets: list[WebSocketSender] = []
+        deliveries: list[tuple[WebSocketSender, dict[str, Any]]] = []
+        public_notification = _strip_internal_keys(stored_notification)
+
+        with self._lock:
+            conns = self._connections.get(channel)
+            if not conns:
+                return
+            buf = self._buffers.get(channel)
+            for ws, meta in list(conns.items()):
+                if meta.expires_at is not None and meta.expires_at <= now:
+                    expired_targets.append(ws)
+                    conns.pop(ws, None)
+                    continue
+                if not _is_visible_to(
+                    stored_notification,
+                    user_id=meta.user_id,
+                    role=meta.role,
+                ):
+                    continue
+                unread = (
+                    sum(
+                        1
+                        for item in buf
+                        if not item["read"]
+                        and _is_visible_to(item, user_id=meta.user_id, role=meta.role)
+                    )
+                    if buf
+                    else 0
+                )
+                deliveries.append(
+                    (
+                        ws,
+                        {
+                            "type": "notification",
+                            "channel": channel,
+                            "unread_count": unread,
+                            "notification": dict(public_notification),
+                        },
+                    )
+                )
+            if not conns:
+                self._connections.pop(channel, None)
+
+        for ws in expired_targets:
+            await _safe_close_ws(ws, code=4401, reason="Session expired or revoked")
+
+        if not deliveries:
             return
 
         dead: list[WebSocketSender] = []
-        for ws in targets:
+        for ws, payload in deliveries:
             try:
                 await ws.send_json(payload)
             except Exception:
@@ -63,7 +240,7 @@ class RealtimeNotificationHub:
                 conns = self._connections.get(channel)
                 if conns is not None:
                     for ws in dead:
-                        conns.discard(ws)
+                        conns.pop(ws, None)
                     if not conns:
                         self._connections.pop(channel, None)
 
@@ -76,6 +253,8 @@ class RealtimeNotificationHub:
         *,
         severity: str = "info",
         metadata: dict[str, Any] | None = None,
+        target_user_ids: Iterable[str] | None = None,
+        exclude_roles: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         norm_severity = severity if severity in VALID_SEVERITIES else "info"
         notification: dict[str, Any] = {
@@ -89,6 +268,10 @@ class RealtimeNotificationHub:
             "read": False,
             "created_at": datetime.now(UTC).isoformat(),
         }
+        if target_user_ids is not None:
+            notification["_target_user_ids"] = frozenset(str(u) for u in target_user_ids)
+        if exclude_roles is not None:
+            notification["_exclude_roles"] = frozenset(str(r) for r in exclude_roles)
 
         with self._lock:
             buf = self._buffers.get(channel)
@@ -96,17 +279,11 @@ class RealtimeNotificationHub:
                 buf = deque(maxlen=self._max_per_channel)
                 self._buffers[channel] = buf
             buf.append(notification)
-            unread = sum(1 for item in buf if not item["read"])
             loop = self._loop
             has_subscribers = bool(self._connections.get(channel))
 
         if has_subscribers and loop is not None and not loop.is_closed():
-            ws_payload: dict[str, Any] = {
-                "type": "notification",
-                "channel": channel,
-                "unread_count": unread,
-                "notification": dict(notification),
-            }
+            stored_copy = dict(notification)
             try:
                 try:
                     running_loop = asyncio.get_running_loop()
@@ -114,13 +291,13 @@ class RealtimeNotificationHub:
                     running_loop = None
 
                 if running_loop is loop:
-                    loop.create_task(self._broadcast(channel, ws_payload))
+                    loop.create_task(self._broadcast(channel, stored_copy))
                 else:
-                    asyncio.run_coroutine_threadsafe(self._broadcast(channel, ws_payload), loop)
+                    asyncio.run_coroutine_threadsafe(self._broadcast(channel, stored_copy), loop)
             except RuntimeError:
                 logger.debug("Skipping WS broadcast for channel=%s; event loop closed", channel)
 
-        return dict(notification)
+        return _strip_internal_keys(notification)
 
     def publish_platform(
         self,
@@ -130,6 +307,8 @@ class RealtimeNotificationHub:
         *,
         severity: str = "info",
         metadata: dict[str, Any] | None = None,
+        target_user_ids: Iterable[str] | None = None,
+        exclude_roles: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         return self.publish(
             "platform",
@@ -138,6 +317,8 @@ class RealtimeNotificationHub:
             message,
             severity=severity,
             metadata=metadata,
+            target_user_ids=target_user_ids,
+            exclude_roles=exclude_roles,
         )
 
     def publish_tenant(
@@ -149,6 +330,8 @@ class RealtimeNotificationHub:
         *,
         severity: str = "info",
         metadata: dict[str, Any] | None = None,
+        target_user_ids: Iterable[str] | None = None,
+        exclude_roles: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         slug = company_slug.strip().lower()
         return self.publish(
@@ -158,16 +341,29 @@ class RealtimeNotificationHub:
             message,
             severity=severity,
             metadata=metadata,
+            target_user_ids=target_user_ids,
+            exclude_roles=exclude_roles,
         )
 
-    def list_notifications(self, channel: str, limit: int = 30) -> list[dict[str, Any]]:
+    def list_notifications(
+        self,
+        channel: str,
+        limit: int = 30,
+        *,
+        user_id: str | None = None,
+        role: str | None = None,
+    ) -> list[dict[str, Any]]:
         safe_limit = max(1, min(int(limit), self._max_per_channel))
         with self._lock:
             buf = self._buffers.get(channel)
             if not buf:
                 return []
-            items = list(reversed(buf))[:safe_limit]
-            return [dict(item) for item in items]
+            visible = [
+                _strip_internal_keys(item)
+                for item in reversed(buf)
+                if _is_visible_to(item, user_id=user_id, role=role)
+            ]
+            return visible[:safe_limit]
 
     def mark_all_read(self, channel: str) -> int:
         with self._lock:
@@ -181,12 +377,22 @@ class RealtimeNotificationHub:
                     marked += 1
             return marked
 
-    def unread_count(self, channel: str) -> int:
+    def unread_count(
+        self,
+        channel: str,
+        *,
+        user_id: str | None = None,
+        role: str | None = None,
+    ) -> int:
         with self._lock:
             buf = self._buffers.get(channel)
             if not buf:
                 return 0
-            return sum(1 for item in buf if not item["read"])
+            return sum(
+                1
+                for item in buf
+                if not item["read"] and _is_visible_to(item, user_id=user_id, role=role)
+            )
 
     def connection_stats(self) -> dict[str, int]:
         with self._lock:

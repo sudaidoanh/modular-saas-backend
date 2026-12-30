@@ -61,6 +61,16 @@ CONTROL_MIGRATIONS: tuple[MigrationStep, ...] = (
         ),
         scope="control",
     ),
+    MigrationStep(
+        version="0006_phase4c_maintenance_temp_accounts",
+        description="Temporary maintenance technician accounts with expiry & revocation tracking",
+        scope="control",
+    ),
+    MigrationStep(
+        version="0007_phase4c_messaging_and_support_kanban",
+        description="Platform internal messaging and cross-realm support ticket Kanban tables",
+        scope="control",
+    ),
 )
 
 COMPANY_MIGRATIONS: tuple[MigrationStep, ...] = (
@@ -94,6 +104,16 @@ COMPANY_MIGRATIONS: tuple[MigrationStep, ...] = (
         description=(
             "Composite filter indexes, localized translations, logo_url & storefront sidebar config"
         ),
+        scope="company",
+    ),
+    MigrationStep(
+        version="0007_phase4c_maintenance_access_requests",
+        description="Maintenance access requests table with FORCE RLS for JIT read-only tracing",
+        scope="company",
+    ),
+    MigrationStep(
+        version="0008_phase4c_tenant_messages",
+        description="Tenant internal messaging table with FORCE RLS",
         scope="company",
     ),
 )
