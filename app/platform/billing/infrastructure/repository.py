@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import json
 from datetime import UTC, date, datetime
 from typing import Any
@@ -30,6 +31,11 @@ def calculate_commission_cents(
 ) -> int:
     """Calculate exact 1% (100 bps) platform fee using banker-safe integer rounding."""
     return round(amount_cents * rate_bps / 10_000)
+
+
+def _format_usd(cents: int) -> str:
+    sign = "-" if cents < 0 else ""
+    return f"{sign}${abs(cents) / 100:,.2f}"
 
 
 class SqlAlchemyBillingRepository:
@@ -279,6 +285,295 @@ class SqlAlchemyBillingRepository:
             )
         return self.get_invoice(invoice_id)
 
+    def mark_overdue_invoices(self, as_of_date: date | None = None) -> list[dict[str, Any]]:
+        cutoff = as_of_date or datetime.now(UTC).date()
+        with control_session() as conn:
+            rows = (
+                conn.execute(
+                    text(
+                        "UPDATE public.monthly_commission_invoices "
+                        "SET status = 'overdue' "
+                        "WHERE status = 'issued' AND due_date < :cutoff "
+                        "RETURNING *"
+                    ),
+                    {"cutoff": cutoff},
+                )
+                .mappings()
+                .all()
+            )
+        return [self._serialize_invoice(dict(r)) for r in rows]
+
+    def render_printable_invoice_html(
+        self, invoice: dict[str, Any], company_name: str, company_slug: str
+    ) -> str:
+        safe_company_name = html.escape(str(company_name), quote=True)
+        safe_company_slug = html.escape(str(company_slug), quote=True)
+        safe_invoice_number = html.escape(str(invoice["invoice_number"]), quote=True)
+        safe_billing_month = html.escape(str(invoice["billing_month"]), quote=True)
+        safe_due_date = html.escape(str(invoice["due_date"]), quote=True)
+        raw_status = str(invoice["status"])
+        safe_status_upper = html.escape(raw_status.upper(), quote=True)
+        paid_at_val = invoice.get("paid_at")
+        safe_paid_at = html.escape(str(paid_at_val), quote=True) if paid_at_val else None
+
+        status_lower = raw_status.lower()
+        if status_lower == "paid":
+            badge_class = "badge-paid"
+        elif status_lower == "overdue":
+            badge_class = "badge-overdue"
+        else:
+            badge_class = "badge-issued"
+
+        gross_cents = int(invoice["gross_sales_cents"])
+        refunds_cents = int(invoice["refunds_cents"])
+        net_cents = int(invoice["net_sales_cents"])
+        rate_bps = int(invoice.get("commission_rate_bps", PLATFORM_COMMISSION_RATE_BPS))
+        rate_pct = rate_bps / 100
+        commission_due_cents = int(invoice["commission_due_cents"])
+
+        breakdown = invoice.get("branch_breakdown") or []
+        branch_rows_html: list[str] = []
+        for entry in breakdown:
+            b_name = html.escape(str(entry.get("branch_name", "Branch")), quote=True)
+            b_net = _format_usd(int(entry.get("net_sales_cents", 0)))
+            b_comm = _format_usd(int(entry.get("commission_cents", 0)))
+            branch_rows_html.append(
+                "<tr>"
+                f"<td>{b_name}</td>"
+                f'<td class="num">{b_net}</td>'
+                f'<td class="num">{b_comm}</td>'
+                "</tr>"
+            )
+        if not branch_rows_html:
+            branch_rows_html.append(
+                '<tr><td colspan="3" class="muted">'
+                "No branch sales activity recorded for this billing period."
+                "</td></tr>"
+            )
+        branch_table_body = "\n".join(branch_rows_html)
+        paid_meta_html = (
+            f"<div><strong>Paid At:</strong> {safe_paid_at}</div>" if safe_paid_at else ""
+        )
+
+        return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Invoice {safe_invoice_number} — {safe_company_name}</title>
+  <style>
+    @page {{
+      size: A4;
+      margin: 18mm;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+      color: #0f172a;
+      background: #f8fafc;
+      margin: 0;
+      padding: 24px;
+      line-height: 1.5;
+    }}
+    .sheet {{
+      max-width: 210mm;
+      margin: 0 auto;
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 36px 40px;
+      box-shadow: 0 4px 16px rgba(15, 23, 42, 0.06);
+    }}
+    .header {{
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      border-bottom: 2px solid #0f172a;
+      padding-bottom: 20px;
+      margin-bottom: 24px;
+    }}
+    .brand h1 {{
+      margin: 0 0 4px 0;
+      font-size: 22px;
+      letter-spacing: -0.02em;
+    }}
+    .brand p {{
+      margin: 0;
+      color: #475569;
+      font-size: 13px;
+    }}
+    .invoice-meta {{
+      text-align: right;
+      font-size: 13px;
+    }}
+    .invoice-number {{
+      font-size: 18px;
+      font-weight: 700;
+      margin-bottom: 6px;
+    }}
+    .badge {{
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      margin-top: 6px;
+    }}
+    .badge-paid {{ background: #dcfce7; color: #166534; border: 1px solid #86efac; }}
+    .badge-issued {{ background: #dbeafe; color: #1e40af; border: 1px solid #93c5fd; }}
+    .badge-overdue {{ background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; }}
+    .parties {{
+      display: flex;
+      justify-content: space-between;
+      gap: 24px;
+      margin-bottom: 28px;
+      font-size: 14px;
+    }}
+    .party h2 {{
+      margin: 0 0 6px 0;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: #64748b;
+    }}
+    table {{
+      width: 100%;
+      border-collapse: collapse;
+      margin-bottom: 24px;
+      font-size: 14px;
+    }}
+    th, td {{
+      padding: 10px 12px;
+      border-bottom: 1px solid #e2e8f0;
+      text-align: left;
+    }}
+    th {{
+      background: #f8fafc;
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: #475569;
+    }}
+    .num {{ text-align: right; font-variant-numeric: tabular-nums; }}
+    .total-row td {{
+      font-weight: 700;
+      font-size: 15px;
+      border-top: 2px solid #0f172a;
+      border-bottom: 2px solid #0f172a;
+      background: #f8fafc;
+    }}
+    .section-title {{
+      font-size: 13px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: #475569;
+      margin: 24px 0 8px 0;
+    }}
+    .muted {{ color: #64748b; font-style: italic; }}
+    .footer {{
+      margin-top: 28px;
+      padding-top: 16px;
+      border-top: 1px solid #e2e8f0;
+      font-size: 12px;
+      color: #64748b;
+      display: flex;
+      justify-content: space-between;
+    }}
+    @media print {{
+      body {{
+        background: #ffffff;
+        padding: 0;
+      }}
+      .sheet {{
+        max-width: none;
+        border: none;
+        border-radius: 0;
+        box-shadow: none;
+        padding: 0;
+      }}
+    }}
+  </style>
+</head>
+<body>
+  <main class="sheet">
+    <header class="header">
+      <div class="brand">
+        <h1>Platform Billing Statement</h1>
+        <p>Monthly {rate_pct:.2f}% GMV Commission Invoice</p>
+      </div>
+      <div class="invoice-meta">
+        <div class="invoice-number">{safe_invoice_number}</div>
+        <div><strong>Billing Month:</strong> {safe_billing_month}</div>
+        <div><strong>Due Date:</strong> {safe_due_date}</div>
+        {paid_meta_html}
+        <span class="badge {badge_class}">{safe_status_upper}</span>
+      </div>
+    </header>
+
+    <section class="parties">
+      <div class="party">
+        <h2>Billed To</h2>
+        <div><strong>{safe_company_name}</strong></div>
+        <div>Company Slug: <code>{safe_company_slug}</code></div>
+      </div>
+      <div class="party" style="text-align: right;">
+        <h2>Issuer</h2>
+        <div><strong>Modular SaaS Platform</strong></div>
+        <div>1% Net GMV Settlement Program</div>
+      </div>
+    </section>
+
+    <h3 class="section-title">Commission Summary</h3>
+    <table>
+      <thead>
+        <tr>
+          <th>Description</th>
+          <th class="num">Amount (USD)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Gross Sales ({safe_billing_month})</td>
+          <td class="num">{_format_usd(gross_cents)}</td>
+        </tr>
+        <tr>
+          <td>Less: Refunds &amp; Reversals</td>
+          <td class="num">-{_format_usd(refunds_cents)}</td>
+        </tr>
+        <tr>
+          <td><strong>Net Commissionable Sales</strong></td>
+          <td class="num"><strong>{_format_usd(net_cents)}</strong></td>
+        </tr>
+        <tr class="total-row">
+          <td>Platform Commission Due ({rate_pct:.2f}% / {rate_bps} bps)</td>
+          <td class="num">{_format_usd(commission_due_cents)}</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h3 class="section-title">Branch Breakdown</h3>
+    <table>
+      <thead>
+        <tr>
+          <th>Branch</th>
+          <th class="num">Net Sales (USD)</th>
+          <th class="num">Commission (USD)</th>
+        </tr>
+      </thead>
+      <tbody>
+        {branch_table_body}
+      </tbody>
+    </table>
+
+    <footer class="footer">
+      <span>Invoice {safe_invoice_number}</span>
+      <span>Settlement due on the 1st of the following month ({safe_due_date})</span>
+    </footer>
+  </main>
+</body>
+</html>"""
+
     def platform_revenue_summary(self) -> dict[str, Any]:
         with control_session() as conn:
             sub_mrr = int(
@@ -302,7 +597,8 @@ class SqlAlchemyBillingRepository:
                 conn.execute(
                     text(
                         "SELECT COALESCE(SUM(commission_due_cents), 0) "
-                        "FROM public.monthly_commission_invoices WHERE status = 'issued'"
+                        "FROM public.monthly_commission_invoices "
+                        "WHERE status IN ('issued', 'overdue')"
                     )
                 ).scalar_one()
             )

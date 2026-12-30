@@ -112,7 +112,9 @@ def admin_dashboard(
             "current_billing_month": billing["current_billing_month"],
             "next_settlement_date": billing["next_settlement_date"],
             "estimated_1pct_fee_cents": billing["current_month_estimated_fee_cents"],
-            "unpaid_invoices": sum(1 for i in billing["invoices"] if i["status"] != "paid"),
+            "unpaid_invoices": sum(
+                1 for i in billing["invoices"] if i["status"] in ("issued", "overdue")
+            ),
         },
         "cloud": {"provider": cloud.provider, "secret_metadata": _safe_secret_info(cloud)},
         "ui_config": SqlAlchemyWorkspaceRepository().get_config(ctx),

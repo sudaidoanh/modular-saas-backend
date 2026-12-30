@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Request
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from app.platform.billing.application.monthly_close_cli import close_month_for_all_companies
@@ -13,7 +15,7 @@ from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRe
 from app.platform.payments.application.use_cases import UnifiedPaymentWebhookUseCase
 from app.platform.plans.infrastructure.repository import SqlAlchemyPlanRepository
 from app.shared_kernel.domain.constants import Permission, PlanCode
-from app.shared_kernel.domain.exceptions import DomainError
+from app.shared_kernel.domain.exceptions import DomainError, NotFoundError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.cloud.factory import CloudServices
 from app.shared_kernel.infrastructure.config import get_settings
@@ -44,6 +46,10 @@ class ProvisionCompanyRequest(BaseModel):
 
 class MonthlyCloseRequest(BaseModel):
     billing_month: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}$")
+
+
+class MarkOverdueRequest(BaseModel):
+    as_of_date: date | None = None
 
 
 class CompanyStatusUpdateRequest(BaseModel):
@@ -152,6 +158,16 @@ def trigger_platform_monthly_close(
     return {"issued_count": len(invoices), "invoices": invoices}
 
 
+@router.post("/api/platform/billing/mark-overdue")
+def mark_overdue_billing_invoices(
+    body: MarkOverdueRequest | None = None,
+    _admin: AuthPrincipal = Depends(require_platform_admin),
+) -> dict[str, Any]:
+    as_of = body.as_of_date if body else None
+    rows = SqlAlchemyBillingRepository().mark_overdue_invoices(as_of)
+    return {"overdue_count": len(rows), "invoices": rows}
+
+
 @router.get("/api/admin/billing")
 def company_billing_overview(
     ctx: CompanyContext = Depends(get_company_context),
@@ -209,6 +225,22 @@ def simulate_unified_payment(
         result = use_case.execute(ctx, raw, sig)
         result["hmac_signature_preview"] = f"{sig[:16]}...{sig[-8:]}"
         return result
+    except DomainError as exc:
+        raise_http_from_domain(exc)
+
+
+@router.get("/api/admin/billing/invoices/{invoice_id}/printable", response_class=HTMLResponse)
+def company_printable_commission_invoice(
+    invoice_id: UUID,
+    ctx: CompanyContext = Depends(get_company_context),
+    _principal: AuthPrincipal = Depends(require_company_permission(Permission.COMPANY_BILLING)),
+) -> HTMLResponse:
+    repo = SqlAlchemyBillingRepository()
+    try:
+        inv = repo.get_invoice(invoice_id)
+        if inv["company_id"] != str(ctx.company_id):
+            raise NotFoundError("Monthly commission invoice not found")
+        return HTMLResponse(content=repo.render_printable_invoice_html(inv, ctx.name, ctx.slug))
     except DomainError as exc:
         raise_http_from_domain(exc)
 
