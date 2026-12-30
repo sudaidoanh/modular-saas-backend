@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/sudaidoanh/modular-saas-backend/compare/v0.4.0...v0.5.0) (2026-12-30)
+
+
+### Features
+
+* multi-branch inventory & transfers, public SEO APIs, search/pagination & OTP customer portal ([#6](https://github.com/sudaidoanh/modular-saas-backend/issues/6)) ([4a8bdb4](https://github.com/sudaidoanh/modular-saas-backend/commit/4a8bdb44639be7c0040f433b1090a3b095883207))
+
 ## [0.4.0](https://github.com/sudaidoanh/modular-saas-backend/compare/v0.3.0...v0.4.0) (2026-12-30)
 
 
