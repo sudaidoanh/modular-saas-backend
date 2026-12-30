@@ -192,6 +192,13 @@ def test_platform_plan_update_and_restore(client: TestClient) -> None:
     )
     assert bad_desc.status_code == 422
 
+    bad_discount = client.patch(
+        "/api/platform/plans/starter",
+        headers=platform_headers,
+        json={"module_discount_pct": 95},
+    )
+    assert bad_discount.status_code == 422
+
     try:
         updated_desc = "Updated Starter plan for multi-branch pilots."
         resp = client.patch(
@@ -199,6 +206,7 @@ def test_platform_plan_update_and_restore(client: TestClient) -> None:
             headers=platform_headers,
             json={
                 "max_branches": 5,
+                "module_discount_pct": 10,
                 "description": updated_desc,
             },
         )
@@ -206,6 +214,7 @@ def test_platform_plan_update_and_restore(client: TestClient) -> None:
         updated = resp.json()
         assert updated["code"] == "starter"
         assert updated["max_branches"] == 5
+        assert updated["module_discount_pct"] == 10
         assert updated["description"] == updated_desc
         assert updated["monthly_price_cents"] == original["monthly_price_cents"]
 
@@ -213,6 +222,7 @@ def test_platform_plan_update_and_restore(client: TestClient) -> None:
         fetched = plan_repo.get_plan("starter")
         assert fetched is not None
         assert fetched["max_branches"] == 5
+        assert fetched["module_discount_pct"] == 10
         assert fetched["description"] == updated_desc
 
         # Also update monthly_price_cents
@@ -229,6 +239,7 @@ def test_platform_plan_update_and_restore(client: TestClient) -> None:
             {
                 "monthly_price_cents": original["monthly_price_cents"],
                 "max_branches": original["max_branches"],
+                "module_discount_pct": original["module_discount_pct"],
                 "description": original["description"],
             },
         )

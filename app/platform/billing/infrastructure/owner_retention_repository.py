@@ -1,0 +1,326 @@
+from __future__ import annotations
+
+import json
+import logging
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import text
+
+from app.shared_kernel.domain.constants import DB_OWNER_ROLE, ModuleKey
+from app.shared_kernel.domain.ports import MailPort
+from app.shared_kernel.domain.rules import RETENTION_WARNING_DAYS, days_remaining_until
+from app.shared_kernel.infrastructure.db.company_ddl import (
+    MODULE_PROVISION_ORDER,
+    drop_company_module_tables,
+    drop_company_schema,
+)
+from app.shared_kernel.infrastructure.db.session import owner_transaction
+
+logger = logging.getLogger(__name__)
+
+_PURGE_ORDER_RANK: dict[str, int] = {
+    mk.value: idx for idx, mk in enumerate(reversed(MODULE_PROVISION_ORDER))
+}
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def _safe_send_email(
+    mail: MailPort | None,
+    *,
+    to_email: str,
+    subject: str,
+    body_text: str,
+) -> dict[str, Any] | None:
+    if mail is None:
+        return None
+    try:
+        return mail.send_email(to_email=to_email, subject=subject, body_text=body_text)
+    except Exception as exc:
+        logger.warning("Failed to send retention notification email to %s", to_email, exc_info=True)
+        return {"delivered": False, "to": to_email, "subject": subject, "error": str(exc)}
+
+
+class SqlAlchemyOwnerRetentionRepository:
+    """DB-owner (msb_owner) retention warning mailer and expired table/schema purge worker."""
+
+    def run_retention_sweep(
+        self,
+        as_of: datetime | None = None,
+        mail: MailPort | None = None,
+    ) -> dict[str, Any]:
+        ref = _ensure_utc(as_of) if as_of is not None else datetime.now(UTC)
+        warning_cutoff = ref + timedelta(days=RETENTION_WARNING_DAYS)
+
+        warnings_sent: list[dict[str, Any]] = []
+        modules_purged: list[dict[str, Any]] = []
+        companies_purged: list[dict[str, Any]] = []
+
+        with owner_transaction() as conn:
+            # 1a. 7-day warning emails for modules pending deletion
+            warn_mod_rows = (
+                conn.execute(
+                    text(
+                        "SELECT cms.id, cms.company_id, cms.module_code, cms.purge_after, "
+                        "c.slug, c.name AS company_name, c.owner_email, mc.name AS module_name "
+                        "FROM public.company_module_subscriptions cms "
+                        "JOIN public.companies c ON c.id = cms.company_id "
+                        "JOIN public.module_catalog mc ON mc.code = cms.module_code "
+                        "WHERE cms.status = 'pending_deletion' "
+                        "AND cms.warning_email_sent_at IS NULL "
+                        "AND cms.purge_after IS NOT NULL "
+                        "AND cms.purge_after > :ref_t "
+                        "AND cms.purge_after <= :warn_t "
+                        "ORDER BY cms.purge_after ASC"
+                    ),
+                    {"ref_t": ref, "warn_t": warning_cutoff},
+                )
+                .mappings()
+                .all()
+            )
+            for row in warn_mod_rows:
+                days_left = days_remaining_until(row["purge_after"], ref)
+                subject = (
+                    f"[Action Required] {row['company_name']}: Module '{row['module_name']}' "
+                    f"data will be permanently purged in {days_left} day(s)"
+                )
+                body_text = (
+                    f"Your cancelled module '{row['module_name']}' ({row['module_code']}) for "
+                    f"{row['company_name']} ({row['slug']}) is scheduled for permanent data purge "
+                    f"on {row['purge_after'].isoformat()} ({days_left} day(s) remaining).\n"
+                    "Restore the module from Admin -> Subscription & Billing before that date "
+                    "to keep all existing tables and records intact.\n"
+                )
+                _safe_send_email(
+                    mail,
+                    to_email=str(row["owner_email"]),
+                    subject=subject,
+                    body_text=body_text,
+                )
+                conn.execute(
+                    text(
+                        "UPDATE public.company_module_subscriptions "
+                        "SET warning_email_sent_at = :sent_at WHERE id = :id"
+                    ),
+                    {"sent_at": ref, "id": row["id"]},
+                )
+                warnings_sent.append(
+                    {
+                        "scope": "module",
+                        "company_slug": str(row["slug"]),
+                        "target_code": str(row["module_code"]),
+                        "owner_email": str(row["owner_email"]),
+                        "days_remaining": days_left,
+                        "purge_after": row["purge_after"].isoformat(),
+                    }
+                )
+
+            # 1b. 7-day warning emails for plans pending deletion
+            warn_plan_rows = (
+                conn.execute(
+                    text(
+                        "SELECT s.id, s.company_id, s.plan_code, s.purge_after, "
+                        "c.slug, c.name AS company_name, c.owner_email, p.name AS plan_name "
+                        "FROM public.company_subscriptions s "
+                        "JOIN public.companies c ON c.id = s.company_id "
+                        "JOIN public.plans p ON p.code = s.plan_code "
+                        "WHERE s.status = 'pending_deletion' "
+                        "AND s.warning_email_sent_at IS NULL "
+                        "AND s.purge_after IS NOT NULL "
+                        "AND s.purge_after > :ref_t "
+                        "AND s.purge_after <= :warn_t "
+                        "ORDER BY s.purge_after ASC"
+                    ),
+                    {"ref_t": ref, "warn_t": warning_cutoff},
+                )
+                .mappings()
+                .all()
+            )
+            for row in warn_plan_rows:
+                days_left = days_remaining_until(row["purge_after"], ref)
+                subject = (
+                    f"[Action Required] Workspace '{row['company_name']}' ({row['plan_name']}) "
+                    f"will be permanently purged in {days_left} day(s)"
+                )
+                body_text = (
+                    f"Your cancelled subscription plan '{row['plan_name']}' for "
+                    f"{row['company_name']} ({row['slug']}) is scheduled for permanent schema "
+                    f"purge on {row['purge_after'].isoformat()} ({days_left} day(s) remaining).\n"
+                    "Restore your plan from Admin -> Subscription & Billing before that date.\n"
+                )
+                _safe_send_email(
+                    mail,
+                    to_email=str(row["owner_email"]),
+                    subject=subject,
+                    body_text=body_text,
+                )
+                conn.execute(
+                    text(
+                        "UPDATE public.company_subscriptions "
+                        "SET warning_email_sent_at = :sent_at WHERE id = :id"
+                    ),
+                    {"sent_at": ref, "id": row["id"]},
+                )
+                warnings_sent.append(
+                    {
+                        "scope": "plan",
+                        "company_slug": str(row["slug"]),
+                        "target_code": str(row["plan_code"]),
+                        "owner_email": str(row["owner_email"]),
+                        "days_remaining": days_left,
+                        "purge_after": row["purge_after"].isoformat(),
+                    }
+                )
+
+            # 2. Purge expired modules (dependent modules dropped first)
+            expired_mod_rows = (
+                conn.execute(
+                    text(
+                        "SELECT cms.id, cms.company_id, cms.module_code, "
+                        "c.slug, c.name AS company_name, c.schema_name, c.owner_email, "
+                        "mc.name AS module_name "
+                        "FROM public.company_module_subscriptions cms "
+                        "JOIN public.companies c ON c.id = cms.company_id "
+                        "JOIN public.module_catalog mc ON mc.code = cms.module_code "
+                        "WHERE cms.status = 'pending_deletion' "
+                        "AND cms.purge_after IS NOT NULL "
+                        "AND cms.purge_after <= :ref_t"
+                    ),
+                    {"ref_t": ref},
+                )
+                .mappings()
+                .all()
+            )
+            sorted_expired_mods = sorted(
+                expired_mod_rows,
+                key=lambda r: _PURGE_ORDER_RANK.get(str(r["module_code"]), 99),
+            )
+            for row in sorted_expired_mods:
+                mcode = str(row["module_code"])
+                schema_name = str(row["schema_name"])
+                company_id = UUID(str(row["company_id"]))
+                dropped = drop_company_module_tables(conn, schema_name, ModuleKey(mcode))
+                conn.execute(
+                    text(
+                        "UPDATE public.company_module_subscriptions "
+                        "SET status = 'purged', version_lock = version_lock + 1 "
+                        "WHERE id = :id"
+                    ),
+                    {"id": row["id"]},
+                )
+                active_codes = [
+                    str(c)
+                    for c in conn.execute(
+                        text(
+                            "SELECT module_code FROM public.company_module_subscriptions "
+                            "WHERE company_id = :cid AND status = 'active' "
+                            "ORDER BY module_code ASC"
+                        ),
+                        {"cid": company_id},
+                    )
+                    .scalars()
+                    .all()
+                ]
+                conn.execute(
+                    text(
+                        "UPDATE public.company_subscriptions "
+                        "SET enabled_modules = CAST(:mods AS jsonb), updated_at = NOW() "
+                        "WHERE company_id = :cid"
+                    ),
+                    {"mods": json.dumps(active_codes), "cid": company_id},
+                )
+                _safe_send_email(
+                    mail,
+                    to_email=str(row["owner_email"]),
+                    subject=f"[Retention Complete] Module '{row['module_name']}' data purged",
+                    body_text=(
+                        f"Retention period expired for module '{row['module_name']}' ({mcode}) "
+                        f"on {row['company_name']} ({row['slug']}). "
+                        f"Dropped tables: {', '.join(dropped)}.\n"
+                    ),
+                )
+                modules_purged.append(
+                    {
+                        "company_slug": str(row["slug"]),
+                        "module_code": mcode,
+                        "dropped_tables": dropped,
+                        "executed_by_role": DB_OWNER_ROLE,
+                    }
+                )
+
+            # 3. Purge expired company plans (drop entire tenant schema)
+            expired_plan_rows = (
+                conn.execute(
+                    text(
+                        "SELECT s.id, s.company_id, s.plan_code, "
+                        "c.slug, c.name AS company_name, c.schema_name, c.owner_email "
+                        "FROM public.company_subscriptions s "
+                        "JOIN public.companies c ON c.id = s.company_id "
+                        "WHERE s.status = 'pending_deletion' "
+                        "AND s.purge_after IS NOT NULL "
+                        "AND s.purge_after <= :ref_t"
+                    ),
+                    {"ref_t": ref},
+                )
+                .mappings()
+                .all()
+            )
+            for row in expired_plan_rows:
+                company_id = UUID(str(row["company_id"]))
+                schema_name = str(row["schema_name"])
+                drop_company_schema(conn, schema_name)
+                conn.execute(
+                    text(
+                        "UPDATE public.company_subscriptions "
+                        "SET status = 'purged', enabled_modules = '[]'::jsonb, updated_at = NOW() "
+                        "WHERE id = :id"
+                    ),
+                    {"id": row["id"]},
+                )
+                conn.execute(
+                    text(
+                        "UPDATE public.company_module_subscriptions "
+                        "SET status = 'purged', version_lock = version_lock + 1 "
+                        "WHERE company_id = :cid AND status <> 'purged'"
+                    ),
+                    {"cid": company_id},
+                )
+                conn.execute(
+                    text(
+                        "UPDATE public.companies "
+                        "SET status = 'purged', version_lock = version_lock + 1 "
+                        "WHERE id = :cid"
+                    ),
+                    {"cid": company_id},
+                )
+                _safe_send_email(
+                    mail,
+                    to_email=str(row["owner_email"]),
+                    subject=f"[Retention Complete] Workspace '{row['company_name']}' purged",
+                    body_text=(
+                        f"Retention period expired for workspace '{row['company_name']}' "
+                        f"({row['slug']}). Isolated schema '{schema_name}' has been dropped.\n"
+                    ),
+                )
+                companies_purged.append(
+                    {
+                        "company_slug": str(row["slug"]),
+                        "schema_name": schema_name,
+                        "executed_by_role": DB_OWNER_ROLE,
+                    }
+                )
+
+        return {
+            "as_of": ref.isoformat(),
+            "executed_by_role": DB_OWNER_ROLE,
+            "warnings_sent_count": len(warnings_sent),
+            "warnings_sent": warnings_sent,
+            "modules_purged_count": len(modules_purged),
+            "modules_purged": modules_purged,
+            "companies_purged_count": len(companies_purged),
+            "companies_purged": companies_purged,
+        }

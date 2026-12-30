@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -15,6 +15,15 @@ from app.shared_kernel.domain.constants import (
     ModuleKey,
     Permission,
     Role,
+)
+from app.shared_kernel.domain.rules import (
+    DEFAULT_FREE_MODULES,
+    DEFAULT_RETENTION_DAYS,
+    MODULE_DEPENDENCIES,
+    RETENTION_WARNING_DAYS,
+    add_calendar_months,
+    calculate_discounted_module_price,
+    days_remaining_until,
 )
 from app.shared_kernel.domain.value_objects import (
     AuthPrincipal,
@@ -70,3 +79,46 @@ def test_company_schema_rbac_and_commission_math() -> None:
     assert calculate_commission_cents(9999) == 100
     assert first_day_of_next_month("2026-12") == date(2027, 1, 1)
     assert first_day_of_next_month("2026-04") == date(2026, 5, 1)
+
+
+def test_modular_pricing_retention_and_calendar_month_rules() -> None:
+    assert ModuleKey.BLOG in DEFAULT_FREE_MODULES
+    assert len(DEFAULT_FREE_MODULES) == 1
+    assert MODULE_DEPENDENCIES[ModuleKey.INVENTORY] == (ModuleKey.COMMERCE,)
+    assert DEFAULT_RETENTION_DAYS == 30
+    assert RETENTION_WARNING_DAYS == 7
+
+    # Discounted module pricing: 0%, 15%, 30%
+    assert calculate_discounted_module_price(4900, 0) == 4900
+    assert calculate_discounted_module_price(4900, 15) == 4165
+    assert calculate_discounted_module_price(4900, 30) == 3430
+    assert calculate_discounted_module_price(0, 30) == 0
+
+    with pytest.raises(ValueError):
+        calculate_discounted_module_price(-1, 10)
+    with pytest.raises(ValueError):
+        calculate_discounted_module_price(1000, -5)
+    with pytest.raises(ValueError):
+        calculate_discounted_module_price(1000, 91)
+
+    # Calendar month clamping: Jan 31 -> Feb 28 -> Mar 31 (and leap year Feb 29)
+    jan_31 = datetime(2026, 1, 31, 14, 30, tzinfo=UTC)
+    feb_28 = add_calendar_months(jan_31, 1, anchor_day=31)
+    assert feb_28 == datetime(2026, 2, 28, 14, 30, tzinfo=UTC)
+    mar_31 = add_calendar_months(feb_28, 1, anchor_day=31)
+    assert mar_31 == datetime(2026, 3, 31, 14, 30, tzinfo=UTC)
+    back_jan_31 = add_calendar_months(feb_28, -1, anchor_day=31)
+    assert back_jan_31 == jan_31
+
+    leap_jan_31 = datetime(2024, 1, 31, 9, 0, tzinfo=UTC)
+    assert add_calendar_months(leap_jan_31, 1, anchor_day=31) == datetime(
+        2024, 2, 29, 9, 0, tzinfo=UTC
+    )
+
+    # Days remaining ceiling & floor at 0
+    now = datetime(2026, 5, 1, 12, 0, tzinfo=UTC)
+    assert days_remaining_until(now + timedelta(days=7), now) == 7
+    assert days_remaining_until(now + timedelta(days=6, hours=1), now) == 7
+    assert days_remaining_until(now + timedelta(hours=1), now) == 1
+    assert days_remaining_until(now, now) == 0
+    assert days_remaining_until(now - timedelta(days=2), now) == 0

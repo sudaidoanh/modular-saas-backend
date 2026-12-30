@@ -1,9 +1,63 @@
 from __future__ import annotations
 
+import calendar
 import json
+import math
+from datetime import UTC, datetime
 from typing import Any
 
+from app.shared_kernel.domain.constants import ModuleKey
+
 SUPPORTED_LOCALES: tuple[str, str] = ("en", "vi")
+
+DEFAULT_FREE_MODULES: frozenset[ModuleKey] = frozenset({ModuleKey.BLOG})
+MODULE_DEPENDENCIES: dict[ModuleKey, tuple[ModuleKey, ...]] = {
+    ModuleKey.INVENTORY: (ModuleKey.COMMERCE,),
+}
+DEFAULT_RETENTION_DAYS = 30
+RETENTION_WARNING_DAYS = 7
+
+
+def calculate_discounted_module_price(base_price_cents: int, discount_pct: int) -> int:
+    """Apply plan module discount percentage (0..90%) to a module's monthly base price."""
+    if isinstance(base_price_cents, bool) or not isinstance(base_price_cents, int):
+        raise ValueError("base_price_cents must be an integer >= 0")
+    if base_price_cents < 0:
+        raise ValueError("base_price_cents must be >= 0")
+    if isinstance(discount_pct, bool) or not isinstance(discount_pct, int):
+        raise ValueError("discount_pct must be an integer between 0 and 90")
+    if discount_pct < 0 or discount_pct > 90:
+        raise ValueError("discount_pct must be between 0 and 90")
+    return round(base_price_cents * (100 - discount_pct) / 100)
+
+
+def add_calendar_months(
+    dt: datetime,
+    months: int = 1,
+    anchor_day: int | None = None,
+) -> datetime:
+    """Add calendar months safely, clamping month-end days (e.g. Jan 31 -> Feb 28/29 -> Mar 31)."""
+    month_index = (dt.year * 12 + (dt.month - 1)) + months
+    target_year, target_month_zero = divmod(month_index, 12)
+    target_month = target_month_zero + 1
+    last_day = calendar.monthrange(target_year, target_month)[1]
+    desired_day = anchor_day if anchor_day is not None else dt.day
+    clamped_day = min(max(1, desired_day), last_day)
+    return dt.replace(year=target_year, month=target_month, day=clamped_day)
+
+
+def days_remaining_until(target: datetime, now: datetime | None = None) -> int:
+    """Return whole days remaining until target (ceiling, floored at 0)."""
+    ref = now if now is not None else datetime.now(UTC)
+    if target.tzinfo is None and ref.tzinfo is not None:
+        target = target.replace(tzinfo=UTC)
+    elif target.tzinfo is not None and ref.tzinfo is None:
+        ref = ref.replace(tzinfo=UTC)
+    delta_seconds = (target - ref).total_seconds()
+    if delta_seconds <= 0:
+        return 0
+    return max(0, math.ceil(delta_seconds / 86400))
+
 
 WORKSPACE_TRANSLATION_FIELDS: frozenset[str] = frozenset(
     {"brand_name", "tagline", "seo_title", "seo_description", "seo_keywords"}

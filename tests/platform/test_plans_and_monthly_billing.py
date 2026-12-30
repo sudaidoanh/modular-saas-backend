@@ -138,20 +138,48 @@ def test_monthly_1pct_commission_with_refund_reversal_and_owner_settlement(
 
 
 def test_subscription_module_entitlement_gate_and_upgrade(client: TestClient) -> None:
-    # Reset volt-labs to Growth plan so test is repeatable across runs
+    # Reset volt-labs to Growth plan without HRM so test is repeatable across runs
     repo = SqlAlchemyCompanyRepository()
     volt = repo.get_active_company_by_slug("volt-labs")
     repo.switch_subscription_plan(volt.company_id, "growth")
+    with control_session() as conn:
+        conn.execute(
+            text(
+                "DELETE FROM public.company_module_subscriptions "
+                "WHERE company_id = :cid AND module_code = 'hrm'"
+            ),
+            {"cid": volt.company_id},
+        )
+        active_mods = [
+            str(r)
+            for r in conn.execute(
+                text(
+                    "SELECT module_code FROM public.company_module_subscriptions "
+                    "WHERE company_id = :cid AND status = 'active' ORDER BY module_code"
+                ),
+                {"cid": volt.company_id},
+            )
+            .scalars()
+            .all()
+        ]
+        conn.execute(
+            text(
+                "UPDATE public.company_subscriptions "
+                "SET enabled_modules = CAST(:mods AS jsonb) WHERE company_id = :cid"
+            ),
+            {"mods": json.dumps(active_mods), "cid": volt.company_id},
+        )
 
     try:
-        # volt-labs starts on Growth plan (HRM is Enterprise-only -> 402 Payment Required)
+        # volt-labs starts on Growth plan without HRM -> 402 Payment Required
         volt_owner = login_as(client, "owner@volt.dev")
         headers = {"Authorization": f"Bearer {volt_owner}", "X-Company-Slug": "volt-labs"}
 
         blocked = client.get("/api/admin/hrm/employees", headers=headers)
         assert blocked.status_code == 402
 
-        # Pay Platform Subscription upgrade to Enterprise -> unlocks HRM immediately
+        # Pay Platform Subscription upgrade to Enterprise -> updates branch limit & 30% discount,
+        # does NOT auto-unlock unsubscribed HRM module!
         res = _send_signed_webhook(
             client,
             "volt-labs",
@@ -165,8 +193,44 @@ def test_subscription_module_entitlement_gate_and_upgrade(client: TestClient) ->
             },
         )
         assert res["status"] == "processed"
+        billing_after_upg = client.get("/api/admin/billing", headers=headers).json()
+        assert billing_after_upg["plan_code"] == "enterprise"
+        assert billing_after_upg["max_branches"] == 50
+        assert billing_after_upg["module_discount_pct"] == 30
+        assert client.get("/api/admin/hrm/employees", headers=headers).status_code == 402
+
+        # Explicitly subscribe HRM a-la-carte -> triggers msb_owner migration & unlocks HRM!
+        sub_hrm = client.post("/api/admin/billing/modules/hrm/subscribe", headers=headers)
+        assert sub_hrm.status_code == 200, sub_hrm.text
+        assert sub_hrm.json()["effective_price_cents"] == 2450  # 30% off $35.00
         unlocked = client.get("/api/admin/hrm/employees", headers=headers)
         assert unlocked.status_code == 200
-        assert len(unlocked.json()) >= 2
     finally:
         repo.switch_subscription_plan(volt.company_id, "growth")
+        with control_session() as conn:
+            conn.execute(
+                text(
+                    "DELETE FROM public.company_module_subscriptions "
+                    "WHERE company_id = :cid AND module_code = 'hrm'"
+                ),
+                {"cid": volt.company_id},
+            )
+            active_mods = [
+                str(r)
+                for r in conn.execute(
+                    text(
+                        "SELECT module_code FROM public.company_module_subscriptions "
+                        "WHERE company_id = :cid AND status = 'active' ORDER BY module_code"
+                    ),
+                    {"cid": volt.company_id},
+                )
+                .scalars()
+                .all()
+            ]
+            conn.execute(
+                text(
+                    "UPDATE public.company_subscriptions "
+                    "SET enabled_modules = CAST(:mods AS jsonb) WHERE company_id = :cid"
+                ),
+                {"mods": json.dumps(active_mods), "cid": volt.company_id},
+            )

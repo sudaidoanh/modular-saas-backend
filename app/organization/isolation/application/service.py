@@ -6,6 +6,7 @@ from app.organization.branches.infrastructure.repository import SqlAlchemyBranch
 from app.organization.isolation.infrastructure.repository import SqlAlchemyIsolationRepository
 from app.organization.workspace.infrastructure.repository import SqlAlchemyWorkspaceRepository
 from app.platform.billing.infrastructure.repository import SqlAlchemyBillingRepository
+from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
 from app.shared_kernel.domain.value_objects import (
     AuthPrincipal,
     CompanyContext,
@@ -29,11 +30,13 @@ class IsolationApplicationService:
         branches: SqlAlchemyBranchRepository | None = None,
         workspaces: SqlAlchemyWorkspaceRepository | None = None,
         billing: SqlAlchemyBillingRepository | None = None,
+        companies: SqlAlchemyCompanyRepository | None = None,
     ) -> None:
         self._isolation = isolation or SqlAlchemyIsolationRepository()
         self._branches = branches or SqlAlchemyBranchRepository()
         self._workspaces = workspaces or SqlAlchemyWorkspaceRepository()
         self._billing = billing or SqlAlchemyBillingRepository()
+        self._companies = companies or SqlAlchemyCompanyRepository()
 
     def get_health(self, cloud_provider: str) -> dict[str, Any]:
         return {
@@ -53,6 +56,8 @@ class IsolationApplicationService:
     ) -> dict[str, Any]:
         stats = self._isolation.get_dashboard_stats(ctx)
         billing = self._billing.list_company_billing(ctx.company_id)
+        sub_details = self._companies.get_company_subscription_details(ctx.company_id)
+        retention_notices = self._companies.list_retention_notices(ctx.company_id)
         role = principal.role_for_company(ctx.slug)
         return {
             "company": {
@@ -63,8 +68,10 @@ class IsolationApplicationService:
                 "schema_name": ctx.schema_name,
                 "plan_code": ctx.plan_code,
                 "max_branches": ctx.max_branches,
+                "module_discount_pct": sub_details["module_discount_pct"],
                 "enabled_modules": sorted(m.value for m in ctx.enabled_modules),
             },
+            "retention_notices": retention_notices,
             "branches": self._branches.list_branches(ctx),
             "metrics": {
                 **stats,

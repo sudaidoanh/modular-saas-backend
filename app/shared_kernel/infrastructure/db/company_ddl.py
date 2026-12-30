@@ -4,9 +4,43 @@ import re
 
 from sqlalchemy import Connection, text
 
-from app.shared_kernel.domain.constants import APP_RUNTIME_ROLE, COMPANY_TABLES, DB_OWNER_ROLE
+from app.shared_kernel.domain.constants import APP_RUNTIME_ROLE, DB_OWNER_ROLE, ModuleKey
 
 SAFE_SCHEMA_RE = re.compile(r"^company_[a-z0-9_]{2,64}$")
+
+CORE_COMPANY_TABLES: tuple[str, ...] = (
+    "branches",
+    "workspace_ui_configs",
+    "payment_ledger",
+    "audit_logs",
+    "outbox_events",
+    "idempotency_keys",
+)
+
+MODULE_TABLE_GROUPS: dict[ModuleKey, tuple[str, ...]] = {
+    ModuleKey.COMMERCE: ("categories", "products", "orders", "order_items", "order_refunds"),
+    ModuleKey.INVENTORY: ("branch_inventory", "stock_transfers"),
+    ModuleKey.ACCOUNTING: (
+        "chart_of_accounts",
+        "journal_entries",
+        "journal_lines",
+        "accounting_period_locks",
+    ),
+    ModuleKey.HRM: ("employees", "payroll_runs"),
+    ModuleKey.LOOKUP: ("lookup_records", "lookup_orders"),
+    ModuleKey.BLOG: ("blog_posts",),
+    ModuleKey.ASYNC_JOBS: ("async_jobs",),
+}
+
+MODULE_PROVISION_ORDER: tuple[ModuleKey, ...] = (
+    ModuleKey.COMMERCE,
+    ModuleKey.INVENTORY,
+    ModuleKey.ACCOUNTING,
+    ModuleKey.HRM,
+    ModuleKey.LOOKUP,
+    ModuleKey.BLOG,
+    ModuleKey.ASYNC_JOBS,
+)
 
 
 def assert_safe_schema_name(schema_name: str) -> str:
@@ -15,79 +49,183 @@ def assert_safe_schema_name(schema_name: str) -> str:
     return schema_name
 
 
-def provision_company_schema(conn: Connection, schema_name: str) -> None:
-    """Idempotently provision an isolated company schema with FORCE ROW LEVEL SECURITY."""
-    safe = assert_safe_schema_name(schema_name)
+def _grant_and_force_rls(conn: Connection, safe: str, tables: tuple[str, ...]) -> None:
+    conn.execute(text(f"GRANT USAGE ON SCHEMA {safe} TO {APP_RUNTIME_ROLE}, {DB_OWNER_ROLE}"))
+    for table in tables:
+        conn.execute(
+            text(f"GRANT SELECT, INSERT, UPDATE, DELETE ON {safe}.{table} TO {APP_RUNTIME_ROLE}")
+        )
+        conn.execute(text(f"GRANT ALL ON {safe}.{table} TO {DB_OWNER_ROLE}"))
+        conn.execute(text(f"ALTER TABLE {safe}.{table} ENABLE ROW LEVEL SECURITY"))
+        conn.execute(text(f"ALTER TABLE {safe}.{table} FORCE ROW LEVEL SECURITY"))
+        conn.execute(text(f"DROP POLICY IF EXISTS company_isolation_policy ON {safe}.{table}"))
+        conn.execute(
+            text(
+                f"""
+                CREATE POLICY company_isolation_policy ON {safe}.{table}
+                FOR ALL TO {APP_RUNTIME_ROLE}
+                USING (
+                    company_id = NULLIF(current_setting('app.current_company_id', true), '')::uuid
+                )
+                WITH CHECK (
+                    company_id = NULLIF(current_setting('app.current_company_id', true), '')::uuid
+                )
+                """
+            )
+        )
+        conn.execute(text(f"DROP POLICY IF EXISTS owner_isolation_read_policy ON {safe}.{table}"))
+        conn.execute(
+            text(
+                f"""
+                CREATE POLICY owner_isolation_read_policy ON {safe}.{table}
+                FOR SELECT TO {DB_OWNER_ROLE}
+                USING (
+                    company_id = NULLIF(current_setting('app.current_company_id', true), '')::uuid
+                )
+                """
+            )
+        )
 
-    conn.execute(text(f"CREATE SCHEMA IF NOT EXISTS {safe}"))
-    conn.execute(
-        text(
-            f"""
-            CREATE TABLE IF NOT EXISTS {safe}.branches (
-                id UUID PRIMARY KEY,
-                company_id UUID NOT NULL,
-                code VARCHAR(24) NOT NULL UNIQUE,
-                name VARCHAR(120) NOT NULL,
-                city VARCHAR(80) NOT NULL DEFAULT '',
-                address TEXT NOT NULL DEFAULT '',
-                description TEXT NOT NULL DEFAULT '',
-                manager_name VARCHAR(120) NOT NULL DEFAULT '',
-                is_headquarters BOOLEAN NOT NULL DEFAULT FALSE,
-                is_active BOOLEAN NOT NULL DEFAULT TRUE,
-                translations_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
-                version_lock INTEGER NOT NULL DEFAULT 1,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-            );
 
-            ALTER TABLE {safe}.branches
-                ADD COLUMN IF NOT EXISTS version_lock INTEGER NOT NULL DEFAULT 1;
-            ALTER TABLE {safe}.branches
-                ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
-            ALTER TABLE {safe}.branches
-                ADD COLUMN IF NOT EXISTS translations_json JSONB NOT NULL DEFAULT '{{}}'::jsonb;
+def _core_ddl(safe: str) -> str:
+    return f"""
+        CREATE TABLE IF NOT EXISTS {safe}.branches (
+            id UUID PRIMARY KEY,
+            company_id UUID NOT NULL,
+            code VARCHAR(24) NOT NULL UNIQUE,
+            name VARCHAR(120) NOT NULL,
+            city VARCHAR(80) NOT NULL DEFAULT '',
+            address TEXT NOT NULL DEFAULT '',
+            description TEXT NOT NULL DEFAULT '',
+            manager_name VARCHAR(120) NOT NULL DEFAULT '',
+            is_headquarters BOOLEAN NOT NULL DEFAULT FALSE,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            translations_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+            version_lock INTEGER NOT NULL DEFAULT 1,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
 
-            CREATE TABLE IF NOT EXISTS {safe}.workspace_ui_configs (
-                id UUID PRIMARY KEY,
-                company_id UUID NOT NULL UNIQUE,
-                brand_name VARCHAR(120) NOT NULL,
-                tagline VARCHAR(200) NOT NULL DEFAULT '',
-                accent_color VARCHAR(24) NOT NULL DEFAULT '#0F766E',
-                surface_theme VARCHAR(24) NOT NULL DEFAULT 'light',
-                logo_url TEXT,
-                seo_title VARCHAR(160) NOT NULL DEFAULT '',
-                seo_description VARCHAR(300) NOT NULL DEFAULT '',
-                seo_keywords VARCHAR(240) NOT NULL DEFAULT '',
-                header_menu_json JSONB NOT NULL DEFAULT '[]'::jsonb,
-                homepage_blocks_json JSONB NOT NULL DEFAULT '[]'::jsonb,
-                sidebar_items_json JSONB NOT NULL DEFAULT '[]'::jsonb,
-                dashboard_panels_json JSONB NOT NULL DEFAULT '[]'::jsonb,
-                show_storefront_sidebar BOOLEAN NOT NULL DEFAULT TRUE,
-                storefront_sidebar_json JSONB NOT NULL DEFAULT '[]'::jsonb,
-                home_featured_limit INTEGER NOT NULL DEFAULT 4,
-                home_blog_limit INTEGER NOT NULL DEFAULT 3,
-                home_lookup_limit INTEGER NOT NULL DEFAULT 3,
-                translations_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
-                version_lock INTEGER NOT NULL DEFAULT 1,
-                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-            );
+        ALTER TABLE {safe}.branches
+            ADD COLUMN IF NOT EXISTS version_lock INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE {safe}.branches
+            ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
+        ALTER TABLE {safe}.branches
+            ADD COLUMN IF NOT EXISTS translations_json JSONB NOT NULL DEFAULT '{{}}'::jsonb;
 
-            ALTER TABLE {safe}.workspace_ui_configs
-                ADD COLUMN IF NOT EXISTS version_lock INTEGER NOT NULL DEFAULT 1;
-            ALTER TABLE {safe}.workspace_ui_configs
-                ADD COLUMN IF NOT EXISTS logo_url TEXT;
-            ALTER TABLE {safe}.workspace_ui_configs
-                ADD COLUMN IF NOT EXISTS show_storefront_sidebar BOOLEAN NOT NULL DEFAULT TRUE;
-            ALTER TABLE {safe}.workspace_ui_configs
-                ADD COLUMN IF NOT EXISTS storefront_sidebar_json JSONB NOT NULL DEFAULT '[]'::jsonb;
-            ALTER TABLE {safe}.workspace_ui_configs
-                ADD COLUMN IF NOT EXISTS home_featured_limit INTEGER NOT NULL DEFAULT 4;
-            ALTER TABLE {safe}.workspace_ui_configs
-                ADD COLUMN IF NOT EXISTS home_blog_limit INTEGER NOT NULL DEFAULT 3;
-            ALTER TABLE {safe}.workspace_ui_configs
-                ADD COLUMN IF NOT EXISTS home_lookup_limit INTEGER NOT NULL DEFAULT 3;
-            ALTER TABLE {safe}.workspace_ui_configs
-                ADD COLUMN IF NOT EXISTS translations_json JSONB NOT NULL DEFAULT '{{}}'::jsonb;
+        CREATE TABLE IF NOT EXISTS {safe}.workspace_ui_configs (
+            id UUID PRIMARY KEY,
+            company_id UUID NOT NULL UNIQUE,
+            brand_name VARCHAR(120) NOT NULL,
+            tagline VARCHAR(200) NOT NULL DEFAULT '',
+            accent_color VARCHAR(24) NOT NULL DEFAULT '#0F766E',
+            surface_theme VARCHAR(24) NOT NULL DEFAULT 'light',
+            logo_url TEXT,
+            seo_title VARCHAR(160) NOT NULL DEFAULT '',
+            seo_description VARCHAR(300) NOT NULL DEFAULT '',
+            seo_keywords VARCHAR(240) NOT NULL DEFAULT '',
+            header_menu_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+            homepage_blocks_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+            sidebar_items_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+            dashboard_panels_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+            show_storefront_sidebar BOOLEAN NOT NULL DEFAULT TRUE,
+            storefront_sidebar_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+            home_featured_limit INTEGER NOT NULL DEFAULT 4,
+            home_blog_limit INTEGER NOT NULL DEFAULT 3,
+            home_lookup_limit INTEGER NOT NULL DEFAULT 3,
+            translations_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+            version_lock INTEGER NOT NULL DEFAULT 1,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
 
+        ALTER TABLE {safe}.workspace_ui_configs
+            ADD COLUMN IF NOT EXISTS version_lock INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE {safe}.workspace_ui_configs
+            ADD COLUMN IF NOT EXISTS logo_url TEXT;
+        ALTER TABLE {safe}.workspace_ui_configs
+            ADD COLUMN IF NOT EXISTS show_storefront_sidebar BOOLEAN NOT NULL DEFAULT TRUE;
+        ALTER TABLE {safe}.workspace_ui_configs
+            ADD COLUMN IF NOT EXISTS storefront_sidebar_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+        ALTER TABLE {safe}.workspace_ui_configs
+            ADD COLUMN IF NOT EXISTS home_featured_limit INTEGER NOT NULL DEFAULT 4;
+        ALTER TABLE {safe}.workspace_ui_configs
+            ADD COLUMN IF NOT EXISTS home_blog_limit INTEGER NOT NULL DEFAULT 3;
+        ALTER TABLE {safe}.workspace_ui_configs
+            ADD COLUMN IF NOT EXISTS home_lookup_limit INTEGER NOT NULL DEFAULT 3;
+        ALTER TABLE {safe}.workspace_ui_configs
+            ADD COLUMN IF NOT EXISTS translations_json JSONB NOT NULL DEFAULT '{{}}'::jsonb;
+
+        CREATE TABLE IF NOT EXISTS {safe}.payment_ledger (
+            id UUID PRIMARY KEY,
+            company_id UUID NOT NULL,
+            branch_id UUID REFERENCES {safe}.branches(id) ON DELETE SET NULL,
+            flow_type VARCHAR(32) NOT NULL,
+            reference_id UUID NOT NULL,
+            intent_id VARCHAR(80) NOT NULL,
+            provider VARCHAR(40) NOT NULL DEFAULT 'sandbox_hmac',
+            event_type VARCHAR(48) NOT NULL,
+            amount_cents INTEGER NOT NULL,
+            currency VARCHAR(8) NOT NULL DEFAULT 'USD',
+            idempotency_key VARCHAR(128) NOT NULL UNIQUE,
+            status VARCHAR(32) NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS {safe}.audit_logs (
+            id UUID PRIMARY KEY,
+            company_id UUID NOT NULL,
+            branch_id UUID REFERENCES {safe}.branches(id) ON DELETE SET NULL,
+            actor_email VARCHAR(160) NOT NULL,
+            actor_role VARCHAR(40) NOT NULL DEFAULT '',
+            action VARCHAR(80) NOT NULL,
+            resource_type VARCHAR(64) NOT NULL,
+            resource_id VARCHAR(80) NOT NULL DEFAULT '',
+            metadata_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS {safe}.outbox_events (
+            id UUID PRIMARY KEY,
+            company_id UUID NOT NULL,
+            aggregate_type VARCHAR(64) NOT NULL,
+            aggregate_id VARCHAR(80) NOT NULL,
+            event_type VARCHAR(80) NOT NULL,
+            payload_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+            status VARCHAR(24) NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+            max_attempts INTEGER NOT NULL DEFAULT 3 CHECK (max_attempts > 0),
+            last_error TEXT NOT NULL DEFAULT '',
+            available_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            processed_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS {safe}.idempotency_keys (
+            id UUID PRIMARY KEY,
+            company_id UUID NOT NULL,
+            idempotency_key VARCHAR(128) NOT NULL,
+            method VARCHAR(10) NOT NULL,
+            path VARCHAR(255) NOT NULL,
+            request_hash CHAR(64) NOT NULL,
+            status VARCHAR(24) NOT NULL DEFAULT 'processing',
+            response_status INTEGER,
+            response_body JSONB,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '24 hours'),
+            UNIQUE (company_id, idempotency_key)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_audit_logs_company_branch_created
+            ON {safe}.audit_logs (company_id, branch_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_audit_logs_company_action_created
+            ON {safe}.audit_logs (company_id, action, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_outbox_events_company_status_next
+            ON {safe}.outbox_events (company_id, status, available_at);
+    """
+
+
+def _module_ddl(safe: str, module_key: ModuleKey) -> str:
+    if module_key == ModuleKey.COMMERCE:
+        return f"""
             CREATE TABLE IF NOT EXISTS {safe}.categories (
                 id UUID PRIMARY KEY,
                 company_id UUID NOT NULL,
@@ -130,29 +268,6 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
             ALTER TABLE {safe}.products
                 ADD COLUMN IF NOT EXISTS translations_json JSONB NOT NULL DEFAULT '{{}}'::jsonb;
 
-            CREATE TABLE IF NOT EXISTS {safe}.branch_inventory (
-                id UUID PRIMARY KEY,
-                company_id UUID NOT NULL,
-                branch_id UUID NOT NULL REFERENCES {safe}.branches(id) ON DELETE CASCADE,
-                product_id UUID NOT NULL REFERENCES {safe}.products(id) ON DELETE CASCADE,
-                stock_qty INTEGER NOT NULL DEFAULT 0 CHECK (stock_qty >= 0),
-                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                UNIQUE (branch_id, product_id)
-            );
-
-            CREATE TABLE IF NOT EXISTS {safe}.stock_transfers (
-                id UUID PRIMARY KEY,
-                company_id UUID NOT NULL,
-                product_id UUID NOT NULL REFERENCES {safe}.products(id) ON DELETE CASCADE,
-                from_branch_id UUID NOT NULL REFERENCES {safe}.branches(id) ON DELETE RESTRICT,
-                to_branch_id UUID NOT NULL REFERENCES {safe}.branches(id) ON DELETE RESTRICT,
-                quantity INTEGER NOT NULL CHECK (quantity > 0),
-                notes TEXT NOT NULL DEFAULT '',
-                transferred_by_email VARCHAR(160) NOT NULL DEFAULT '',
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                CHECK (from_branch_id <> to_branch_id)
-            );
-
             CREATE TABLE IF NOT EXISTS {safe}.orders (
                 id UUID PRIMARY KEY,
                 company_id UUID NOT NULL,
@@ -175,7 +290,6 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
             ALTER TABLE {safe}.orders
                 ADD COLUMN IF NOT EXISTS refunded_cents INTEGER NOT NULL DEFAULT 0
                 CHECK (refunded_cents >= 0);
-
             ALTER TABLE {safe}.orders
                 ADD COLUMN IF NOT EXISTS version_lock INTEGER NOT NULL DEFAULT 1;
 
@@ -204,22 +318,61 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
 
-            CREATE TABLE IF NOT EXISTS {safe}.payment_ledger (
+            CREATE INDEX IF NOT EXISTS idx_products_company_cat_active_created
+                ON {safe}.products (company_id, category_id, is_active, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_products_company_branch_active_created
+                ON {safe}.products (company_id, branch_id, is_active, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_products_company_lower_sku
+                ON {safe}.products (company_id, lower(sku));
+            CREATE INDEX IF NOT EXISTS idx_products_company_lower_name
+                ON {safe}.products (company_id, lower(name));
+            CREATE INDEX IF NOT EXISTS idx_categories_company_vis_sort
+                ON {safe}.categories (company_id, is_visible, sort_order, name);
+            CREATE INDEX IF NOT EXISTS idx_orders_company_branch_status_created
+                ON {safe}.orders (company_id, branch_id, status, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_orders_company_status_created
+                ON {safe}.orders (company_id, status, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_orders_company_email_created
+                ON {safe}.orders (company_id, lower(customer_email), created_at DESC);
+        """
+
+    if module_key == ModuleKey.INVENTORY:
+        return f"""
+            CREATE TABLE IF NOT EXISTS {safe}.branch_inventory (
                 id UUID PRIMARY KEY,
                 company_id UUID NOT NULL,
-                branch_id UUID REFERENCES {safe}.branches(id) ON DELETE SET NULL,
-                flow_type VARCHAR(32) NOT NULL,
-                reference_id UUID NOT NULL,
-                intent_id VARCHAR(80) NOT NULL,
-                provider VARCHAR(40) NOT NULL DEFAULT 'sandbox_hmac',
-                event_type VARCHAR(48) NOT NULL,
-                amount_cents INTEGER NOT NULL,
-                currency VARCHAR(8) NOT NULL DEFAULT 'USD',
-                idempotency_key VARCHAR(128) NOT NULL UNIQUE,
-                status VARCHAR(32) NOT NULL,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                branch_id UUID NOT NULL REFERENCES {safe}.branches(id) ON DELETE CASCADE,
+                product_id UUID NOT NULL REFERENCES {safe}.products(id) ON DELETE CASCADE,
+                stock_qty INTEGER NOT NULL DEFAULT 0 CHECK (stock_qty >= 0),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                UNIQUE (branch_id, product_id)
             );
 
+            CREATE TABLE IF NOT EXISTS {safe}.stock_transfers (
+                id UUID PRIMARY KEY,
+                company_id UUID NOT NULL,
+                product_id UUID NOT NULL REFERENCES {safe}.products(id) ON DELETE CASCADE,
+                from_branch_id UUID NOT NULL REFERENCES {safe}.branches(id) ON DELETE RESTRICT,
+                to_branch_id UUID NOT NULL REFERENCES {safe}.branches(id) ON DELETE RESTRICT,
+                quantity INTEGER NOT NULL CHECK (quantity > 0),
+                notes TEXT NOT NULL DEFAULT '',
+                transferred_by_email VARCHAR(160) NOT NULL DEFAULT '',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                CHECK (from_branch_id <> to_branch_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_branch_inv_company_branch_prod
+                ON {safe}.branch_inventory (company_id, branch_id, product_id);
+            CREATE INDEX IF NOT EXISTS idx_stock_transfers_company_created
+                ON {safe}.stock_transfers (company_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_stock_transfers_company_from_to
+                ON {safe}.stock_transfers (
+                    company_id, from_branch_id, to_branch_id, created_at DESC
+                );
+        """
+
+    if module_key == ModuleKey.ACCOUNTING:
+        return f"""
             CREATE TABLE IF NOT EXISTS {safe}.chart_of_accounts (
                 id UUID PRIMARY KEY,
                 company_id UUID NOT NULL,
@@ -260,6 +413,12 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 locked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
 
+            CREATE INDEX IF NOT EXISTS idx_journal_entries_company_branch_date
+                ON {safe}.journal_entries (company_id, branch_id, entry_date DESC);
+        """
+
+    if module_key == ModuleKey.HRM:
+        return f"""
             CREATE TABLE IF NOT EXISTS {safe}.employees (
                 id UUID PRIMARY KEY,
                 company_id UUID NOT NULL,
@@ -285,14 +444,26 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 pay_month VARCHAR(7) NOT NULL,
                 employee_count INTEGER NOT NULL CHECK (employee_count > 0),
                 total_salary_cents BIGINT NOT NULL CHECK (total_salary_cents > 0),
-                journal_entry_id UUID NOT NULL REFERENCES {safe}.journal_entries(id)
-                    ON DELETE RESTRICT,
+                journal_entry_id UUID,
                 status VARCHAR(24) NOT NULL DEFAULT 'posted',
                 run_by_email VARCHAR(160) NOT NULL DEFAULT '',
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 UNIQUE (pay_month, branch_id)
             );
 
+            ALTER TABLE {safe}.payroll_runs
+                ALTER COLUMN journal_entry_id DROP NOT NULL;
+            ALTER TABLE {safe}.payroll_runs
+                DROP CONSTRAINT IF EXISTS payroll_runs_journal_entry_id_fkey;
+
+            CREATE INDEX IF NOT EXISTS idx_employees_company_branch_status
+                ON {safe}.employees (company_id, branch_id, status, hired_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_payroll_runs_company_branch_month
+                ON {safe}.payroll_runs (company_id, branch_id, pay_month DESC);
+        """
+
+    if module_key == ModuleKey.LOOKUP:
+        return f"""
             CREATE TABLE IF NOT EXISTS {safe}.lookup_records (
                 id UUID PRIMARY KEY,
                 company_id UUID NOT NULL,
@@ -328,6 +499,12 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
 
+            CREATE INDEX IF NOT EXISTS idx_lookup_records_company_cat_created
+                ON {safe}.lookup_records (company_id, category, created_at DESC);
+        """
+
+    if module_key == ModuleKey.BLOG:
+        return f"""
             CREATE TABLE IF NOT EXISTS {safe}.blog_posts (
                 id UUID PRIMARY KEY,
                 company_id UUID NOT NULL,
@@ -347,13 +524,17 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
 
             ALTER TABLE {safe}.blog_posts
                 ADD COLUMN IF NOT EXISTS cover_image_url TEXT NOT NULL DEFAULT '';
-
             ALTER TABLE {safe}.blog_posts
                 ADD COLUMN IF NOT EXISTS version_lock INTEGER NOT NULL DEFAULT 1;
-
             ALTER TABLE {safe}.blog_posts
                 ADD COLUMN IF NOT EXISTS translations_json JSONB NOT NULL DEFAULT '{{}}'::jsonb;
 
+            CREATE INDEX IF NOT EXISTS idx_blog_posts_company_pub_created
+                ON {safe}.blog_posts (company_id, is_published, published_at DESC NULLS LAST);
+        """
+
+    if module_key == ModuleKey.ASYNC_JOBS:
+        return f"""
             CREATE TABLE IF NOT EXISTS {safe}.async_jobs (
                 id UUID PRIMARY KEY,
                 company_id UUID NOT NULL,
@@ -371,132 +552,50 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
 
-            CREATE TABLE IF NOT EXISTS {safe}.audit_logs (
-                id UUID PRIMARY KEY,
-                company_id UUID NOT NULL,
-                branch_id UUID REFERENCES {safe}.branches(id) ON DELETE SET NULL,
-                actor_email VARCHAR(160) NOT NULL,
-                actor_role VARCHAR(40) NOT NULL DEFAULT '',
-                action VARCHAR(80) NOT NULL,
-                resource_type VARCHAR(64) NOT NULL,
-                resource_id VARCHAR(80) NOT NULL DEFAULT '',
-                metadata_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-            );
-
-            CREATE TABLE IF NOT EXISTS {safe}.outbox_events (
-                id UUID PRIMARY KEY,
-                company_id UUID NOT NULL,
-                aggregate_type VARCHAR(64) NOT NULL,
-                aggregate_id VARCHAR(80) NOT NULL,
-                event_type VARCHAR(80) NOT NULL,
-                payload_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
-                status VARCHAR(24) NOT NULL DEFAULT 'pending',
-                attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
-                max_attempts INTEGER NOT NULL DEFAULT 3 CHECK (max_attempts > 0),
-                last_error TEXT NOT NULL DEFAULT '',
-                available_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                processed_at TIMESTAMPTZ,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-            );
-
-            CREATE TABLE IF NOT EXISTS {safe}.idempotency_keys (
-                id UUID PRIMARY KEY,
-                company_id UUID NOT NULL,
-                idempotency_key VARCHAR(128) NOT NULL,
-                method VARCHAR(10) NOT NULL,
-                path VARCHAR(255) NOT NULL,
-                request_hash CHAR(64) NOT NULL,
-                status VARCHAR(24) NOT NULL DEFAULT 'processing',
-                response_status INTEGER,
-                response_body JSONB,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '24 hours'),
-                UNIQUE (company_id, idempotency_key)
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_products_company_cat_active_created
-                ON {safe}.products (company_id, category_id, is_active, created_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_products_company_branch_active_created
-                ON {safe}.products (company_id, branch_id, is_active, created_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_products_company_lower_sku
-                ON {safe}.products (company_id, lower(sku));
-            CREATE INDEX IF NOT EXISTS idx_products_company_lower_name
-                ON {safe}.products (company_id, lower(name));
-            CREATE INDEX IF NOT EXISTS idx_categories_company_vis_sort
-                ON {safe}.categories (company_id, is_visible, sort_order, name);
-            CREATE INDEX IF NOT EXISTS idx_orders_company_branch_status_created
-                ON {safe}.orders (company_id, branch_id, status, created_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_orders_company_status_created
-                ON {safe}.orders (company_id, status, created_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_orders_company_email_created
-                ON {safe}.orders (company_id, lower(customer_email), created_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_branch_inv_company_branch_prod
-                ON {safe}.branch_inventory (company_id, branch_id, product_id);
-            CREATE INDEX IF NOT EXISTS idx_stock_transfers_company_created
-                ON {safe}.stock_transfers (company_id, created_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_stock_transfers_company_from_to
-                ON {safe}.stock_transfers (
-                    company_id, from_branch_id, to_branch_id, created_at DESC
-                );
-            CREATE INDEX IF NOT EXISTS idx_employees_company_branch_status
-                ON {safe}.employees (company_id, branch_id, status, hired_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_payroll_runs_company_branch_month
-                ON {safe}.payroll_runs (company_id, branch_id, pay_month DESC);
-            CREATE INDEX IF NOT EXISTS idx_blog_posts_company_pub_created
-                ON {safe}.blog_posts (company_id, is_published, published_at DESC NULLS LAST);
-            CREATE INDEX IF NOT EXISTS idx_lookup_records_company_cat_created
-                ON {safe}.lookup_records (company_id, category, created_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_journal_entries_company_branch_date
-                ON {safe}.journal_entries (company_id, branch_id, entry_date DESC);
-            CREATE INDEX IF NOT EXISTS idx_audit_logs_company_branch_created
-                ON {safe}.audit_logs (company_id, branch_id, created_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_audit_logs_company_action_created
-                ON {safe}.audit_logs (company_id, action, created_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_outbox_events_company_status_next
-                ON {safe}.outbox_events (company_id, status, available_at);
             CREATE INDEX IF NOT EXISTS idx_async_jobs_company_status_created
                 ON {safe}.async_jobs (company_id, status, created_at DESC);
-            """
-        )
-    )
+        """
 
-    conn.execute(text(f"GRANT USAGE ON SCHEMA {safe} TO {APP_RUNTIME_ROLE}, {DB_OWNER_ROLE}"))
-    conn.execute(
-        text(
-            f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {safe} "
-            f"TO {APP_RUNTIME_ROLE}"
-        )
-    )
-    conn.execute(text(f"GRANT ALL ON ALL TABLES IN SCHEMA {safe} TO {DB_OWNER_ROLE}"))
+    raise ValueError(f"Unsupported module key for DDL provisioning: {module_key!r}")
 
-    for table in COMPANY_TABLES:
-        conn.execute(text(f"ALTER TABLE {safe}.{table} ENABLE ROW LEVEL SECURITY"))
-        conn.execute(text(f"ALTER TABLE {safe}.{table} FORCE ROW LEVEL SECURITY"))
-        conn.execute(text(f"DROP POLICY IF EXISTS company_isolation_policy ON {safe}.{table}"))
-        conn.execute(
-            text(
-                f"""
-                CREATE POLICY company_isolation_policy ON {safe}.{table}
-                FOR ALL TO {APP_RUNTIME_ROLE}
-                USING (
-                    company_id = NULLIF(current_setting('app.current_company_id', true), '')::uuid
-                )
-                WITH CHECK (
-                    company_id = NULLIF(current_setting('app.current_company_id', true), '')::uuid
-                )
-                """
-            )
-        )
-        conn.execute(text(f"DROP POLICY IF EXISTS owner_isolation_read_policy ON {safe}.{table}"))
-        conn.execute(
-            text(
-                f"""
-                CREATE POLICY owner_isolation_read_policy ON {safe}.{table}
-                FOR SELECT TO {DB_OWNER_ROLE}
-                USING (
-                    company_id = NULLIF(current_setting('app.current_company_id', true), '')::uuid
-                )
-                """
-            )
-        )
+
+def provision_company_core_schema(conn: Connection, schema_name: str) -> None:
+    """Idempotently provision the isolated schema and core tables with FORCE RLS."""
+    safe = assert_safe_schema_name(schema_name)
+    conn.execute(text(f"CREATE SCHEMA IF NOT EXISTS {safe}"))
+    conn.execute(text(_core_ddl(safe)))
+    _grant_and_force_rls(conn, safe, CORE_COMPANY_TABLES)
+
+
+def provision_company_module_schema(
+    conn: Connection, schema_name: str, module_key: ModuleKey
+) -> None:
+    """Idempotently provision one module's tables and FORCE RLS inside an existing schema."""
+    safe = assert_safe_schema_name(schema_name)
+    conn.execute(text(_module_ddl(safe, module_key)))
+    _grant_and_force_rls(conn, safe, MODULE_TABLE_GROUPS[module_key])
+
+
+def drop_company_module_tables(
+    conn: Connection, schema_name: str, module_key: ModuleKey
+) -> list[str]:
+    """Drop all tables owned by a single module in reverse dependency order."""
+    safe = assert_safe_schema_name(schema_name)
+    dropped: list[str] = []
+    for table in reversed(MODULE_TABLE_GROUPS[module_key]):
+        conn.execute(text(f"DROP TABLE IF EXISTS {safe}.{table} CASCADE"))
+        dropped.append(table)
+    return dropped
+
+
+def drop_company_schema(conn: Connection, schema_name: str) -> None:
+    """Drop an entire isolated tenant schema (used by DB-owner retention purge)."""
+    safe = assert_safe_schema_name(schema_name)
+    conn.execute(text(f"DROP SCHEMA IF EXISTS {safe} CASCADE"))
+
+
+def provision_company_schema(conn: Connection, schema_name: str) -> None:
+    """Idempotently provision core + all 7 modules (legacy full-schema backfill)."""
+    provision_company_core_schema(conn, schema_name)
+    for module_key in MODULE_PROVISION_ORDER:
+        provision_company_module_schema(conn, schema_name, module_key)

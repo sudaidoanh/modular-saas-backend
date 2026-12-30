@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import Connection, RowMapping, text
 from sqlalchemy.exc import IntegrityError
 
+from app.shared_kernel.domain.constants import ModuleKey
 from app.shared_kernel.domain.exceptions import (
     ConflictError,
     NotFoundError,
@@ -428,20 +429,22 @@ class SqlAlchemyCatalogRepository:
             if not row:
                 raise NotFoundError(f"Product '{sku}' not found")
 
-            stock_rows = (
-                conn.execute(
-                    text(
-                        "SELECT bi.branch_id, b.name AS branch_name, b.city, bi.stock_qty "
-                        "FROM branch_inventory bi "
-                        "JOIN branches b ON b.id = bi.branch_id "
-                        "WHERE bi.product_id = :pid AND b.is_active = TRUE "
-                        "ORDER BY b.is_headquarters DESC, b.name ASC"
-                    ),
-                    {"pid": row["id"]},
+            stock_rows: list[Any] = []
+            if ctx.has_module(ModuleKey.INVENTORY):
+                stock_rows = list(
+                    conn.execute(
+                        text(
+                            "SELECT bi.branch_id, b.name AS branch_name, b.city, bi.stock_qty "
+                            "FROM branch_inventory bi "
+                            "JOIN branches b ON b.id = bi.branch_id "
+                            "WHERE bi.product_id = :pid AND b.is_active = TRUE "
+                            "ORDER BY b.is_headquarters DESC, b.name ASC"
+                        ),
+                        {"pid": row["id"]},
+                    )
+                    .mappings()
+                    .all()
                 )
-                .mappings()
-                .all()
-            )
             product = self._serialize_product(row, include_created_at=True)
             branch_stock = [
                 {
@@ -521,34 +524,35 @@ class SqlAlchemyCatalogRepository:
                         "trans": json.dumps(normalized_translations),
                     },
                 )
-                inv_branch_id = branch_id
-                if inv_branch_id is None:
-                    default_branch = conn.execute(
-                        text(
-                            "SELECT id FROM branches "
-                            "WHERE is_active = TRUE "
-                            "ORDER BY is_headquarters DESC, created_at ASC LIMIT 1"
+                if ctx.has_module(ModuleKey.INVENTORY):
+                    inv_branch_id = branch_id
+                    if inv_branch_id is None:
+                        default_branch = conn.execute(
+                            text(
+                                "SELECT id FROM branches "
+                                "WHERE is_active = TRUE "
+                                "ORDER BY is_headquarters DESC, created_at ASC LIMIT 1"
+                            )
+                        ).first()
+                        if default_branch:
+                            inv_branch_id = UUID(str(default_branch[0]))
+                    if inv_branch_id is not None:
+                        conn.execute(
+                            text(
+                                "INSERT INTO branch_inventory "
+                                "(id, company_id, branch_id, product_id, stock_qty) "
+                                "VALUES (:id, :cid, :bid, :pid, :qty) "
+                                "ON CONFLICT (branch_id, product_id) "
+                                "DO UPDATE SET stock_qty = EXCLUDED.stock_qty, updated_at = NOW()"
+                            ),
+                            {
+                                "id": uuid4(),
+                                "cid": ctx.company_id,
+                                "bid": inv_branch_id,
+                                "pid": pid,
+                                "qty": stock_qty,
+                            },
                         )
-                    ).first()
-                    if default_branch:
-                        inv_branch_id = UUID(str(default_branch[0]))
-                if inv_branch_id is not None:
-                    conn.execute(
-                        text(
-                            "INSERT INTO branch_inventory "
-                            "(id, company_id, branch_id, product_id, stock_qty) "
-                            "VALUES (:id, :cid, :bid, :pid, :qty) "
-                            "ON CONFLICT (branch_id, product_id) "
-                            "DO UPDATE SET stock_qty = EXCLUDED.stock_qty, updated_at = NOW()"
-                        ),
-                        {
-                            "id": uuid4(),
-                            "cid": ctx.company_id,
-                            "bid": inv_branch_id,
-                            "pid": pid,
-                            "qty": stock_qty,
-                        },
-                    )
         except IntegrityError as exc:
             raise ConflictError(f"SKU '{data['sku']}' already exists") from exc
         return {
@@ -672,7 +676,11 @@ class SqlAlchemyCatalogRepository:
                         f"current v{int(existing['version_lock'])} — reload and retry"
                     )
 
-                if explicit_stock is not None and target_branch is not None:
+                if (
+                    explicit_stock is not None
+                    and target_branch is not None
+                    and ctx.has_module(ModuleKey.INVENTORY)
+                ):
                     conn.execute(
                         text(
                             "INSERT INTO branch_inventory "

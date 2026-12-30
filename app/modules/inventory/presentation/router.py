@@ -36,7 +36,7 @@ def list_inventory(
     page: int = Query(default=1, ge=1, le=MAX_PAGE),
     page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_READ)),
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.INVENTORY)),
 ) -> list[dict[str, Any]]:
     effective_branch = enforce_branch_scope(principal, ctx.slug, branch_id)
     try:
@@ -60,7 +60,7 @@ def upsert_inventory(
     response: Response,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_WRITE)),
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.INVENTORY)),
 ) -> dict[str, Any]:
     enforce_branch_scope(principal, ctx.slug, body.branch_id)
     payload = body.model_dump()
@@ -92,7 +92,7 @@ def list_transfers(
     page: int = Query(default=1, ge=1, le=MAX_PAGE),
     page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_READ)),
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.INVENTORY)),
 ) -> list[dict[str, Any]]:
     effective_branch = enforce_branch_scope(principal, ctx.slug, branch_id)
     try:
@@ -114,7 +114,7 @@ def create_transfer(
     response: Response,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_WRITE)),
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.INVENTORY)),
 ) -> dict[str, Any]:
     enforce_branch_scope(principal, ctx.slug, body.from_branch_id)
     payload = body.model_dump()

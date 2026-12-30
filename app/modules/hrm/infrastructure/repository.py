@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from app.modules.accounting.infrastructure.repository import SqlAlchemyAccountingRepository
 from app.organization.audit.infrastructure.repository import SqlAlchemyAuditRepository
 from app.organization.branches.infrastructure.repository import SqlAlchemyBranchRepository
+from app.shared_kernel.domain.constants import ModuleKey
 from app.shared_kernel.domain.exceptions import (
     ConflictError,
     NotFoundError,
@@ -304,14 +305,24 @@ class SqlAlchemyHrmRepository:
     def list_payroll_runs(
         self, ctx: CompanyContext, branch_id: str | None = None
     ) -> list[dict[str, Any]]:
-        query = (
-            "SELECT pr.id, pr.branch_id, b.name AS branch_name, pr.pay_month, "
-            "pr.employee_count, pr.total_salary_cents, pr.journal_entry_id, "
-            "je.entry_number, pr.status, pr.run_by_email, pr.created_at "
-            "FROM payroll_runs pr "
-            "JOIN branches b ON b.id = pr.branch_id "
-            "JOIN journal_entries je ON je.id = pr.journal_entry_id "
-        )
+        has_accounting = ctx.has_module(ModuleKey.ACCOUNTING)
+        if has_accounting:
+            query = (
+                "SELECT pr.id, pr.branch_id, b.name AS branch_name, pr.pay_month, "
+                "pr.employee_count, pr.total_salary_cents, pr.journal_entry_id, "
+                "je.entry_number, pr.status, pr.run_by_email, pr.created_at "
+                "FROM payroll_runs pr "
+                "JOIN branches b ON b.id = pr.branch_id "
+                "LEFT JOIN journal_entries je ON je.id = pr.journal_entry_id "
+            )
+        else:
+            query = (
+                "SELECT pr.id, pr.branch_id, b.name AS branch_name, pr.pay_month, "
+                "pr.employee_count, pr.total_salary_cents, pr.journal_entry_id, "
+                "NULL AS entry_number, pr.status, pr.run_by_email, pr.created_at "
+                "FROM payroll_runs pr "
+                "JOIN branches b ON b.id = pr.branch_id "
+            )
         params: dict[str, Any] = {}
         if branch_id:
             query += "WHERE pr.branch_id = :bid "
@@ -327,8 +338,10 @@ class SqlAlchemyHrmRepository:
                     "pay_month": str(r["pay_month"]),
                     "employee_count": int(r["employee_count"]),
                     "total_salary_cents": int(r["total_salary_cents"]),
-                    "journal_entry_id": str(r["journal_entry_id"]),
-                    "entry_number": str(r["entry_number"]),
+                    "journal_entry_id": (
+                        str(r["journal_entry_id"]) if r["journal_entry_id"] else None
+                    ),
+                    "entry_number": str(r["entry_number"]) if r["entry_number"] else None,
                     "status": str(r["status"]),
                     "run_by_email": str(r["run_by_email"]),
                     "created_at": r["created_at"].isoformat(),
@@ -345,11 +358,17 @@ class SqlAlchemyHrmRepository:
         page: int = 1,
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
-        from_clause = (
-            "FROM payroll_runs pr "
-            "JOIN branches b ON b.id = pr.branch_id "
-            "JOIN journal_entries je ON je.id = pr.journal_entry_id "
-        )
+        has_accounting = ctx.has_module(ModuleKey.ACCOUNTING)
+        if has_accounting:
+            from_clause = (
+                "FROM payroll_runs pr "
+                "JOIN branches b ON b.id = pr.branch_id "
+                "LEFT JOIN journal_entries je ON je.id = pr.journal_entry_id "
+            )
+            entry_col = "je.entry_number"
+        else:
+            from_clause = "FROM payroll_runs pr JOIN branches b ON b.id = pr.branch_id "
+            entry_col = "NULL AS entry_number"
         where_clauses = ["1=1"]
         params: dict[str, Any] = {}
         if branch_id:
@@ -371,7 +390,7 @@ class SqlAlchemyHrmRepository:
                     text(
                         "SELECT pr.id, pr.branch_id, b.name AS branch_name, pr.pay_month, "
                         "pr.employee_count, pr.total_salary_cents, pr.journal_entry_id, "
-                        "je.entry_number, pr.status, pr.run_by_email, pr.created_at "
+                        f"{entry_col}, pr.status, pr.run_by_email, pr.created_at "
                         f"{from_clause}{where_sql} "
                         "ORDER BY pr.pay_month DESC, pr.created_at DESC, pr.id ASC "
                         "LIMIT :limit_val OFFSET :offset_val"
@@ -389,8 +408,10 @@ class SqlAlchemyHrmRepository:
                     "pay_month": str(r["pay_month"]),
                     "employee_count": int(r["employee_count"]),
                     "total_salary_cents": int(r["total_salary_cents"]),
-                    "journal_entry_id": str(r["journal_entry_id"]),
-                    "entry_number": str(r["entry_number"]),
+                    "journal_entry_id": (
+                        str(r["journal_entry_id"]) if r["journal_entry_id"] else None
+                    ),
+                    "entry_number": str(r["entry_number"]) if r["entry_number"] else None,
                     "status": str(r["status"]),
                     "run_by_email": str(r["run_by_email"]),
                     "created_at": r["created_at"].isoformat(),
@@ -459,21 +480,24 @@ class SqlAlchemyHrmRepository:
                 if cnt == 0 or total <= 0:
                     raise ValidationError("No active salaried employees found in target branch")
 
-                journal = SqlAlchemyAccountingRepository().post_balanced_journal(
-                    ctx=ctx,
-                    branch_id=bid,
-                    reference_type="hrm_payroll_run",
-                    reference_id=run_id,
-                    description=f"Monthly Payroll {pay_month} — {branch_name} ({cnt} staff)",
-                    lines=[
-                        ("5300", total, 0, f"Payroll expense {pay_month}"),
-                        ("1120", 0, total, f"Payroll bank disbursement {pay_month}"),
-                    ],
-                    entry_date=entry_date,
-                    conn=conn,
-                )
-                journal_entry_id = UUID(str(journal["id"]))
-                entry_number = str(journal["entry_number"])
+                journal_entry_id: UUID | None = None
+                entry_number: str | None = None
+                if ctx.has_module(ModuleKey.ACCOUNTING):
+                    journal = SqlAlchemyAccountingRepository().post_balanced_journal(
+                        ctx=ctx,
+                        branch_id=bid,
+                        reference_type="hrm_payroll_run",
+                        reference_id=run_id,
+                        description=f"Monthly Payroll {pay_month} — {branch_name} ({cnt} staff)",
+                        lines=[
+                            ("5300", total, 0, f"Payroll expense {pay_month}"),
+                            ("1120", 0, total, f"Payroll bank disbursement {pay_month}"),
+                        ],
+                        entry_date=entry_date,
+                        conn=conn,
+                    )
+                    journal_entry_id = UUID(str(journal["id"]))
+                    entry_number = str(journal["entry_number"])
 
                 inserted = (
                     conn.execute(
@@ -511,7 +535,7 @@ class SqlAlchemyHrmRepository:
                         "branch_name": branch_name,
                         "employee_count": cnt,
                         "total_salary_cents": total,
-                        "journal_entry_id": str(journal_entry_id),
+                        "journal_entry_id": str(journal_entry_id) if journal_entry_id else None,
                         "entry_number": entry_number,
                     },
                     branch_id=bid,
@@ -529,7 +553,9 @@ class SqlAlchemyHrmRepository:
             "pay_month": str(inserted["pay_month"]),
             "employee_count": int(inserted["employee_count"]),
             "total_salary_cents": int(inserted["total_salary_cents"]),
-            "journal_entry_id": str(inserted["journal_entry_id"]),
+            "journal_entry_id": (
+                str(inserted["journal_entry_id"]) if inserted["journal_entry_id"] else None
+            ),
             "entry_number": entry_number,
             "status": str(inserted["status"]),
             "run_by_email": str(inserted["run_by_email"]),
