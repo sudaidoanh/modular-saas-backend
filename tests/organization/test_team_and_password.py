@@ -9,6 +9,7 @@ from sqlalchemy import text
 from app.main import app
 from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
 from app.shared_kernel.infrastructure.db.session import company_session, control_session
+from app.shared_kernel.infrastructure.realtime.dynamic_outbox_queue import dynamic_outbox_queue
 from app.shared_kernel.presentation.dependencies import get_mail_adapter
 from tests.conftest import login_as
 
@@ -313,6 +314,8 @@ def test_team_welcome_email_branch_reassignment_and_edge_validations(client: Tes
 
     unique_email = f"team-mail-{uuid4().hex[:10]}@kuro.dev"
     created_user_id: str | None = None
+    dynamic_outbox_queue.pause_auto_dispatch()
+    dynamic_outbox_queue.wait_until_idle(timeout=5.0)
     app.dependency_overrides[get_mail_adapter] = _SpyMailAdapter
     try:
         invited = client.post(
@@ -377,6 +380,7 @@ def test_team_welcome_email_branch_reassignment_and_edge_validations(client: Tes
         )
     finally:
         app.dependency_overrides.pop(get_mail_adapter, None)
+        dynamic_outbox_queue.resume_auto_dispatch()
         if created_user_id:
             ctx = SqlAlchemyCompanyRepository().get_active_company_by_slug("kuro-group")
             with company_session(ctx) as conn:

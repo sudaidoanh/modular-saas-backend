@@ -10,13 +10,24 @@ from app.platform.billing.infrastructure.repository import SqlAlchemyBillingRepo
 from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
 from app.platform.payments.application.use_cases import UnifiedPaymentWebhookUseCase
 from app.platform.plans.infrastructure.repository import SqlAlchemyPlanRepository
-from app.shared_kernel.domain.exceptions import AuthorizationError, NotFoundError
+from app.shared_kernel.domain.constants import AuthRealm
+from app.shared_kernel.domain.exceptions import (
+    AuthenticationError,
+    AuthorizationError,
+    NotFoundError,
+)
 from app.shared_kernel.domain.ports import MailPort, PaymentGatewayPort
-from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.config import get_settings
 from app.shared_kernel.infrastructure.db.migrations import (
     get_migration_status,
     run_control_migrations,
+)
+from app.shared_kernel.infrastructure.realtime.dynamic_outbox_queue import dynamic_outbox_queue
+from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
+from app.shared_kernel.infrastructure.security.jwt_service import decode_access_token
+from app.shared_kernel.infrastructure.security.principal_repository import (
+    SqlAlchemyPrincipalRepository,
 )
 
 
@@ -82,7 +93,7 @@ class PlatformApplicationService:
             plan_code=plan_code,
         )
         initialize_company_workspace(ctx)
-        return {
+        result = {
             "id": str(ctx.company_id),
             "slug": ctx.slug,
             "name": ctx.name,
@@ -92,6 +103,18 @@ class PlatformApplicationService:
             "enabled_modules": sorted(m.value for m in ctx.enabled_modules),
             "version_lock": 1,
         }
+        notification_hub.publish_platform(
+            "company.provisioned",
+            "Company Provisioned",
+            f"Provisioned tenant workspace '{ctx.name}' ({ctx.slug}) on plan '{ctx.plan_code}'.",
+            severity="success",
+            metadata={
+                "company_id": str(ctx.company_id),
+                "slug": ctx.slug,
+                "plan_code": ctx.plan_code,
+            },
+        )
+        return result
 
     def update_company_status(
         self,
@@ -99,15 +122,42 @@ class PlatformApplicationService:
         status: str,
         expected_version: int | None = None,
     ) -> dict[str, Any]:
-        return self._companies.update_company_status(
+        result = self._companies.update_company_status(
             company_id, status, expected_version=expected_version
         )
+        new_status = str(result.get("status", status))
+        slug = str(result.get("slug", company_id))
+        notification_hub.publish_platform(
+            "company.status_changed",
+            "Company Status Updated",
+            f"Tenant '{slug}' status changed to '{new_status}'.",
+            severity="info" if new_status == "active" else "warning",
+            metadata={
+                "company_id": str(company_id),
+                "slug": slug,
+                "status": new_status,
+            },
+        )
+        return result
 
     def update_plan(self, plan_code: str, updates: dict[str, Any]) -> dict[str, Any]:
         return self._plans.update_plan(plan_code, updates)
 
     def trigger_monthly_close(self, billing_month: str | None) -> dict[str, Any]:
         invoices = close_month_for_all_companies(billing_month)
+        notification_hub.publish_platform(
+            "billing.monthly_close",
+            "Monthly Billing Close Completed",
+            (
+                f"Generated {len(invoices)} monthly billing invoice(s) "
+                f"for {billing_month or 'latest'}."
+            ),
+            severity="info",
+            metadata={
+                "billing_month": billing_month,
+                "issued_count": len(invoices),
+            },
+        )
         return {"issued_count": len(invoices), "invoices": invoices}
 
     def mark_overdue_invoices(self, as_of_date: date | None) -> dict[str, Any]:
@@ -140,20 +190,93 @@ class PlatformApplicationService:
         data["retention_notices"] = self._companies.list_retention_notices(ctx.company_id)
         return data
 
+    def authenticate_ws_principal(self, token: str | None) -> AuthPrincipal:
+        if not token or not token.strip():
+            raise AuthenticationError("Missing authentication token")
+        decoded = decode_access_token(token.strip())
+        principal = SqlAlchemyPrincipalRepository().load_principal(decoded.user_id)
+        if principal is None:
+            raise AuthenticationError("User account no longer exists")
+        if decoded.realm != principal.realm:
+            raise AuthenticationError("Token realm no longer matches account")
+        if not principal.is_platform_admin or principal.realm != AuthRealm.PLATFORM:
+            raise AuthorizationError("Forbidden: platform realm required")
+        return principal
+
+    def get_outbox_queue_telemetry(self) -> dict[str, Any]:
+        return {
+            **dynamic_outbox_queue.get_metrics(include_company_details=False),
+            "connections": notification_hub.connection_stats(),
+        }
+
+    def list_platform_notifications(self, *, limit: int = 30) -> dict[str, Any]:
+        return {
+            "unread_count": notification_hub.unread_count("platform"),
+            "notifications": notification_hub.list_notifications("platform", limit=limit),
+        }
+
+    def mark_platform_notifications_read(self) -> dict[str, int]:
+        return {"marked_read": notification_hub.mark_all_read("platform")}
+
     def subscribe_company_module(self, ctx: CompanyContext, module_code: str) -> dict[str, Any]:
-        return self._companies.subscribe_module(ctx, module_code)
+        result = self._companies.subscribe_module(ctx, module_code)
+        notification_hub.publish_tenant(
+            ctx.slug,
+            "module.subscribed",
+            "Module Subscribed",
+            f"Enabled module '{module_code}' for {ctx.name}.",
+            severity="success",
+            metadata={"module_code": module_code},
+        )
+        return result
 
     def cancel_company_module(self, ctx: CompanyContext, module_code: str) -> dict[str, Any]:
-        return self._companies.cancel_module(ctx, module_code)
+        result = self._companies.cancel_module(ctx, module_code)
+        notification_hub.publish_tenant(
+            ctx.slug,
+            "module.cancelled",
+            "Module Cancelled",
+            f"Scheduled cancellation for module '{module_code}' (30-day retention window active).",
+            severity="warning",
+            metadata={"module_code": module_code},
+        )
+        return result
 
     def restore_company_module(self, ctx: CompanyContext, module_code: str) -> dict[str, Any]:
-        return self._companies.restore_module(ctx, module_code)
+        result = self._companies.restore_module(ctx, module_code)
+        notification_hub.publish_tenant(
+            ctx.slug,
+            "module.restored",
+            "Module Restored",
+            f"Restored module '{module_code}' before data purge deadline.",
+            severity="success",
+            metadata={"module_code": module_code},
+        )
+        return result
 
     def cancel_company_plan(self, ctx: CompanyContext) -> dict[str, Any]:
-        return self._companies.cancel_plan(ctx)
+        result = self._companies.cancel_plan(ctx)
+        notification_hub.publish_tenant(
+            ctx.slug,
+            "plan.cancelled",
+            "Plan Cancelled",
+            f"Scheduled cancellation for plan '{ctx.plan_code}' (30-day retention window active).",
+            severity="warning",
+            metadata={"plan_code": ctx.plan_code},
+        )
+        return result
 
     def restore_company_plan(self, ctx: CompanyContext) -> dict[str, Any]:
-        return self._companies.restore_plan(ctx)
+        result = self._companies.restore_plan(ctx)
+        notification_hub.publish_tenant(
+            ctx.slug,
+            "plan.restored",
+            "Plan Restored",
+            f"Restored subscription plan '{ctx.plan_code}'.",
+            severity="success",
+            metadata={"plan_code": ctx.plan_code},
+        )
+        return result
 
     def generate_company_monthly_invoice(
         self, ctx: CompanyContext, billing_month: str | None

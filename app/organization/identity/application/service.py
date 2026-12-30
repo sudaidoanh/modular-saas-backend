@@ -21,6 +21,7 @@ from app.shared_kernel.domain.exceptions import (
 )
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.config import get_settings
+from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
 from app.shared_kernel.infrastructure.security.rate_limiter import security_rate_limiter
 from app.shared_kernel.infrastructure.security.sanitizers import sanitize_log_value
 
@@ -167,6 +168,18 @@ class IdentityApplicationService:
             body_text=body_text,
             audit_repo=self._audit,
             outbox_repo=self._outbox,
+        )
+        notification_hub.publish_tenant(
+            ctx.slug,
+            "team.invited",
+            "Team Member Invited",
+            f"Invited {member['full_name']} ({member['email']}) as {member['role']}.",
+            severity="info",
+            metadata={
+                "user_id": str(member["user_id"]),
+                "role": str(member["role"]),
+                "branch_id": member["branch_id"],
+            },
         )
         return member
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -18,13 +19,17 @@ from app.modules.hrm.presentation.router import router as hrm_router
 from app.modules.inventory.presentation.router import router as inventory_router
 from app.modules.lookup.presentation.router import router as lookup_router
 from app.organization.audit.presentation.router import router as audit_router
+from app.organization.audit.presentation.ws_router import router as audit_ws_router
 from app.organization.branches.presentation.router import router as branches_router
 from app.organization.customer_portal.presentation.router import router as customer_portal_router
 from app.organization.identity.presentation.router import router as identity_router
 from app.organization.isolation.presentation.router import router as isolation_router
 from app.organization.workspace.presentation.router import router as workspace_router
 from app.platform.presentation.router import router as platform_router
+from app.platform.presentation.ws_router import router as platform_ws_router
 from app.shared_kernel.infrastructure.config import get_settings, validate_production_security
+from app.shared_kernel.infrastructure.realtime.dynamic_outbox_queue import dynamic_outbox_queue
+from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
 
 _NO_STORE_PREFIXES = (
     "/api/admin",
@@ -165,7 +170,13 @@ class MaxBodySizeMiddleware:
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     validate_production_security(get_settings())
     bootstrap_and_seed()
-    yield
+    notification_hub.bind_loop(asyncio.get_running_loop())
+    dynamic_outbox_queue.start()
+    try:
+        yield
+    finally:
+        dynamic_outbox_queue.stop()
+        notification_hub.bind_loop(None)
 
 
 def create_app() -> FastAPI:
@@ -201,9 +212,11 @@ def create_app() -> FastAPI:
     for router in (
         isolation_router,
         audit_router,
+        audit_ws_router,
         identity_router,
         customer_portal_router,
         platform_router,
+        platform_ws_router,
         branches_router,
         workspace_router,
         commerce_router,

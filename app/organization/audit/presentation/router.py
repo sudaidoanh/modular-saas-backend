@@ -18,10 +18,10 @@ from app.shared_kernel.presentation.dependencies import (
 )
 from app.shared_kernel.presentation.exception_handlers import raise_http_from_domain
 
-router = APIRouter(prefix="/api/admin/audit", tags=["audit"])
+router = APIRouter(tags=["audit"])
 
 
-@router.get("/logs")
+@router.get("/api/admin/audit/logs")
 def list_audit_logs(
     response: Response,
     q: str | None = None,
@@ -48,7 +48,7 @@ def list_audit_logs(
     return items
 
 
-@router.get("/outbox")
+@router.get("/api/admin/audit/outbox")
 def list_outbox_events(
     response: Response,
     status: str | None = None,
@@ -71,7 +71,7 @@ def list_outbox_events(
     return items
 
 
-@router.post("/outbox/relay")
+@router.post("/api/admin/audit/outbox/relay")
 def relay_outbox_events(
     ctx: CompanyContext = Depends(get_company_context),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ISOLATION_INSPECT)),
@@ -82,3 +82,41 @@ def relay_outbox_events(
         return AuditApplicationService().relay_outbox_events(ctx, mail)
     except DomainError as exc:
         raise_http_from_domain(exc)
+
+
+@router.get("/api/admin/audit/outbox/queue-status")
+def get_outbox_queue_status(
+    ctx: CompanyContext = Depends(get_company_context),
+    principal: AuthPrincipal = Depends(require_company_permission(Permission.ISOLATION_INSPECT)),
+) -> dict[str, Any]:
+    require_company_wide_outbox_scope(principal, ctx.slug)
+    return AuditApplicationService().get_outbox_queue_status()
+
+
+@router.post("/api/admin/audit/outbox/dispatch")
+def dispatch_pending_outbox(
+    ctx: CompanyContext = Depends(get_company_context),
+    principal: AuthPrincipal = Depends(require_company_permission(Permission.ISOLATION_INSPECT)),
+) -> dict[str, Any]:
+    require_company_wide_outbox_scope(principal, ctx.slug)
+    try:
+        return AuditApplicationService().dispatch_pending_outbox_events(ctx)
+    except DomainError as exc:
+        raise_http_from_domain(exc)
+
+
+@router.get("/api/admin/notifications")
+def list_tenant_notifications(
+    limit: int = Query(default=30, ge=1, le=50),
+    ctx: CompanyContext = Depends(get_company_context),
+    _principal: AuthPrincipal = Depends(require_company_permission(Permission.DASHBOARD_VIEW)),
+) -> dict[str, Any]:
+    return AuditApplicationService().list_tenant_notifications(ctx.slug, limit=limit)
+
+
+@router.post("/api/admin/notifications/read-all")
+def mark_tenant_notifications_read(
+    ctx: CompanyContext = Depends(get_company_context),
+    _principal: AuthPrincipal = Depends(require_company_permission(Permission.DASHBOARD_VIEW)),
+) -> dict[str, int]:
+    return AuditApplicationService().mark_tenant_notifications_read(ctx.slug)

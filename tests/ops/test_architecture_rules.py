@@ -57,6 +57,11 @@ def _rules(violations: list[Violation]) -> set[str]:
         ("app/shared_kernel/infrastructure/db/session.py", "shared_infrastructure"),
         ("app/shared_kernel/infrastructure/mail/smtp_mail.py", "shared_infrastructure"),
         ("app/shared_kernel/infrastructure/payment/sandbox_gateway.py", "shared_infrastructure"),
+        ("app/shared_kernel/infrastructure/realtime/ws_hub.py", "shared_infrastructure"),
+        (
+            "app/shared_kernel/infrastructure/realtime/dynamic_outbox_queue.py",
+            "shared_infrastructure",
+        ),
         ("app/shared_kernel/infrastructure/security/jwt_service.py", "shared_infrastructure"),
         ("app/shared_kernel/domain/constants.py", "domain"),
         ("app/modules/commerce/domain/entities.py", "domain"),

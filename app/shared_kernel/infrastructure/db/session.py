@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 
@@ -14,6 +15,8 @@ from app.shared_kernel.infrastructure.db.engine import (
     get_app_engine,
     get_owner_engine,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @contextmanager
@@ -108,6 +111,7 @@ def control_session() -> Iterator[Connection]:
 def company_session(company_ctx: CompanyContext) -> Iterator[Connection]:
     """Fail-closed 3-layer isolated company transaction (schema-per-company + FORCE RLS)."""
     safe_schema = assert_safe_schema_name(company_ctx.schema_name)
+    pending_dispatches: list[tuple[str, str]] = []
 
     with get_app_engine().begin() as conn:
         conn.execute(text(f"SET LOCAL search_path TO {safe_schema}, public"))
@@ -138,4 +142,24 @@ def company_session(company_ctx: CompanyContext) -> Iterator[Connection]:
                 f"Fail-closed: app.current_company_id mismatch ({active_cid})"
             )
 
-        yield conn
+        conn.info["pending_outbox_dispatches"] = pending_dispatches
+        try:
+            yield conn
+        finally:
+            conn.info.pop("pending_outbox_dispatches", None)
+
+    if pending_dispatches:
+        from app.shared_kernel.infrastructure.realtime.dynamic_outbox_queue import (
+            dynamic_outbox_queue,
+        )
+
+        for company_slug, event_id in pending_dispatches:
+            try:
+                dynamic_outbox_queue.dispatch_if_enabled(company_slug, event_id)
+            except Exception:
+                logger.warning(
+                    "Post-commit outbox dispatch failed for company=%s event=%s",
+                    company_slug,
+                    event_id,
+                    exc_info=True,
+                )

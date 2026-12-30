@@ -21,6 +21,7 @@ from app.platform.presentation import (
     platform_admin_router,
     schemas,
 )
+from app.platform.presentation import ws_router as platform_ws_router
 from app.shared_kernel.domain.exceptions import NotFoundError
 from app.shared_kernel.infrastructure.db.session import company_session, control_session
 from app.shared_kernel.infrastructure.payment.sandbox_gateway import SandboxPaymentGateway
@@ -48,7 +49,8 @@ def test_platform_presentation_schemas_and_split_routers_exist() -> None:
     for schema_name in expected_schemas:
         assert hasattr(schemas, schema_name), f"Missing schema {schema_name}"
 
-    assert len(platform_admin_router.router.routes) == 10
+    assert len(platform_admin_router.router.routes) == 13
+    assert len(platform_ws_router.router.routes) == 1
     assert len(company_billing_router.router.routes) == 9
     assert len(payments_router.router.routes) == 2
 

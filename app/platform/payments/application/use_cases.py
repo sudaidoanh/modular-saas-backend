@@ -10,6 +10,7 @@ from app.shared_kernel.domain.constants import PaymentEventType, PaymentFlowType
 from app.shared_kernel.domain.exceptions import InvalidWebhookSignatureError, ValidationError
 from app.shared_kernel.domain.ports import MailPort, PaymentGatewayPort
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
 
 logger = logging.getLogger(__name__)
 
@@ -162,6 +163,40 @@ class UnifiedPaymentWebhookUseCase:
                     f"Amount: ${ledger_amount / 100:.2f} {settled['currency']}\n"
                 ),
             )
+            if event_type == PaymentEventType.SUCCEEDED.value:
+                notification_hub.publish_tenant(
+                    ctx.slug,
+                    "order.paid",
+                    "Order Payment Settled",
+                    (
+                        f"Order {settled['order_number']} settled for "
+                        f"${ledger_amount / 100:.2f} {settled['currency']}."
+                    ),
+                    severity="success",
+                    metadata={
+                        "order_id": str(settled["order_id"]),
+                        "order_number": str(settled["order_number"]),
+                        "payment_status": pst,
+                        "amount_cents": ledger_amount,
+                    },
+                )
+            elif event_type == PaymentEventType.REFUNDED.value:
+                notification_hub.publish_tenant(
+                    ctx.slug,
+                    "order.refunded",
+                    "Order Refund Settled",
+                    (
+                        f"Order {settled['order_number']} refunded "
+                        f"(${ledger_amount / 100:.2f} {settled['currency']})."
+                    ),
+                    severity="warning",
+                    metadata={
+                        "order_id": str(settled["order_id"]),
+                        "order_number": str(settled["order_number"]),
+                        "payment_status": pst,
+                        "amount_cents": ledger_amount,
+                    },
+                )
 
         return {
             "status": "processed",
