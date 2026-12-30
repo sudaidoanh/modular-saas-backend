@@ -1,0 +1,172 @@
+from __future__ import annotations
+
+from typing import Any
+from uuid import UUID, uuid4
+
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+
+from app.shared_kernel.domain.exceptions import (
+    ConflictError,
+    NotFoundError,
+    ValidationError,
+)
+from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.db.session import company_session
+
+
+class SqlAlchemyBlogRepository:
+    def list_posts(self, ctx: CompanyContext, published_only: bool = True) -> list[dict[str, Any]]:
+        query = (
+            "SELECT id, slug, title, excerpt, content_md, seo_title, seo_description, "
+            "author_name, is_published, published_at FROM blog_posts "
+        )
+        if published_only:
+            query += "WHERE is_published = TRUE "
+        query += "ORDER BY published_at DESC"
+        with company_session(ctx) as conn:
+            rows = conn.execute(text(query)).mappings().all()
+            return [
+                {**dict(r), "id": str(r["id"]), "published_at": r["published_at"].isoformat()}
+                for r in rows
+            ]
+
+    def get_published_post_by_slug(self, ctx: CompanyContext, slug: str) -> dict[str, Any]:
+        with company_session(ctx) as conn:
+            row = (
+                conn.execute(
+                    text(
+                        "SELECT id, slug, title, excerpt, content_md, seo_title, seo_description, "
+                        "author_name, is_published, published_at "
+                        "FROM blog_posts "
+                        "WHERE lower(slug) = lower(:slug) AND is_published = TRUE"
+                    ),
+                    {"slug": slug.strip()},
+                )
+                .mappings()
+                .first()
+            )
+            if not row:
+                raise NotFoundError(f"Blog post '{slug}' not found")
+            return {
+                **dict(row),
+                "id": str(row["id"]),
+                "published_at": row["published_at"].isoformat(),
+            }
+
+    def create_post(self, ctx: CompanyContext, data: dict[str, Any]) -> dict[str, Any]:
+        pid = uuid4()
+        try:
+            with company_session(ctx) as conn:
+                conn.execute(
+                    text(
+                        "INSERT INTO blog_posts (id, company_id, slug, title, excerpt, content_md, "
+                        "seo_title, seo_description, author_name, is_published) "
+                        "VALUES (:id, :cid, :slug, :title, :exc, :md, :st, :sd, :auth, :pub)"
+                    ),
+                    {
+                        "id": pid,
+                        "cid": ctx.company_id,
+                        "slug": str(data["slug"]).strip().lower(),
+                        "title": str(data["title"]).strip(),
+                        "exc": str(data.get("excerpt", "")),
+                        "md": str(data.get("content_md", "")),
+                        "st": str(data.get("seo_title", "")) or str(data["title"]),
+                        "sd": str(data.get("seo_description", "")) or str(data.get("excerpt", "")),
+                        "auth": str(data.get("author_name", "")),
+                        "pub": bool(data.get("is_published", True)),
+                    },
+                )
+        except IntegrityError as exc:
+            raise ConflictError(f"Blog slug '{data['slug']}' already exists") from exc
+        return {**data, "id": str(pid)}
+
+    def update_post(
+        self, ctx: CompanyContext, post_id: UUID, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        with company_session(ctx) as conn:
+            existing = (
+                conn.execute(
+                    text(
+                        "SELECT id, slug, title, excerpt, content_md, seo_title, seo_description, "
+                        "author_name, is_published, published_at "
+                        "FROM blog_posts WHERE id = :post_id"
+                    ),
+                    {"post_id": post_id},
+                )
+                .mappings()
+                .first()
+            )
+            if not existing:
+                raise NotFoundError("Blog post not found")
+
+            set_clauses: list[str] = []
+            params: dict[str, Any] = {"post_id": post_id}
+
+            if data.get("title") is not None:
+                clean_title = str(data["title"]).strip()
+                if len(clean_title) < 3 or len(clean_title) > 180:
+                    raise ValidationError("Blog title must be between 3 and 180 characters")
+                set_clauses.append("title = :title_val")
+                params["title_val"] = clean_title
+
+            if data.get("excerpt") is not None:
+                set_clauses.append("excerpt = :exc_val")
+                params["exc_val"] = str(data["excerpt"])
+
+            if data.get("content_md") is not None:
+                set_clauses.append("content_md = :md_val")
+                params["md_val"] = str(data["content_md"])
+
+            if data.get("seo_title") is not None:
+                clean_seo_title = str(data["seo_title"]).strip()
+                if len(clean_seo_title) > 160:
+                    raise ValidationError("seo_title must be at most 160 characters")
+                set_clauses.append("seo_title = :st_val")
+                params["st_val"] = clean_seo_title
+
+            if data.get("seo_description") is not None:
+                clean_seo_desc = str(data["seo_description"]).strip()
+                if len(clean_seo_desc) > 300:
+                    raise ValidationError("seo_description must be at most 300 characters")
+                set_clauses.append("seo_description = :sd_val")
+                params["sd_val"] = clean_seo_desc
+
+            if data.get("is_published") is not None:
+                set_clauses.append("is_published = :pub_val")
+                params["pub_val"] = bool(data["is_published"])
+
+            if not set_clauses:
+                return {
+                    **dict(existing),
+                    "id": str(existing["id"]),
+                    "published_at": existing["published_at"].isoformat(),
+                }
+
+            updated = (
+                conn.execute(
+                    text(
+                        f"UPDATE blog_posts SET {', '.join(set_clauses)} "
+                        "WHERE id = :post_id "
+                        "RETURNING id, slug, title, excerpt, content_md, seo_title, "
+                        "seo_description, author_name, is_published, published_at"
+                    ),
+                    params,
+                )
+                .mappings()
+                .one()
+            )
+            return {
+                **dict(updated),
+                "id": str(updated["id"]),
+                "published_at": updated["published_at"].isoformat(),
+            }
+
+    def delete_post(self, ctx: CompanyContext, post_id: UUID) -> None:
+        with company_session(ctx) as conn:
+            res = conn.execute(
+                text("DELETE FROM blog_posts WHERE id = :post_id"),
+                {"post_id": post_id},
+            )
+            if res.rowcount == 0:
+                raise NotFoundError("Blog post not found")

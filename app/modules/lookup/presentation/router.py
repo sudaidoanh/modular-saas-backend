@@ -1,23 +1,20 @@
 from __future__ import annotations
 
-import json
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Response
-from pydantic import BaseModel, Field
-from sqlalchemy import RowMapping, text
-from sqlalchemy.exc import IntegrityError
 
-from app.shared_kernel.domain.constants import ModuleKey, PaymentStatus, Permission
-from app.shared_kernel.domain.exceptions import (
-    ConflictError,
-    DomainError,
-    NotFoundError,
-    ValidationError,
+from app.modules.lookup.application.service import LookupApplicationService
+from app.modules.lookup.presentation.schemas import (
+    LookupOrderCreateRequest,
+    LookupRecordCreateRequest,
+    LookupRecordUpdateRequest,
 )
+from app.modules.lookup.presentation.validators import validate_lookup_update_payload
+from app.shared_kernel.domain.constants import ModuleKey, Permission
+from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
-from app.shared_kernel.infrastructure.db.session import company_session
 from app.shared_kernel.presentation.dependencies import (
     require_company_permission,
     require_module_enabled,
@@ -27,250 +24,11 @@ from app.shared_kernel.presentation.exception_handlers import raise_http_from_do
 router = APIRouter(tags=["lookup"])
 
 
-class LookupRecordCreateRequest(BaseModel):
-    record_code: str = Field(..., min_length=3, max_length=64)
-    category: str = Field(..., min_length=2, max_length=64)
-    subject_name: str = Field(..., min_length=2, max_length=160)
-    status_badge: str = "verified"
-    summary: str = ""
-    details: dict[str, Any] = Field(default_factory=dict)
-    query_fee_cents: int = Field(default=250, ge=0)
-
-
-class LookupRecordUpdateRequest(BaseModel):
-    category: str | None = None
-    subject_name: str | None = None
-    status_badge: str | None = None
-    summary: str | None = None
-    details: dict[str, Any] | None = None
-    query_fee_cents: int | None = Field(default=None, ge=0)
-
-
-class LookupOrderCreateRequest(BaseModel):
-    record_code: str
-    requester_email: str = Field(..., min_length=4, max_length=160)
-
-
-class SqlAlchemyLookupRepository:
-    @staticmethod
-    def _serialize_admin_record(row: RowMapping) -> dict[str, Any]:
-        raw_details = row["details_json"]
-        if isinstance(raw_details, dict):
-            details = raw_details
-        elif isinstance(raw_details, str):
-            details = json.loads(raw_details)
-        else:
-            details = {}
-        return {
-            "id": str(row["id"]),
-            "record_code": str(row["record_code"]),
-            "category": str(row["category"]),
-            "subject_name": str(row["subject_name"]),
-            "status_badge": str(row["status_badge"]),
-            "summary": str(row["summary"]),
-            "details": details,
-            "query_fee_cents": int(row["query_fee_cents"]),
-            "created_at": row["created_at"].isoformat(),
-        }
-
-    def list_public_previews(self, ctx: CompanyContext) -> list[dict[str, Any]]:
-        with company_session(ctx) as conn:
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT record_code, category, subject_name, status_badge, summary, "
-                        "query_fee_cents FROM lookup_records ORDER BY created_at DESC"
-                    )
-                )
-                .mappings()
-                .all()
-            )
-            return [dict(r) for r in rows]
-
-    def list_admin_records(self, ctx: CompanyContext) -> list[dict[str, Any]]:
-        with company_session(ctx) as conn:
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT id, record_code, category, subject_name, status_badge, summary, "
-                        "details_json, query_fee_cents, created_at "
-                        "FROM lookup_records ORDER BY created_at DESC"
-                    )
-                )
-                .mappings()
-                .all()
-            )
-            return [self._serialize_admin_record(r) for r in rows]
-
-    def create_record(self, ctx: CompanyContext, data: dict[str, Any]) -> dict[str, Any]:
-        rid = uuid4()
-        try:
-            with company_session(ctx) as conn:
-                conn.execute(
-                    text(
-                        "INSERT INTO lookup_records (id, company_id, record_code, category, "
-                        "subject_name, status_badge, summary, details_json, query_fee_cents) "
-                        "VALUES (:id, :cid, :code, :cat, :subj, :badge, :sum, CAST(:det AS jsonb), "
-                        ":fee)"
-                    ),
-                    {
-                        "id": rid,
-                        "cid": ctx.company_id,
-                        "code": str(data["record_code"]).strip().upper(),
-                        "cat": str(data["category"]).strip(),
-                        "subj": str(data["subject_name"]).strip(),
-                        "badge": str(data.get("status_badge", "verified")),
-                        "sum": str(data.get("summary", "")),
-                        "det": json.dumps(data.get("details", {})),
-                        "fee": int(data.get("query_fee_cents", 250)),
-                    },
-                )
-        except IntegrityError as exc:
-            raise ConflictError(f"Lookup record '{data['record_code']}' already exists") from exc
-        return {**data, "id": str(rid)}
-
-    def update_record(
-        self, ctx: CompanyContext, record_id: UUID, data: dict[str, Any]
-    ) -> dict[str, Any]:
-        with company_session(ctx) as conn:
-            existing = (
-                conn.execute(
-                    text(
-                        "SELECT id, record_code, category, subject_name, status_badge, summary, "
-                        "details_json, query_fee_cents, created_at "
-                        "FROM lookup_records WHERE id = :rec_id"
-                    ),
-                    {"rec_id": record_id},
-                )
-                .mappings()
-                .first()
-            )
-            if not existing:
-                raise NotFoundError("Lookup record not found")
-
-            set_clauses: list[str] = []
-            params: dict[str, Any] = {"rec_id": record_id}
-
-            if data.get("category") is not None:
-                clean_cat = str(data["category"]).strip()
-                if len(clean_cat) < 2 or len(clean_cat) > 64:
-                    raise ValidationError("Lookup category must be between 2 and 64 characters")
-                set_clauses.append("category = :cat_val")
-                params["cat_val"] = clean_cat
-
-            if data.get("subject_name") is not None:
-                clean_subj = str(data["subject_name"]).strip()
-                if len(clean_subj) < 2 or len(clean_subj) > 160:
-                    raise ValidationError(
-                        "Lookup subject_name must be between 2 and 160 characters"
-                    )
-                set_clauses.append("subject_name = :subj_val")
-                params["subj_val"] = clean_subj
-
-            if data.get("status_badge") is not None:
-                clean_badge = str(data["status_badge"]).strip()
-                if not clean_badge or len(clean_badge) > 40:
-                    raise ValidationError("Lookup status_badge must be between 1 and 40 characters")
-                set_clauses.append("status_badge = :badge_val")
-                params["badge_val"] = clean_badge
-
-            if data.get("summary") is not None:
-                set_clauses.append("summary = :sum_val")
-                params["sum_val"] = str(data["summary"])
-
-            if data.get("details") is not None:
-                set_clauses.append("details_json = CAST(:det_val AS jsonb)")
-                params["det_val"] = json.dumps(data["details"])
-
-            if data.get("query_fee_cents") is not None:
-                fee = int(data["query_fee_cents"])
-                if fee < 0:
-                    raise ValidationError("query_fee_cents must be >= 0")
-                set_clauses.append("query_fee_cents = :fee_val")
-                params["fee_val"] = fee
-
-            if not set_clauses:
-                return self._serialize_admin_record(existing)
-
-            updated = (
-                conn.execute(
-                    text(
-                        f"UPDATE lookup_records SET {', '.join(set_clauses)} "
-                        "WHERE id = :rec_id "
-                        "RETURNING id, record_code, category, subject_name, status_badge, "
-                        "summary, details_json, query_fee_cents, created_at"
-                    ),
-                    params,
-                )
-                .mappings()
-                .one()
-            )
-            return self._serialize_admin_record(updated)
-
-    def delete_record(self, ctx: CompanyContext, record_id: UUID) -> None:
-        try:
-            with company_session(ctx) as conn:
-                res = conn.execute(
-                    text("DELETE FROM lookup_records WHERE id = :rec_id"),
-                    {"rec_id": record_id},
-                )
-                if res.rowcount == 0:
-                    raise NotFoundError("Lookup record not found")
-        except IntegrityError as exc:
-            raise ConflictError(
-                "Cannot delete lookup record that has existing lookup orders"
-            ) from exc
-
-    def create_paid_lookup_order(
-        self, ctx: CompanyContext, record_code: str, requester_email: str
-    ) -> dict[str, Any]:
-        order_id = uuid4()
-        intent_id = f"pi_lookup_{str(uuid4())[:12]}"
-        with company_session(ctx) as conn:
-            rec = (
-                conn.execute(
-                    text(
-                        "SELECT record_code, subject_name, query_fee_cents "
-                        "FROM lookup_records WHERE upper(record_code) = upper(:code)"
-                    ),
-                    {"code": record_code.strip()},
-                )
-                .mappings()
-                .first()
-            )
-            if not rec:
-                raise NotFoundError(f"Lookup record '{record_code}' not found")
-            conn.execute(
-                text(
-                    "INSERT INTO lookup_orders "
-                    "(id, company_id, record_code, requester_email, fee_cents, payment_status, "
-                    "intent_id) VALUES (:id, :cid, :code, :email, :fee, :pst, :iid)"
-                ),
-                {
-                    "id": order_id,
-                    "cid": ctx.company_id,
-                    "code": rec["record_code"],
-                    "email": requester_email.strip(),
-                    "fee": int(rec["query_fee_cents"]),
-                    "pst": PaymentStatus.UNPAID.value,
-                    "iid": intent_id,
-                },
-            )
-        return {
-            "lookup_order_id": str(order_id),
-            "record_code": str(rec["record_code"]),
-            "subject_name": str(rec["subject_name"]),
-            "fee_cents": int(rec["query_fee_cents"]),
-            "intent_id": intent_id,
-            "payment_status": PaymentStatus.UNPAID.value,
-        }
-
-
 @router.get("/api/public/lookup")
 def list_lookup_previews(
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.LOOKUP)),
 ) -> list[dict[str, Any]]:
-    return SqlAlchemyLookupRepository().list_public_previews(ctx)
+    return LookupApplicationService().list_public_previews(ctx)
 
 
 @router.post("/api/public/lookup/orders", status_code=201)
@@ -279,8 +37,10 @@ def create_lookup_order(
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.LOOKUP)),
 ) -> dict[str, Any]:
     try:
-        return SqlAlchemyLookupRepository().create_paid_lookup_order(
-            ctx, body.record_code, body.requester_email
+        return LookupApplicationService().create_paid_lookup_order(
+            ctx,
+            record_code=body.record_code,
+            requester_email=body.requester_email,
         )
     except DomainError as exc:
         raise_http_from_domain(exc)
@@ -291,7 +51,7 @@ def list_admin_lookup_records(
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.LOOKUP)),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.LOOKUP_MANAGE)),
 ) -> list[dict[str, Any]]:
-    return SqlAlchemyLookupRepository().list_admin_records(ctx)
+    return LookupApplicationService().list_admin_records(ctx)
 
 
 @router.post("/api/admin/lookup/records", status_code=201)
@@ -301,7 +61,7 @@ def create_lookup_record(
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.LOOKUP_MANAGE)),
 ) -> dict[str, Any]:
     try:
-        return SqlAlchemyLookupRepository().create_record(ctx, body.model_dump())
+        return LookupApplicationService().create_record(ctx, body.model_dump())
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -314,9 +74,8 @@ def update_lookup_record(
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.LOOKUP_MANAGE)),
 ) -> dict[str, Any]:
     try:
-        return SqlAlchemyLookupRepository().update_record(
-            ctx, record_id, body.model_dump(exclude_unset=True)
-        )
+        payload = validate_lookup_update_payload(body.model_dump(exclude_unset=True))
+        return LookupApplicationService().update_record(ctx, record_id, payload)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -328,7 +87,7 @@ def delete_lookup_record(
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.LOOKUP_MANAGE)),
 ) -> Response:
     try:
-        SqlAlchemyLookupRepository().delete_record(ctx, record_id)
+        LookupApplicationService().delete_record(ctx, record_id)
     except DomainError as exc:
         raise_http_from_domain(exc)
     return Response(status_code=204)

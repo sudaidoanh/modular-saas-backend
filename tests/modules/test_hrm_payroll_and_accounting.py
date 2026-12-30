@@ -36,6 +36,28 @@ def _cleanup_payroll_for_months(months: list[str]) -> None:
                 conn.execute(text("DELETE FROM journal_entries WHERE id = :id"), {"id": je_id})
 
 
+def _list_all_branch_employees(
+    client: TestClient, headers: dict[str, str], branch_id: str
+) -> list[dict[str, object]]:
+    items: list[dict[str, object]] = []
+    page = 1
+    page_size = 200
+    while True:
+        resp = client.get(
+            "/api/admin/hrm/employees",
+            headers=headers,
+            params={"branch_id": branch_id, "page": page, "page_size": page_size},
+        )
+        assert resp.status_code == 200, resp.text
+        batch = resp.json()
+        items.extend(batch)
+        total_count = int(resp.headers.get("X-Total-Count", str(len(items))))
+        if not batch or len(items) >= total_count:
+            break
+        page += 1
+    return items
+
+
 def _ensure_two_active_branches(
     client: TestClient, owner_headers: dict[str, str]
 ) -> tuple[dict[str, str], dict[str, str], str | None]:
@@ -157,15 +179,11 @@ def test_hrm_monthly_payroll_run_accounting_locks_and_branch_scope(client: TestC
         )
         assert empty_run.status_code == 422, empty_run.text
 
-        # Calculate expected active HQ headcount & total salary
-        hq_employees = client.get(
-            "/api/admin/hrm/employees",
-            headers=owner_headers,
-            params={"branch_id": hq_id},
-        ).json()
+        # Calculate expected active HQ headcount & total salary (paginated for persistent DBs)
+        hq_employees = _list_all_branch_employees(client, owner_headers, hq_id)
         active_hq = [e for e in hq_employees if e["status"] == "active"]
         expected_count = len(active_hq)
-        expected_salary = sum(int(e["monthly_salary_cents"]) for e in active_hq)
+        expected_salary = sum(int(str(e["monthly_salary_cents"])) for e in active_hq)
         assert expected_count >= 1
         assert expected_salary > 0
 
@@ -331,18 +349,14 @@ def test_hrm_payroll_defaults_to_hq_and_excludes_non_active_employees(client: Te
 
     inactive_emp_id: str | None = None
     try:
-        # Baseline active HQ employees
+        # Baseline active HQ employees (paginated for persistent DBs)
         hq_before = [
             e
-            for e in client.get(
-                "/api/admin/hrm/employees",
-                headers=owner_headers,
-                params={"branch_id": hq_id},
-            ).json()
+            for e in _list_all_branch_employees(client, owner_headers, hq_id)
             if e["status"] == "active"
         ]
         expected_count = len(hq_before)
-        expected_salary = sum(int(e["monthly_salary_cents"]) for e in hq_before)
+        expected_salary = sum(int(str(e["monthly_salary_cents"])) for e in hq_before)
 
         # Add an employee on HQ and mark them on_leave so they must NOT be included in payroll
         created = client.post(

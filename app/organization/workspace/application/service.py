@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.modules.blog.presentation.router import SqlAlchemyBlogRepository
+from app.modules.blog.infrastructure.repository import SqlAlchemyBlogRepository
 from app.modules.commerce.infrastructure.repository import SqlAlchemyCommerceRepository
-from app.modules.lookup.presentation.router import SqlAlchemyLookupRepository
+from app.modules.lookup.infrastructure.repository import SqlAlchemyLookupRepository
 from app.organization.branches.infrastructure.repository import SqlAlchemyBranchRepository
 from app.organization.workspace.infrastructure.repository import SqlAlchemyWorkspaceRepository
 from app.shared_kernel.domain.constants import ModuleKey
