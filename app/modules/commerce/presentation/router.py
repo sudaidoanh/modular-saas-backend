@@ -502,15 +502,23 @@ class SqlAlchemyCommerceRepository:
     ) -> dict[str, Any]:
         try:
             with company_session(ctx) as conn:
-                exists = conn.execute(
-                    text("SELECT 1 FROM products WHERE id = :prod_id"),
-                    {"prod_id": product_id},
-                ).first()
-                if not exists:
+                existing = (
+                    conn.execute(
+                        text("SELECT id, branch_id FROM products WHERE id = :prod_id FOR UPDATE"),
+                        {"prod_id": product_id},
+                    )
+                    .mappings()
+                    .first()
+                )
+                if not existing:
                     raise NotFoundError("Product not found")
 
+                target_branch: UUID | None = (
+                    UUID(str(existing["branch_id"])) if existing["branch_id"] is not None else None
+                )
                 set_clauses: list[str] = []
                 params: dict[str, Any] = {"prod_id": product_id}
+                explicit_stock: int | None = None
 
                 if data.get("name") is not None:
                     clean_name = str(data["name"]).strip()
@@ -531,6 +539,7 @@ class SqlAlchemyCommerceRepository:
                     )
                     set_clauses.append("branch_id = :branch_id_val")
                     params["branch_id_val"] = branch_val
+                    target_branch = branch_val
 
                 if "category_id" in data:
                     cat_val = (
@@ -554,6 +563,7 @@ class SqlAlchemyCommerceRepository:
                         raise ValidationError("stock_qty must be >= 0")
                     set_clauses.append("stock_qty = :stock_val")
                     params["stock_val"] = stock
+                    explicit_stock = stock
 
                 if data.get("is_active") is not None:
                     set_clauses.append("is_active = :active_val")
@@ -564,6 +574,35 @@ class SqlAlchemyCommerceRepository:
                         text(f"UPDATE products SET {', '.join(set_clauses)} WHERE id = :prod_id"),
                         params,
                     )
+
+                if explicit_stock is not None and target_branch is not None:
+                    conn.execute(
+                        text(
+                            "INSERT INTO branch_inventory "
+                            "(id, company_id, branch_id, product_id, stock_qty, updated_at) "
+                            "VALUES (:id, :cid, :bid, :pid, :qty, NOW()) "
+                            "ON CONFLICT (branch_id, product_id) "
+                            "DO UPDATE SET stock_qty = EXCLUDED.stock_qty, updated_at = NOW()"
+                        ),
+                        {
+                            "id": uuid4(),
+                            "cid": ctx.company_id,
+                            "bid": target_branch,
+                            "pid": product_id,
+                            "qty": explicit_stock,
+                        },
+                    )
+                    conn.execute(
+                        text(
+                            "UPDATE products "
+                            "SET stock_qty = COALESCE("
+                            "(SELECT SUM(stock_qty) FROM branch_inventory "
+                            "WHERE product_id = :pid_sum), 0) "
+                            "WHERE id = :pid_upd"
+                        ),
+                        {"pid_sum": product_id, "pid_upd": product_id},
+                    )
+
                 return self._fetch_product_by_id(conn, product_id)
         except IntegrityError as exc:
             raise ValidationError("Invalid branch_id or category_id reference") from exc
@@ -585,34 +624,68 @@ class SqlAlchemyCommerceRepository:
         if not items:
             raise ValidationError("Order must contain at least one item")
         resolved_branch = (
-            UUID(branch_id)
+            _parse_uuid(branch_id, "branch_id")
             if branch_id
             else SqlAlchemyBranchRepository().get_default_branch_id(ctx)
         )
+        parsed_items: list[tuple[UUID, int]] = []
+        qty_by_product: dict[UUID, int] = {}
+        for item in items:
+            pid = _parse_uuid(str(item["product_id"]), "product_id")
+            qty = int(item["quantity"])
+            if qty < 1:
+                raise ValidationError("Order item quantity must be at least 1")
+            parsed_items.append((pid, qty))
+            qty_by_product[pid] = qty_by_product.get(pid, 0) + qty
+
         order_id = uuid4()
         order_number = f"ORD-{ctx.slug[:4].upper()}-{str(order_id)[:6].upper()}"
         intent_id = f"pi_order_{str(uuid4())[:12]}"
 
         with company_session(ctx) as conn:
-            total_cents = 0
-            resolved: list[dict[str, Any]] = []
-            for item in items:
-                qty = int(item["quantity"])
+            prod_by_id: dict[UUID, Any] = {}
+            has_branch_inv: dict[UUID, bool] = {}
+
+            # Lock products and branch_inventory in deterministic UUID order to prevent deadlocks
+            for pid in sorted(qty_by_product.keys()):
+                needed_qty = qty_by_product[pid]
                 prod = (
                     conn.execute(
                         text(
                             "SELECT id, name, sku, price_cents, stock_qty "
-                            "FROM products WHERE id = :pid"
+                            "FROM products WHERE id = :pid FOR UPDATE"
                         ),
-                        {"pid": UUID(str(item["product_id"]))},
+                        {"pid": pid},
                     )
                     .mappings()
                     .first()
                 )
                 if not prod:
-                    raise NotFoundError(f"Product {item['product_id']} not found")
-                if int(prod["stock_qty"]) < qty:
+                    raise NotFoundError(f"Product {pid} not found")
+
+                branch_inv = (
+                    conn.execute(
+                        text(
+                            "SELECT id, stock_qty FROM branch_inventory "
+                            "WHERE branch_id = :bid AND product_id = :pid FOR UPDATE"
+                        ),
+                        {"bid": resolved_branch, "pid": pid},
+                    )
+                    .mappings()
+                    .first()
+                )
+                if branch_inv is not None and int(branch_inv["stock_qty"]) < needed_qty:
+                    raise ValidationError(f"Insufficient branch stock for {prod['name']}")
+                if int(prod["stock_qty"]) < needed_qty:
                     raise ValidationError(f"Insufficient stock for {prod['name']}")
+
+                prod_by_id[pid] = prod
+                has_branch_inv[pid] = branch_inv is not None
+
+            total_cents = 0
+            resolved: list[dict[str, Any]] = []
+            for pid, qty in parsed_items:
+                prod = prod_by_id[pid]
                 total_cents += int(prod["price_cents"]) * qty
                 resolved.append(
                     {
@@ -661,23 +734,25 @@ class SqlAlchemyCommerceRepository:
                         "price": ri["unit_price_cents"],
                     },
                 )
+            for pid in sorted(qty_by_product.keys()):
+                total_qty = qty_by_product[pid]
                 conn.execute(
                     text("UPDATE products SET stock_qty = stock_qty - :qty WHERE id = :pid"),
-                    {"qty": ri["quantity"], "pid": ri["product_id"]},
+                    {"qty": total_qty, "pid": pid},
                 )
-                conn.execute(
-                    text(
-                        "UPDATE branch_inventory "
-                        "SET stock_qty = stock_qty - :qty_dec, updated_at = NOW() "
-                        "WHERE branch_id = :bid AND product_id = :pid AND stock_qty >= :qty_min"
-                    ),
-                    {
-                        "qty_dec": ri["quantity"],
-                        "qty_min": ri["quantity"],
-                        "bid": resolved_branch,
-                        "pid": ri["product_id"],
-                    },
-                )
+                if has_branch_inv[pid]:
+                    conn.execute(
+                        text(
+                            "UPDATE branch_inventory "
+                            "SET stock_qty = stock_qty - :qty_dec, updated_at = NOW() "
+                            "WHERE branch_id = :bid AND product_id = :pid"
+                        ),
+                        {
+                            "qty_dec": total_qty,
+                            "bid": resolved_branch,
+                            "pid": pid,
+                        },
+                    )
 
         return {
             "order_id": str(order_id),

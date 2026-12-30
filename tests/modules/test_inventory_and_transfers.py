@@ -408,3 +408,145 @@ def test_commerce_order_and_full_refund_sync_branch_inventory(client: TestClient
                 )
         if product_id:
             client.delete(f"/api/admin/products/{product_id}", headers=owner_headers)
+
+
+def test_order_branch_stock_validation_product_update_sync_and_inventory_search(
+    client: TestClient,
+) -> None:
+    owner_token = login_as(client, "owner@kuro.dev")
+    owner_headers = {"Authorization": f"Bearer {owner_token}", "X-Company-Slug": "kuro-group"}
+    branch_a, branch_b = _get_two_active_branches(client, owner_headers)
+    branch_a_id = branch_a["id"]
+    branch_b_id = branch_b["id"]
+
+    tag = uuid4().hex[:6].upper()
+    sku = f"LOCK-{tag}"
+    prod_name = f"BranchLock Vest {tag}"
+    product_id: str | None = None
+    order_id: str | None = None
+
+    try:
+        # 1. Create branch-scoped product on Branch A with stock_qty = 10
+        prod_resp = client.post(
+            "/api/admin/products",
+            headers=owner_headers,
+            json={
+                "sku": sku,
+                "name": prod_name,
+                "branch_id": branch_a_id,
+                "price_cents": 8000,
+                "stock_qty": 10,
+            },
+        )
+        assert prod_resp.status_code == 201, prod_resp.text
+        product_id = prod_resp.json()["id"]
+
+        # Transfer 7 units Branch A -> Branch B (Branch A = 3, Branch B = 7, total = 10)
+        tr_resp = client.post(
+            "/api/admin/inventory/transfers",
+            headers=owner_headers,
+            json={
+                "product_id": product_id,
+                "from_branch_id": branch_a_id,
+                "to_branch_id": branch_b_id,
+                "quantity": 7,
+                "notes": "Split stock across branches",
+            },
+        )
+        assert tr_resp.status_code == 201, tr_resp.text
+
+        # 2. Ordering qty=5 from Branch A (which only has 3, even though total=10) MUST fail 422
+        oversell = client.post(
+            "/api/storefront/orders",
+            headers={"X-Company-Slug": "kuro-group"},
+            json={
+                "branch_id": branch_a_id,
+                "customer_name": "Oversell Tester",
+                "customer_email": "oversell@example.test",
+                "items": [{"product_id": product_id, "quantity": 5}],
+            },
+        )
+        assert oversell.status_code == 422, oversell.text
+
+        # Verify zero desync: Branch A still 3, Branch B still 7, product total still 10
+        inv_check = client.get(
+            f"/api/admin/inventory?product_id={product_id}",
+            headers=owner_headers,
+        ).json()
+        by_branch = {r["branch_id"]: r["stock_qty"] for r in inv_check}
+        assert by_branch[branch_a_id] == 3
+        assert by_branch[branch_b_id] == 7
+        prods = client.get(f"/api/admin/products?q={sku}", headers=owner_headers).json()
+        assert prods[0]["stock_qty"] == 10
+
+        # 3. Valid order of qty=2 at Branch A succeeds and decrements
+        #    both Branch A (3->1) and total (10->8)
+        ok_order = client.post(
+            "/api/storefront/orders",
+            headers={"X-Company-Slug": "kuro-group"},
+            json={
+                "branch_id": branch_a_id,
+                "customer_name": "Valid Branch Buyer",
+                "customer_email": "valid-branch@example.test",
+                "items": [{"product_id": product_id, "quantity": 2}],
+            },
+        )
+        assert ok_order.status_code == 201, ok_order.text
+        order_id = ok_order.json()["order_id"]
+
+        inv_after_order = client.get(
+            f"/api/admin/inventory?product_id={product_id}",
+            headers=owner_headers,
+        ).json()
+        by_branch_after = {r["branch_id"]: r["stock_qty"] for r in inv_after_order}
+        assert by_branch_after[branch_a_id] == 1
+        assert by_branch_after[branch_b_id] == 7
+        prods_after = client.get(f"/api/admin/products?q={sku}", headers=owner_headers).json()
+        assert prods_after[0]["stock_qty"] == 8
+
+        # 4. PATCH /api/admin/products/{id} with stock_qty=15 on branch-scoped product
+        #    must upsert Branch A branch_inventory to 15 and keep products.stock_qty = 15 + 7 = 22
+        patch_resp = client.patch(
+            f"/api/admin/products/{product_id}",
+            headers=owner_headers,
+            json={"stock_qty": 15},
+        )
+        assert patch_resp.status_code == 200, patch_resp.text
+        assert patch_resp.json()["stock_qty"] == 22
+
+        inv_after_patch = client.get(
+            f"/api/admin/inventory?product_id={product_id}",
+            headers=owner_headers,
+        ).json()
+        by_branch_patch = {r["branch_id"]: r["stock_qty"] for r in inv_after_patch}
+        assert by_branch_patch[branch_a_id] == 15
+        assert by_branch_patch[branch_b_id] == 7
+
+        # 5. GET /api/admin/inventory?q=... filters by SKU, product name, and branch name
+        by_sku = client.get(f"/api/admin/inventory?q={sku.lower()}", headers=owner_headers)
+        assert by_sku.status_code == 200, by_sku.text
+        assert len(by_sku.json()) == 2
+        assert all(r["sku"] == sku for r in by_sku.json())
+
+        by_name = client.get(
+            f"/api/admin/inventory?q=BranchLock Vest {tag}",
+            headers=owner_headers,
+        )
+        assert by_name.status_code == 200, by_name.text
+        assert len(by_name.json()) == 2
+        assert all(r["product_id"] == product_id for r in by_name.json())
+
+        by_branch_name = client.get(
+            f"/api/admin/inventory?product_id={product_id}&q={branch_b['name']}",
+            headers=owner_headers,
+        )
+        assert by_branch_name.status_code == 200, by_branch_name.text
+        assert len(by_branch_name.json()) == 1
+        assert by_branch_name.json()[0]["branch_id"] == branch_b_id
+    finally:
+        if order_id:
+            ctx = SqlAlchemyCompanyRepository().get_active_company_by_slug("kuro-group")
+            with company_session(ctx) as conn:
+                conn.execute(text("DELETE FROM orders WHERE id = :oid"), {"oid": UUID(order_id)})
+        if product_id:
+            client.delete(f"/api/admin/products/{product_id}", headers=owner_headers)

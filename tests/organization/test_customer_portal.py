@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
+import jwt
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
 from app.shared_kernel.domain.exceptions import AuthenticationError
+from app.shared_kernel.infrastructure.config import get_settings
 from app.shared_kernel.infrastructure.db.session import control_session
 from app.shared_kernel.infrastructure.payment.sandbox_gateway import SandboxPaymentGateway
 from app.shared_kernel.infrastructure.security.jwt_service import (
@@ -45,6 +48,30 @@ def test_customer_portal_jwt_token_use_isolation(client: TestClient) -> None:
     admin_tok = login_as(client, "owner@kuro.dev")
     with pytest.raises(AuthenticationError):
         decode_customer_portal_token(admin_tok)
+
+    # Unexpected token_use (anything not in (None, "access")) must be rejected
+    settings = get_settings()
+    now = datetime.now(UTC)
+    base_claims = {
+        "sub": str(uuid4()),
+        "email": "test@kuro.dev",
+        "full_name": "Test User",
+        "is_platform_admin": False,
+        "memberships": {},
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(minutes=10)).timestamp()),
+    }
+    refresh_tok = str(
+        jwt.encode({**base_claims, "token_use": "refresh"}, settings.jwt_secret, algorithm="HS256")
+    )
+    with pytest.raises(AuthenticationError):
+        decode_access_token(refresh_tok)
+
+    explicit_access_tok = str(
+        jwt.encode({**base_claims, "token_use": "access"}, settings.jwt_secret, algorithm="HS256")
+    )
+    decoded_access = decode_access_token(explicit_access_tok)
+    assert decoded_access.email == "test@kuro.dev"
 
 
 def test_customer_portal_otp_orders_lookups_and_security_isolation(client: TestClient) -> None:
@@ -243,15 +270,34 @@ def test_customer_portal_otp_orders_lookups_and_security_isolation(client: TestC
         orders_a = orders_a_resp.json()
         assert len(orders_a) == 1
         fetched_order = orders_a[0]
+        assert set(fetched_order.keys()) == {
+            "id",
+            "order_number",
+            "branch_name",
+            "status",
+            "payment_status",
+            "total_cents",
+            "refunded_cents",
+            "currency",
+            "created_at",
+            "items",
+            "refunds",
+        }
+        assert "commission_cents" not in fetched_order
+        assert "notes" not in fetched_order
         assert fetched_order["id"] == order_id
         assert fetched_order["order_number"] == order_number
-        assert fetched_order["customer_email"] == cust_a
         assert fetched_order["branch_name"]
         assert len(fetched_order["items"]) == 1
         assert fetched_order["items"][0]["sku"] == sku
         assert fetched_order["items"][0]["quantity"] == 1
         assert len(fetched_order["refunds"]) == 1
-        assert fetched_order["refunds"][0]["amount_cents"] == 1000
+        fetched_refund = fetched_order["refunds"][0]
+        assert set(fetched_refund.keys()) == {"amount_cents", "reason", "created_at"}
+        assert "commission_reversal_cents" not in fetched_refund
+        assert "restock_items" not in fetched_refund
+        assert "refunded_by_email" not in fetched_refund
+        assert fetched_refund["amount_cents"] == 1000
 
         # Bearer header also works
         orders_a_bearer = client.get(
@@ -354,3 +400,67 @@ def test_customer_portal_otp_orders_lookups_and_security_isolation(client: TestC
             )
         if created_product_id:
             client.delete(f"/api/admin/products/{created_product_id}", headers=kuro_owner)
+
+
+def test_customer_otp_prior_invalidation_and_sandbox_hint_gating(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    test_email = f"otp-gate-{uuid4().hex[:8]}@example.test"
+    kuro_public = {"X-Company-Slug": "kuro-group"}
+
+    try:
+        # 1. Request OTP #1, then immediately request OTP #2 -> OTP #1 must be invalidated
+        req1 = client.post(
+            "/api/public/customer/request-code",
+            headers=kuro_public,
+            json={"email": test_email},
+        )
+        assert req1.status_code == 200, req1.text
+        otp1 = str(req1.json()["sandbox_otp_hint"])
+
+        req2 = client.post(
+            "/api/public/customer/request-code",
+            headers=kuro_public,
+            json={"email": test_email},
+        )
+        assert req2.status_code == 200, req2.text
+        otp2 = str(req2.json()["sandbox_otp_hint"])
+
+        # Prior unconsumed OTP #1 must fail with 401 (unless randomly identical, rare 1e-6)
+        if otp1 != otp2:
+            old_verify = client.post(
+                "/api/public/customer/verify",
+                headers=kuro_public,
+                json={"email": test_email, "code": otp1},
+            )
+            assert old_verify.status_code == 401, old_verify.text
+
+        # Latest OTP #2 succeeds
+        new_verify = client.post(
+            "/api/public/customer/verify",
+            headers=kuro_public,
+            json={"email": test_email, "code": otp2},
+        )
+        assert new_verify.status_code == 200, new_verify.text
+
+        # 2. When ALLOW_SANDBOX_OTP_HINT=false, response MUST omit sandbox_otp_hint
+        monkeypatch.setenv("ALLOW_SANDBOX_OTP_HINT", "false")
+        get_settings.cache_clear()
+        req_prod = client.post(
+            "/api/public/customer/request-code",
+            headers=kuro_public,
+            json={"email": test_email},
+        )
+        assert req_prod.status_code == 200, req_prod.text
+        prod_body = req_prod.json()
+        assert prod_body["status"] == "sent"
+        assert prod_body["email"] == test_email
+        assert "sandbox_otp_hint" not in prod_body
+    finally:
+        monkeypatch.delenv("ALLOW_SANDBOX_OTP_HINT", raising=False)
+        get_settings.cache_clear()
+        with control_session() as conn:
+            conn.execute(
+                text("DELETE FROM public.customer_otp_codes WHERE lower(email) = lower(:email)"),
+                {"email": test_email},
+            )

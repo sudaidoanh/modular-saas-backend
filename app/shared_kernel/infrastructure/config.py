@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     jwt_secret: str = "dev-modular-saas-jwt-secret-change-in-prod"
     jwt_expire_minutes: int = 480
     payment_webhook_secret: str = "dev-sandbox-hmac-secret-2026"
+    allow_sandbox_otp_hint: bool = True
 
     smtp_host: str = "localhost"
     smtp_port: int = 1025

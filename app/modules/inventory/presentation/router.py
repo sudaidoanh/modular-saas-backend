@@ -55,6 +55,7 @@ class SqlAlchemyInventoryRepository:
         ctx: CompanyContext,
         branch_id: str | None = None,
         product_id: str | None = None,
+        q: str | None = None,
     ) -> list[dict[str, Any]]:
         query = (
             "SELECT bi.id, bi.branch_id, b.name AS branch_name, b.code AS branch_code, "
@@ -71,6 +72,13 @@ class SqlAlchemyInventoryRepository:
         if product_id:
             query += "AND bi.product_id = :pid "
             params["pid"] = _parse_uuid(product_id, "product_id")
+        clean_q = q.strip() if q else ""
+        if clean_q:
+            pattern = f"%{clean_q}%"
+            query += "AND (p.sku ILIKE :q_sku OR p.name ILIKE :q_name OR b.name ILIKE :q_branch) "
+            params["q_sku"] = pattern
+            params["q_name"] = pattern
+            params["q_branch"] = pattern
         query += "ORDER BY p.sku ASC, b.is_headquarters DESC, b.name ASC"
 
         with company_session(ctx) as conn:
@@ -371,6 +379,7 @@ class SqlAlchemyInventoryRepository:
 def list_inventory(
     branch_id: str | None = None,
     product_id: str | None = None,
+    q: str | None = None,
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_READ)),
 ) -> list[dict[str, Any]]:
@@ -380,6 +389,7 @@ def list_inventory(
             ctx,
             branch_id=effective_branch,
             product_id=product_id,
+            q=q,
         )
     except DomainError as exc:
         raise_http_from_domain(exc)

@@ -97,7 +97,7 @@ class SqlAlchemyWorkspaceRepository:
                     .all()
                 )
                 product_skus = [
-                    {"sku": str(r["sku"]), "created_at": r["created_at"].isoformat()}
+                    {"sku": str(r["sku"]), "updated_at": r["created_at"].isoformat()}
                     for r in prod_rows
                 ]
             if ctx.has_module(ModuleKey.BLOG):

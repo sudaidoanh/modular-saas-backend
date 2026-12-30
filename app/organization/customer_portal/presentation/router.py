@@ -17,6 +17,7 @@ from app.shared_kernel.domain.exceptions import (
     ValidationError,
 )
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.config import get_settings
 from app.shared_kernel.infrastructure.db.session import company_session, control_session
 from app.shared_kernel.infrastructure.mail.smtp_mail import SmtpMailAdapter
 from app.shared_kernel.infrastructure.security.jwt_service import (
@@ -96,6 +97,19 @@ class SqlAlchemyCustomerPortalRepository:
         with control_session() as conn:
             conn.execute(
                 text(
+                    "UPDATE public.customer_otp_codes "
+                    "SET consumed_at = NOW() "
+                    "WHERE company_id = :cid "
+                    "  AND lower(email) = lower(:email) "
+                    "  AND consumed_at IS NULL"
+                ),
+                {
+                    "cid": ctx.company_id,
+                    "email": norm_email,
+                },
+            )
+            conn.execute(
+                text(
                     "INSERT INTO public.customer_otp_codes "
                     "(id, company_id, email, code_hash, expires_at) "
                     "VALUES (:id, :cid, :email, :chash, NOW() + INTERVAL '10 minutes')"
@@ -126,12 +140,14 @@ class SqlAlchemyCustomerPortalRepository:
                 ctx.slug,
             )
 
-        return {
+        response: dict[str, Any] = {
             "status": "sent",
             "email": norm_email,
             "expires_in_seconds": 600,
-            "sandbox_otp_hint": code,
         }
+        if get_settings().allow_sandbox_otp_hint:
+            response["sandbox_otp_hint"] = code
+        return response
 
     def verify_code(self, ctx: CompanyContext, email: str, code: str) -> dict[str, Any]:
         norm_email = _normalize_email(email)
@@ -176,10 +192,9 @@ class SqlAlchemyCustomerPortalRepository:
             order_rows = (
                 conn.execute(
                     text(
-                        "SELECT o.id, o.branch_id, b.name AS branch_name, o.order_number, "
-                        "o.customer_email, o.customer_name, o.status, o.payment_status, "
-                        "o.total_cents, o.commission_cents, o.refunded_cents, o.currency, "
-                        "o.notes, o.created_at, o.updated_at "
+                        "SELECT o.id, b.name AS branch_name, o.order_number, "
+                        "o.status, o.payment_status, o.total_cents, o.refunded_cents, "
+                        "o.currency, o.created_at "
                         "FROM orders o "
                         "JOIN branches b ON b.id = o.branch_id "
                         "WHERE lower(o.customer_email) = lower(:email) "
@@ -213,9 +228,7 @@ class SqlAlchemyCustomerPortalRepository:
             refund_rows = (
                 conn.execute(
                     text(
-                        "SELECT id, order_id, branch_id, amount_cents, "
-                        "commission_reversal_cents, reason, restock_items, "
-                        "refunded_by_email, created_at "
+                        "SELECT order_id, amount_cents, reason, created_at "
                         "FROM order_refunds "
                         "WHERE order_id IN :oids "
                         "ORDER BY created_at DESC"
@@ -245,14 +258,8 @@ class SqlAlchemyCustomerPortalRepository:
             oid_str = str(ref["order_id"])
             refunds_by_order.setdefault(oid_str, []).append(
                 {
-                    "id": str(ref["id"]),
-                    "order_id": oid_str,
-                    "branch_id": str(ref["branch_id"]),
                     "amount_cents": int(ref["amount_cents"]),
-                    "commission_reversal_cents": int(ref["commission_reversal_cents"]),
                     "reason": str(ref["reason"]),
-                    "restock_items": bool(ref["restock_items"]),
-                    "refunded_by_email": str(ref["refunded_by_email"]),
                     "created_at": ref["created_at"].isoformat(),
                 }
             )
@@ -263,20 +270,14 @@ class SqlAlchemyCustomerPortalRepository:
             result.append(
                 {
                     "id": oid_str,
-                    "branch_id": str(row["branch_id"]),
-                    "branch_name": str(row["branch_name"]),
                     "order_number": str(row["order_number"]),
-                    "customer_email": str(row["customer_email"]),
-                    "customer_name": str(row["customer_name"]),
+                    "branch_name": str(row["branch_name"]),
                     "status": str(row["status"]),
                     "payment_status": str(row["payment_status"]),
                     "total_cents": int(row["total_cents"]),
-                    "commission_cents": int(row["commission_cents"]),
                     "refunded_cents": int(row["refunded_cents"]),
                     "currency": str(row["currency"]),
-                    "notes": str(row["notes"]),
                     "created_at": row["created_at"].isoformat(),
-                    "updated_at": row["updated_at"].isoformat(),
                     "items": items_by_order.get(oid_str, []),
                     "refunds": refunds_by_order.get(oid_str, []),
                 }

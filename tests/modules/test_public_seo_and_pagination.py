@@ -103,8 +103,13 @@ def test_public_product_detail_and_inactive_exclusion(client: TestClient) -> Non
 
         sitemap_visible = client.get("/api/public/sitemap-data", headers=pub_headers)
         assert sitemap_visible.status_code == 200, sitemap_visible.text
-        visible_skus = {p["sku"] for p in sitemap_visible.json()["product_skus"]}
+        visible_products = sitemap_visible.json()["product_skus"]
+        visible_skus = {p["sku"] for p in visible_products}
         assert temp_sku in visible_skus
+        matched_item = next(p for p in visible_products if p["sku"] == temp_sku)
+        assert "updated_at" in matched_item
+        assert "created_at" not in matched_item
+        assert all("updated_at" in p for p in visible_products)
     finally:
         if product_id:
             client.delete(f"/api/admin/products/{product_id}", headers=owner_headers)
@@ -300,3 +305,30 @@ def test_admin_search_filter_and_pagination_headers(client: TestClient) -> None:
         "finance" in (e["department"] + e["full_name"] + e["email"] + e["employee_code"]).lower()
         for e in emp_search.json()
     )
+
+
+def test_suspended_company_sitemap_returns_404(client: TestClient) -> None:
+    repo = SqlAlchemyCompanyRepository()
+    volt = repo.get_active_company_by_slug("volt-labs")
+    platform_token = login_as(client, "platform@nexus.dev")
+    platform_headers = {"Authorization": f"Bearer {platform_token}"}
+
+    try:
+        suspend_resp = client.patch(
+            f"/api/platform/companies/{volt.company_id}/status",
+            headers=platform_headers,
+            json={"status": "suspended"},
+        )
+        assert suspend_resp.status_code == 200, suspend_resp.text
+
+        sitemap_resp = client.get(
+            "/api/public/sitemap-data",
+            headers={"X-Company-Slug": "volt-labs"},
+        )
+        assert sitemap_resp.status_code == 404, sitemap_resp.text
+    finally:
+        client.patch(
+            f"/api/platform/companies/{volt.company_id}/status",
+            headers=platform_headers,
+            json={"status": "active"},
+        )

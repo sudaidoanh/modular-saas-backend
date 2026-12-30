@@ -59,8 +59,11 @@ def decode_access_token(token: str) -> AuthPrincipal:
     except Exception as exc:
         raise AuthenticationError(f"Invalid or expired token: {exc}") from exc
 
-    if payload.get("token_use") == "customer_portal":
-        raise AuthenticationError("Customer portal tokens cannot access admin APIs")
+    token_use = payload.get("token_use")
+    if token_use not in (None, "access"):
+        if token_use == "customer_portal":
+            raise AuthenticationError("Customer portal tokens cannot access admin APIs")
+        raise AuthenticationError(f"Invalid access token use: '{token_use}'")
 
     try:
         raw_memberships: dict[str, dict[str, Any]] = payload.get("memberships") or {}
