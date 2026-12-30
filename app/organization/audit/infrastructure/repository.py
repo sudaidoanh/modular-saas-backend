@@ -4,12 +4,13 @@ import json
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import Connection, text
+from sqlalchemy import Connection, event, text
 
 from app.shared_kernel.domain.exceptions import ValidationError
 from app.shared_kernel.domain.ports import MailPort
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.session import company_session
+from app.shared_kernel.infrastructure.realtime.dynamic_outbox_queue import dynamic_outbox_queue
 
 
 def _parse_uuid(value: str, field_name: str) -> UUID:
@@ -237,6 +238,18 @@ class SqlAlchemyOutboxRepository:
             "created_at": row["created_at"].isoformat(),
         }
 
+    @staticmethod
+    def _schedule_post_commit_dispatch(conn: Connection, company_slug: str, event_id: str) -> None:
+        pending = conn.info.get("pending_outbox_dispatches")
+        if isinstance(pending, list):
+            pending.append((company_slug, event_id))
+            return
+
+        def _on_commit(_committed_conn: Connection) -> None:
+            dynamic_outbox_queue.dispatch_if_enabled(company_slug, event_id)
+
+        event.listen(conn, "commit", _on_commit, once=True)
+
     def enqueue_event(
         self,
         ctx: CompanyContext,
@@ -248,7 +261,7 @@ class SqlAlchemyOutboxRepository:
         conn: Connection | None = None,
     ) -> dict[str, Any]:
         if conn is not None:
-            return self._insert_outbox_row(
+            row = self._insert_outbox_row(
                 conn,
                 ctx,
                 aggregate_type=aggregate_type,
@@ -257,8 +270,10 @@ class SqlAlchemyOutboxRepository:
                 payload=payload,
                 max_attempts=max_attempts,
             )
+            self._schedule_post_commit_dispatch(conn, ctx.slug, str(row["id"]))
+            return row
         with company_session(ctx) as session_conn:
-            return self._insert_outbox_row(
+            row = self._insert_outbox_row(
                 session_conn,
                 ctx,
                 aggregate_type=aggregate_type,
@@ -267,6 +282,8 @@ class SqlAlchemyOutboxRepository:
                 payload=payload,
                 max_attempts=max_attempts,
             )
+            self._schedule_post_commit_dispatch(session_conn, ctx.slug, str(row["id"]))
+            return row
 
     def list_events_paginated(
         self,
@@ -330,6 +347,7 @@ class SqlAlchemyOutboxRepository:
         mail: MailPort,
         max_batch: int = 50,
         retry_backoff_seconds: int = 0,
+        target_event_id: str | None = None,
     ) -> dict[str, int]:
         relayed_count = 0
         failed_count = 0
@@ -337,10 +355,35 @@ class SqlAlchemyOutboxRepository:
         backoff_secs = max(0, int(retry_backoff_seconds))
         attempted_ids: list[UUID] = []
 
-        for _ in range(max(0, int(max_batch))):
+        target_uuid: UUID | None = None
+        if target_event_id:
+            try:
+                target_uuid = UUID(str(target_event_id))
+            except ValueError:
+                target_uuid = None
+
+        iterations = 1 if target_uuid is not None else max(0, int(max_batch))
+        for _ in range(iterations):
             # 1. Short-lived claim transaction: lock 1 pending row and mark 'processing'
             with company_session(ctx) as conn:
-                if attempted_ids:
+                if target_uuid is not None:
+                    row = (
+                        conn.execute(
+                            text(
+                                "SELECT id, aggregate_type, aggregate_id, event_type, "
+                                "payload_json, attempts, max_attempts "
+                                "FROM outbox_events "
+                                "WHERE id = :target_id AND status = 'pending' "
+                                "AND available_at <= NOW() "
+                                "LIMIT 1 "
+                                "FOR UPDATE SKIP LOCKED"
+                            ),
+                            {"target_id": target_uuid},
+                        )
+                        .mappings()
+                        .first()
+                    )
+                elif attempted_ids:
                     row = (
                         conn.execute(
                             text(

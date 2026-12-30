@@ -166,3 +166,25 @@ def platform_migrations_run(
     _admin: AuthPrincipal = Depends(require_platform_admin),
 ) -> dict[str, Any]:
     return PlatformApplicationService().run_migrations()
+
+
+@router.get("/api/platform/ops/outbox-queues")
+def platform_outbox_queues(
+    _admin: AuthPrincipal = Depends(require_platform_admin),
+) -> dict[str, Any]:
+    return PlatformApplicationService().get_outbox_queue_telemetry()
+
+
+@router.get("/api/platform/notifications")
+def list_platform_notifications(
+    limit: int = Query(default=30, ge=1, le=50),
+    _admin: AuthPrincipal = Depends(require_platform_admin),
+) -> dict[str, Any]:
+    return PlatformApplicationService().list_platform_notifications(limit=limit)
+
+
+@router.post("/api/platform/notifications/read-all")
+def mark_platform_notifications_read(
+    _admin: AuthPrincipal = Depends(require_platform_admin),
+) -> dict[str, int]:
+    return PlatformApplicationService().mark_platform_notifications_read()

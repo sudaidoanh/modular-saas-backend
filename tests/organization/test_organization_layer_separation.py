@@ -10,6 +10,7 @@ from scripts.check_architecture import scan_tree
 
 from app.organization.audit.application.service import AuditApplicationService
 from app.organization.audit.presentation import router as audit_router
+from app.organization.audit.presentation import ws_router as audit_ws_router
 from app.organization.audit.presentation.validators import require_company_wide_outbox_scope
 from app.organization.branches.application.service import BranchApplicationService
 from app.organization.branches.presentation import router as branches_router
@@ -66,7 +67,8 @@ def test_organization_schemas_and_routers_exist_with_expected_routes() -> None:
     assert len(isolation_router.router.routes) == 5
     assert len(identity_router.router.routes) == 8
     assert len(customer_portal_router.router.routes) == 4
-    assert len(audit_router.router.routes) == 3
+    assert len(audit_router.router.routes) == 7
+    assert len(audit_ws_router.router.routes) == 1
 
 
 def test_organization_validators_enforce_scope_and_domain_invariants() -> None:

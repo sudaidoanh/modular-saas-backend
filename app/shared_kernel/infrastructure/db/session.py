@@ -108,6 +108,7 @@ def control_session() -> Iterator[Connection]:
 def company_session(company_ctx: CompanyContext) -> Iterator[Connection]:
     """Fail-closed 3-layer isolated company transaction (schema-per-company + FORCE RLS)."""
     safe_schema = assert_safe_schema_name(company_ctx.schema_name)
+    pending_dispatches: list[tuple[str, str]] = []
 
     with get_app_engine().begin() as conn:
         conn.execute(text(f"SET LOCAL search_path TO {safe_schema}, public"))
@@ -138,4 +139,16 @@ def company_session(company_ctx: CompanyContext) -> Iterator[Connection]:
                 f"Fail-closed: app.current_company_id mismatch ({active_cid})"
             )
 
-        yield conn
+        conn.info["pending_outbox_dispatches"] = pending_dispatches
+        try:
+            yield conn
+        finally:
+            conn.info.pop("pending_outbox_dispatches", None)
+
+    if pending_dispatches:
+        from app.shared_kernel.infrastructure.realtime.dynamic_outbox_queue import (
+            dynamic_outbox_queue,
+        )
+
+        for company_slug, event_id in pending_dispatches:
+            dynamic_outbox_queue.dispatch_if_enabled(company_slug, event_id)

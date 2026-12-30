@@ -46,6 +46,13 @@ class Settings(BaseSettings):
     smtp_from: str = "noreply@modular-saas.localhost"
     mailpit_ui_url: str = "http://localhost:8025"
 
+    outbox_auto_dispatch: bool = True
+    outbox_min_queues: int = 1
+    outbox_max_queues: int = 8
+    outbox_scale_up_depth_threshold: int = 4
+    outbox_scale_up_latency_ms: float = 250.0
+    outbox_scale_down_idle_seconds: float = 30.0
+
     cloud_provider: str = CloudProviderKind.LOCAL.value
     local_storage_dir: str = ".local_storage"
 

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from typing import Any
 from uuid import UUID, uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
@@ -16,8 +18,19 @@ from app.organization.audit.infrastructure.repository import (
 from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
 from app.shared_kernel.infrastructure.db.session import company_session, control_session
 from app.shared_kernel.infrastructure.payment.sandbox_gateway import SandboxPaymentGateway
+from app.shared_kernel.infrastructure.realtime.dynamic_outbox_queue import dynamic_outbox_queue
 from app.shared_kernel.presentation.dependencies import get_mail_adapter
 from tests.conftest import login_as
+
+
+@pytest.fixture(autouse=True)
+def _pause_outbox_auto_dispatch_for_manual_relay_tests() -> Iterator[None]:
+    dynamic_outbox_queue.pause_auto_dispatch()
+    dynamic_outbox_queue.wait_until_idle(timeout=5.0)
+    try:
+        yield
+    finally:
+        dynamic_outbox_queue.resume_auto_dispatch()
 
 
 def _send_signed_webhook(
