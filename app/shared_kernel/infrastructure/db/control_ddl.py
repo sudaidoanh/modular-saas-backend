@@ -286,6 +286,62 @@ ALTER TABLE public.schema_migration_history
 ALTER TABLE public.schema_migration_history
     ADD COLUMN IF NOT EXISTS executed_by_role VARCHAR(40) NOT NULL DEFAULT 'msb_owner';
 
+CREATE TABLE IF NOT EXISTS public.platform_messages (
+    id UUID PRIMARY KEY,
+    room_key VARCHAR(80) NOT NULL DEFAULT 'ops-general',
+    sender_user_id UUID NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+    sender_email VARCHAR(160) NOT NULL,
+    sender_name VARCHAR(120) NOT NULL DEFAULT '',
+    recipient_user_id UUID REFERENCES public.users(id) ON DELETE SET NULL,
+    body TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_platform_messages_room_created
+    ON public.platform_messages (room_key, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS public.support_tickets (
+    id UUID PRIMARY KEY,
+    ticket_number VARCHAR(32) NOT NULL UNIQUE,
+    company_id UUID NOT NULL REFERENCES public.companies(id) ON DELETE CASCADE,
+    company_slug VARCHAR(64) NOT NULL,
+    company_name VARCHAR(120) NOT NULL,
+    created_by_user_id UUID NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+    created_by_email VARCHAR(160) NOT NULL,
+    subject VARCHAR(200) NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    category VARCHAR(32) NOT NULL DEFAULT 'investigation',
+    priority VARCHAR(24) NOT NULL DEFAULT 'medium',
+    module_code VARCHAR(32) NOT NULL DEFAULT 'general',
+    status VARCHAR(32) NOT NULL DEFAULT 'new',
+    assignee_user_id UUID REFERENCES public.users(id) ON DELETE SET NULL,
+    assignee_email VARCHAR(160),
+    assignee_name VARCHAR(120),
+    resolution_summary TEXT NOT NULL DEFAULT '',
+    version_lock INTEGER NOT NULL DEFAULT 1,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_support_tickets_status_priority_created
+    ON public.support_tickets (status, priority, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_support_tickets_company_status_created
+    ON public.support_tickets (company_id, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS public.support_ticket_messages (
+    id UUID PRIMARY KEY,
+    ticket_id UUID NOT NULL REFERENCES public.support_tickets(id) ON DELETE CASCADE,
+    sender_realm VARCHAR(16) NOT NULL,
+    sender_user_id UUID NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+    sender_email VARCHAR(160) NOT NULL,
+    sender_name VARCHAR(120) NOT NULL DEFAULT '',
+    body TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_support_ticket_msgs_ticket_created
+    ON public.support_ticket_messages (ticket_id, created_at ASC);
+
 GRANT USAGE ON SCHEMA public TO app_runtime, msb_owner;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app_runtime;
 GRANT ALL ON ALL TABLES IN SCHEMA public TO msb_owner;

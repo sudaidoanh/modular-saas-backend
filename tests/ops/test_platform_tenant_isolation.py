@@ -56,6 +56,9 @@ def test_platform_admin_blocked_from_all_tenant_admin_endpoints(client: TestClie
         "/api/admin/blog",
         "/api/admin/lookup/records",
         "/api/admin/audit/logs",
+        "/api/admin/messages/contacts",
+        "/api/admin/messages",
+        "/api/admin/support/tickets",
     ]
     for path in tenant_endpoints:
         resp = client.get(path, headers=headers)
@@ -73,6 +76,10 @@ def test_tenant_user_blocked_from_all_platform_endpoints(client: TestClient) -> 
         "/api/platform/overview",
         "/api/platform/companies",
         "/api/platform/migrations/status",
+        "/api/platform/messages/contacts",
+        "/api/platform/messages",
+        "/api/platform/support/tickets",
+        "/api/platform/support/kanban",
     ]
     for path in platform_endpoints:
         resp = client.get(path, headers=headers)

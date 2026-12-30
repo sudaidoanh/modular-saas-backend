@@ -16,6 +16,7 @@ CORE_COMPANY_TABLES: tuple[str, ...] = (
     "outbox_events",
     "idempotency_keys",
     "maintenance_access_requests",
+    "tenant_messages",
 )
 
 MODULE_TABLE_GROUPS: dict[ModuleKey, tuple[str, ...]] = {
@@ -239,6 +240,21 @@ def _core_ddl(safe: str) -> str:
             ON {safe}.maintenance_access_requests (
                 company_id, technician_user_id, module_code, status, created_at DESC
             );
+
+        CREATE TABLE IF NOT EXISTS {safe}.tenant_messages (
+            id UUID PRIMARY KEY,
+            company_id UUID NOT NULL,
+            room_key VARCHAR(80) NOT NULL DEFAULT 'general',
+            sender_user_id UUID NOT NULL,
+            sender_email VARCHAR(160) NOT NULL,
+            sender_name VARCHAR(120) NOT NULL DEFAULT '',
+            recipient_user_id UUID,
+            body TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_tenant_messages_company_room_created
+            ON {safe}.tenant_messages (company_id, room_key, created_at DESC);
 
         CREATE INDEX IF NOT EXISTS idx_audit_logs_company_branch_created
             ON {safe}.audit_logs (company_id, branch_id, created_at DESC);

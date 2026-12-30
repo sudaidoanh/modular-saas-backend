@@ -1008,6 +1008,7 @@ def bootstrap_and_seed() -> None:
 
     demo_users: list[tuple[str, str, str, bool, list[tuple[str, Role]]]] = [
         ("platform@nexus.dev", "DemoPass123!", "Doanh Su (Platform Operator)", True, []),
+        ("ops@nexus.dev", "DemoPass123!", "Linh Pham (Platform SRE)", True, []),
         (
             "owner@kuro.dev",
             "DemoPass123!",
@@ -1039,6 +1040,7 @@ def bootstrap_and_seed() -> None:
     ]
 
     with admin_transaction() as conn:
+        seeded_user_ids: dict[str, UUID] = {}
         for email, plain_pw, full_name, is_plat, memberships in demo_users:
             row = (
                 conn.execute(
@@ -1049,7 +1051,7 @@ def bootstrap_and_seed() -> None:
                 .first()
             )
             if row:
-                uid = row["id"]
+                uid = UUID(str(row["id"]))
             else:
                 uid = uuid4()
                 conn.execute(
@@ -1065,6 +1067,7 @@ def bootstrap_and_seed() -> None:
                         "pa": is_plat,
                     },
                 )
+            seeded_user_ids[email] = uid
             for cslug, role in memberships:
                 c_ctx = seeded_companies.get(cslug)
                 if c_ctx:
@@ -1077,6 +1080,82 @@ def bootstrap_and_seed() -> None:
                         ),
                         {"id": uuid4(), "uid": uid, "cid": c_ctx.company_id, "role": role.value},
                     )
+
+        # Idempotently seed 1 initial platform ops welcome message
+        plat_uid = seeded_user_ids.get("platform@nexus.dev")
+        if (
+            plat_uid is not None
+            and int(
+                conn.execute(text("SELECT COUNT(*) FROM public.platform_messages")).scalar_one()
+            )
+            == 0
+        ):
+            conn.execute(
+                text(
+                    "INSERT INTO public.platform_messages "
+                    "(id, room_key, sender_user_id, sender_email, sender_name, "
+                    "recipient_user_id, body) "
+                    "VALUES (:id, 'ops-general', :uid, 'platform@nexus.dev', "
+                    "'Doanh Su (Platform Operator)', NULL, :body)"
+                ),
+                {
+                    "id": uuid4(),
+                    "uid": plat_uid,
+                    "body": (
+                        "Welcome to Nexus Platform Operations Chat. Coordinate incident "
+                        "investigations and support Kanban handoffs here."
+                    ),
+                },
+            )
+
+        # Idempotently seed 1 initial support ticket for kuro-group
+        kuro_ctx = seeded_companies.get("kuro-group")
+        kuro_owner_uid = seeded_user_ids.get("owner@kuro.dev")
+        if (
+            kuro_ctx is not None
+            and kuro_owner_uid is not None
+            and int(conn.execute(text("SELECT COUNT(*) FROM public.support_tickets")).scalar_one())
+            == 0
+        ):
+            seed_ticket_id = uuid4()
+            seed_desc = (
+                "Intermittent delay observed on HQ District 1 order confirmation webhooks "
+                "during peak afternoon flash sales. Requesting platform trace review."
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO public.support_tickets "
+                    "(id, ticket_number, company_id, company_slug, company_name, "
+                    "created_by_user_id, created_by_email, subject, description, "
+                    "category, priority, module_code, status) "
+                    "VALUES (:id, 'TKT-KURO01', :cid, :cslug, :cname, :uid, "
+                    "'owner@kuro.dev', :subj, :desc, 'investigation', 'high', 'commerce', 'new')"
+                ),
+                {
+                    "id": seed_ticket_id,
+                    "cid": kuro_ctx.company_id,
+                    "cslug": kuro_ctx.slug,
+                    "cname": kuro_ctx.name,
+                    "uid": kuro_owner_uid,
+                    "subj": "Investigate peak-hour webhook latency on HQ commerce orders",
+                    "desc": seed_desc,
+                },
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO public.support_ticket_messages "
+                    "(id, ticket_id, sender_realm, sender_user_id, sender_email, "
+                    "sender_name, body) "
+                    "VALUES (:id, :tid, 'tenant', :uid, 'owner@kuro.dev', "
+                    "'Minh Le (Kuro Company Owner)', :body)"
+                ),
+                {
+                    "id": uuid4(),
+                    "tid": seed_ticket_id,
+                    "uid": kuro_owner_uid,
+                    "body": seed_desc,
+                },
+            )
 
 
 if __name__ == "__main__":

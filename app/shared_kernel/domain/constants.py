@@ -53,6 +53,7 @@ COMPANY_TABLES: tuple[str, ...] = (
     "outbox_events",
     "idempotency_keys",
     "maintenance_access_requests",
+    "tenant_messages",
 )
 
 
@@ -167,3 +168,27 @@ class JobStatus(StrEnum):
     QUEUED = "queued"
     COMPLETED = "completed"
     DEAD_LETTERED = "dead_lettered"
+
+
+class SupportTicketStatus(StrEnum):
+    NEW = "new"
+    TRIAGING = "triaging"
+    INVESTIGATING = "investigating"
+    WAITING_TENANT = "waiting_tenant"
+    RESOLVED = "resolved"
+    CLOSED = "closed"
+
+
+class SupportTicketPriority(StrEnum):
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    URGENT = "urgent"
+
+
+class SupportTicketCategory(StrEnum):
+    BUG = "bug"
+    INVESTIGATION = "investigation"
+    BILLING = "billing"
+    MODULE_HELP = "module_help"
+    SECURITY = "security"
