@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/sudaidoanh/modular-saas-backend/compare/v0.5.0...v0.6.0) (2026-12-30)
+
+
+### Features
+
+* tenant-aware migrations, audit log, transactional outbox worker & Kubernetes manifests ([#8](https://github.com/sudaidoanh/modular-saas-backend/issues/8)) ([cfd35b7](https://github.com/sudaidoanh/modular-saas-backend/commit/cfd35b77236fb446c560e826bc8c13865c806698))
+
 ## [0.5.0](https://github.com/sudaidoanh/modular-saas-backend/compare/v0.4.0...v0.5.0) (2026-12-30)
 
 
