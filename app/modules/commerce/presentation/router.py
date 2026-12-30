@@ -328,6 +328,7 @@ class SqlAlchemyCommerceRepository:
         branch_id = (
             _parse_uuid(str(data["branch_id"]), "branch_id") if data.get("branch_id") else None
         )
+        stock_qty = int(data.get("stock_qty", 10))
         try:
             with company_session(ctx) as conn:
                 conn.execute(
@@ -345,9 +346,37 @@ class SqlAlchemyCommerceRepository:
                         "name": str(data["name"]).strip(),
                         "desc": str(data.get("description", "")),
                         "price": int(data["price_cents"]),
-                        "stock": int(data.get("stock_qty", 10)),
+                        "stock": stock_qty,
                     },
                 )
+                inv_branch_id = branch_id
+                if inv_branch_id is None:
+                    default_branch = conn.execute(
+                        text(
+                            "SELECT id FROM branches "
+                            "WHERE is_active = TRUE "
+                            "ORDER BY is_headquarters DESC, created_at ASC LIMIT 1"
+                        )
+                    ).first()
+                    if default_branch:
+                        inv_branch_id = UUID(str(default_branch[0]))
+                if inv_branch_id is not None:
+                    conn.execute(
+                        text(
+                            "INSERT INTO branch_inventory "
+                            "(id, company_id, branch_id, product_id, stock_qty) "
+                            "VALUES (:id, :cid, :bid, :pid, :qty) "
+                            "ON CONFLICT (branch_id, product_id) "
+                            "DO UPDATE SET stock_qty = EXCLUDED.stock_qty, updated_at = NOW()"
+                        ),
+                        {
+                            "id": uuid4(),
+                            "cid": ctx.company_id,
+                            "bid": inv_branch_id,
+                            "pid": pid,
+                            "qty": stock_qty,
+                        },
+                    )
         except IntegrityError as exc:
             raise ConflictError(f"SKU '{data['sku']}' already exists") from exc
         return {**data, "id": str(pid)}
@@ -519,6 +548,19 @@ class SqlAlchemyCommerceRepository:
                 conn.execute(
                     text("UPDATE products SET stock_qty = stock_qty - :qty WHERE id = :pid"),
                     {"qty": ri["quantity"], "pid": ri["product_id"]},
+                )
+                conn.execute(
+                    text(
+                        "UPDATE branch_inventory "
+                        "SET stock_qty = stock_qty - :qty_dec, updated_at = NOW() "
+                        "WHERE branch_id = :bid AND product_id = :pid AND stock_qty >= :qty_min"
+                    ),
+                    {
+                        "qty_dec": ri["quantity"],
+                        "qty_min": ri["quantity"],
+                        "bid": resolved_branch,
+                        "pid": ri["product_id"],
+                    },
                 )
 
         return {
@@ -741,9 +783,28 @@ class SqlAlchemyCommerceRepository:
                     .all()
                 )
                 for item in order_items:
+                    restock_qty = int(item["quantity"])
                     conn.execute(
                         text("UPDATE products SET stock_qty = stock_qty + :qty WHERE id = :pid"),
-                        {"qty": int(item["quantity"]), "pid": item["product_id"]},
+                        {"qty": restock_qty, "pid": item["product_id"]},
+                    )
+                    conn.execute(
+                        text(
+                            "INSERT INTO branch_inventory "
+                            "(id, company_id, branch_id, product_id, stock_qty, updated_at) "
+                            "VALUES (:id, :cid, :bid, :pid, :qty, NOW()) "
+                            "ON CONFLICT (branch_id, product_id) "
+                            "DO UPDATE SET "
+                            "stock_qty = branch_inventory.stock_qty + EXCLUDED.stock_qty, "
+                            "updated_at = NOW()"
+                        ),
+                        {
+                            "id": uuid4(),
+                            "cid": ctx.company_id,
+                            "bid": order["branch_id"],
+                            "pid": item["product_id"],
+                            "qty": restock_qty,
+                        },
                     )
 
             order_branch_uuid = UUID(str(order["branch_id"]))

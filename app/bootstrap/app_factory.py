@@ -12,6 +12,7 @@ from app.modules.async_jobs.presentation.router import router as async_jobs_rout
 from app.modules.blog.presentation.router import router as blog_router
 from app.modules.commerce.presentation.router import router as commerce_router
 from app.modules.hrm.presentation.router import router as hrm_router
+from app.modules.inventory.presentation.router import router as inventory_router
 from app.modules.lookup.presentation.router import router as lookup_router
 from app.organization.branches.presentation.router import router as branches_router
 from app.organization.identity.presentation.router import router as identity_router
@@ -44,6 +45,7 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Total-Count"],
     )
 
     for router in (
@@ -53,6 +55,7 @@ def create_app() -> FastAPI:
         branches_router,
         workspace_router,
         commerce_router,
+        inventory_router,
         accounting_router,
         hrm_router,
         lookup_router,

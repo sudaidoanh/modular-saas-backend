@@ -81,6 +81,29 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
 
+            CREATE TABLE IF NOT EXISTS {safe}.branch_inventory (
+                id UUID PRIMARY KEY,
+                company_id UUID NOT NULL,
+                branch_id UUID NOT NULL REFERENCES {safe}.branches(id) ON DELETE CASCADE,
+                product_id UUID NOT NULL REFERENCES {safe}.products(id) ON DELETE CASCADE,
+                stock_qty INTEGER NOT NULL DEFAULT 0 CHECK (stock_qty >= 0),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                UNIQUE (branch_id, product_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS {safe}.stock_transfers (
+                id UUID PRIMARY KEY,
+                company_id UUID NOT NULL,
+                product_id UUID NOT NULL REFERENCES {safe}.products(id) ON DELETE CASCADE,
+                from_branch_id UUID NOT NULL REFERENCES {safe}.branches(id) ON DELETE RESTRICT,
+                to_branch_id UUID NOT NULL REFERENCES {safe}.branches(id) ON DELETE RESTRICT,
+                quantity INTEGER NOT NULL CHECK (quantity > 0),
+                notes TEXT NOT NULL DEFAULT '',
+                transferred_by_email VARCHAR(160) NOT NULL DEFAULT '',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                CHECK (from_branch_id <> to_branch_id)
+            );
+
             CREATE TABLE IF NOT EXISTS {safe}.orders (
                 id UUID PRIMARY KEY,
                 company_id UUID NOT NULL,
