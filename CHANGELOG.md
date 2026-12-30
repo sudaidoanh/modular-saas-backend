@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/sudaidoanh/modular-saas-backend/compare/v0.3.0...v0.4.0) (2026-12-30)
+
+
+### Features
+
+* finance & ops interlocking (admin refunds, HRM payroll, P&L/balance sheet, period locks & billing dunning) ([#4](https://github.com/sudaidoanh/modular-saas-backend/issues/4)) ([f93e38b](https://github.com/sudaidoanh/modular-saas-backend/commit/f93e38b242732e94bdcaef4827f1c76833716f88))
+
 ## [0.3.0](https://github.com/sudaidoanh/modular-saas-backend/compare/v0.2.0...v0.3.0) (2026-12-30)
 
 
