@@ -177,8 +177,10 @@ def test_idempotency_key_replay_conflict_release_and_tenant_isolation(
             "name": "In Progress Branch",
             "city": "",
             "address": "",
+            "description": "",
             "manager_name": "",
             "is_headquarters": False,
+            "translations": {},
         }
         idem_repo = SqlAlchemyIdempotencyRepository()
         state, _, _ = idem_repo.begin_request(

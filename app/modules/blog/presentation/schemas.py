@@ -13,6 +13,7 @@ class BlogPostCreateRequest(BaseModel):
     seo_description: str = ""
     author_name: str = ""
     is_published: bool = True
+    translations: dict[str, dict[str, str]] = Field(default_factory=dict)
 
 
 class BlogPostUpdateRequest(BaseModel):
@@ -23,4 +24,5 @@ class BlogPostUpdateRequest(BaseModel):
     seo_title: str | None = None
     seo_description: str | None = None
     is_published: bool | None = None
+    translations: dict[str, dict[str, str]] | None = None
     version_lock: int | None = Field(default=None, ge=1)

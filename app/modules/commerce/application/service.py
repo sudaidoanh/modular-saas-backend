@@ -7,7 +7,22 @@ from app.modules.commerce.infrastructure.catalog_repository import SqlAlchemyCat
 from app.modules.commerce.infrastructure.order_repository import SqlAlchemyOrderRepository
 from app.organization.workspace.infrastructure.repository import SqlAlchemyWorkspaceRepository
 from app.shared_kernel.domain.exceptions import ForbiddenRoleError
+from app.shared_kernel.domain.rules import apply_localized_fields, resolve_locale
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
+
+_PRODUCT_LOCALIZED_FIELDS: tuple[str, ...] = (
+    "name",
+    "description",
+    "seo_title",
+    "seo_description",
+)
+_WORKSPACE_LOCALIZED_FIELDS: tuple[str, ...] = (
+    "brand_name",
+    "tagline",
+    "seo_title",
+    "seo_description",
+    "seo_keywords",
+)
 
 
 def _resolve_branch_scope(
@@ -52,7 +67,15 @@ class CommerceApplicationService:
         self._orders = orders or SqlAlchemyOrderRepository()
         self._workspaces = workspaces or SqlAlchemyWorkspaceRepository()
 
-    def get_public_product_detail(self, ctx: CompanyContext, sku: str) -> dict[str, Any]:
+    def get_public_product_detail(
+        self,
+        ctx: CompanyContext,
+        sku: str,
+        *,
+        lang: str | None = None,
+        accept_language: str | None = None,
+    ) -> dict[str, Any]:
+        resolved = resolve_locale(lang, accept_language)
         product, branch_stock = self._catalog.get_public_product_by_sku(ctx, sku)
         ui_config = self._workspaces.get_ui_config(ctx)
         return {
@@ -65,8 +88,8 @@ class CommerceApplicationService:
                 "plan_code": ctx.plan_code,
                 "enabled_modules": sorted(m.value for m in ctx.enabled_modules),
             },
-            "ui_config": ui_config,
-            "product": product,
+            "ui_config": apply_localized_fields(ui_config, resolved, _WORKSPACE_LOCALIZED_FIELDS),
+            "product": apply_localized_fields(product, resolved, _PRODUCT_LOCALIZED_FIELDS),
             "branch_stock": branch_stock,
         }
 
@@ -116,13 +139,16 @@ class CommerceApplicationService:
         page: int = 1,
         page_size: int = 50,
         principal: AuthPrincipal | None = None,
+        lang: str | None = None,
+        accept_language: str | None = None,
+        localize: bool = False,
     ) -> tuple[list[dict[str, Any]], int]:
         effective_branch = (
             _resolve_branch_scope(principal, ctx.slug, branch_id)
             if principal is not None
             else branch_id
         )
-        return self._catalog.list_products_paginated(
+        items, total = self._catalog.list_products_paginated(
             ctx,
             category_slug=category_slug,
             category_id=category_id,
@@ -132,6 +158,12 @@ class CommerceApplicationService:
             page=page,
             page_size=page_size,
         )
+        if localize:
+            resolved = resolve_locale(lang, accept_language)
+            items = [
+                apply_localized_fields(item, resolved, _PRODUCT_LOCALIZED_FIELDS) for item in items
+            ]
+        return items, total
 
     def get_product_branch_id(self, ctx: CompanyContext, product_id: UUID) -> str | None:
         return self._catalog.get_product_branch_id(ctx, product_id)

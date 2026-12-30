@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import text
+from sqlalchemy import RowMapping, text
 from sqlalchemy.exc import IntegrityError
 
 from app.shared_kernel.domain.exceptions import (
@@ -11,32 +12,48 @@ from app.shared_kernel.domain.exceptions import (
     NotFoundError,
     ValidationError,
 )
+from app.shared_kernel.domain.rules import (
+    BLOG_TRANSLATION_FIELDS,
+    normalize_translations,
+    parse_translations_json,
+)
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.session import company_session
 from app.shared_kernel.infrastructure.security.sanitizers import validate_safe_url
 
+_BLOG_COLUMNS = (
+    "id, slug, title, excerpt, content_md, cover_image_url, seo_title, "
+    "seo_description, author_name, is_published, translations_json, version_lock, published_at"
+)
+
 
 class SqlAlchemyBlogRepository:
+    @staticmethod
+    def _serialize_post(row: RowMapping) -> dict[str, Any]:
+        return {
+            "id": str(row["id"]),
+            "slug": str(row["slug"]),
+            "title": str(row["title"]),
+            "excerpt": str(row["excerpt"]),
+            "content_md": str(row["content_md"]),
+            "cover_image_url": str(row["cover_image_url"]),
+            "seo_title": str(row["seo_title"]),
+            "seo_description": str(row["seo_description"]),
+            "author_name": str(row["author_name"]),
+            "is_published": bool(row["is_published"]),
+            "translations": parse_translations_json(row["translations_json"]),
+            "version_lock": int(row["version_lock"]),
+            "published_at": row["published_at"].isoformat(),
+        }
+
     def list_posts(self, ctx: CompanyContext, published_only: bool = True) -> list[dict[str, Any]]:
-        query = (
-            "SELECT id, slug, title, excerpt, content_md, cover_image_url, seo_title, "
-            "seo_description, author_name, is_published, version_lock, published_at "
-            "FROM blog_posts "
-        )
+        query = f"SELECT {_BLOG_COLUMNS} FROM blog_posts "
         if published_only:
             query += "WHERE is_published = TRUE "
         query += "ORDER BY published_at DESC"
         with company_session(ctx) as conn:
             rows = conn.execute(text(query)).mappings().all()
-            return [
-                {
-                    **dict(r),
-                    "id": str(r["id"]),
-                    "version_lock": int(r["version_lock"]),
-                    "published_at": r["published_at"].isoformat(),
-                }
-                for r in rows
-            ]
+            return [self._serialize_post(r) for r in rows]
 
     def list_posts_paginated(
         self,
@@ -76,9 +93,7 @@ class SqlAlchemyBlogRepository:
             rows = (
                 conn.execute(
                     text(
-                        "SELECT id, slug, title, excerpt, content_md, cover_image_url, seo_title, "
-                        "seo_description, author_name, is_published, version_lock, published_at "
-                        f"FROM blog_posts {where_sql} "
+                        f"SELECT {_BLOG_COLUMNS} FROM blog_posts {where_sql} "
                         "ORDER BY published_at DESC NULLS LAST, id ASC "
                         "LIMIT :limit_val OFFSET :offset_val"
                     ),
@@ -87,26 +102,13 @@ class SqlAlchemyBlogRepository:
                 .mappings()
                 .all()
             )
-            items = [
-                {
-                    **dict(r),
-                    "id": str(r["id"]),
-                    "version_lock": int(r["version_lock"]),
-                    "published_at": r["published_at"].isoformat(),
-                }
-                for r in rows
-            ]
-            return items, total_count
+            return [self._serialize_post(r) for r in rows], total_count
 
     def get_post(self, ctx: CompanyContext, post_id: UUID) -> dict[str, Any]:
         with company_session(ctx) as conn:
             row = (
                 conn.execute(
-                    text(
-                        "SELECT id, slug, title, excerpt, content_md, cover_image_url, seo_title, "
-                        "seo_description, author_name, is_published, version_lock, published_at "
-                        "FROM blog_posts WHERE id = :post_id"
-                    ),
+                    text(f"SELECT {_BLOG_COLUMNS} FROM blog_posts WHERE id = :post_id"),
                     {"post_id": post_id},
                 )
                 .mappings()
@@ -114,21 +116,14 @@ class SqlAlchemyBlogRepository:
             )
             if not row:
                 raise NotFoundError("Blog post not found")
-            return {
-                **dict(row),
-                "id": str(row["id"]),
-                "version_lock": int(row["version_lock"]),
-                "published_at": row["published_at"].isoformat(),
-            }
+            return self._serialize_post(row)
 
     def get_published_post_by_slug(self, ctx: CompanyContext, slug: str) -> dict[str, Any]:
         with company_session(ctx) as conn:
             row = (
                 conn.execute(
                     text(
-                        "SELECT id, slug, title, excerpt, content_md, cover_image_url, seo_title, "
-                        "seo_description, author_name, is_published, version_lock, published_at "
-                        "FROM blog_posts "
+                        f"SELECT {_BLOG_COLUMNS} FROM blog_posts "
                         "WHERE lower(slug) = lower(:slug) AND is_published = TRUE"
                     ),
                     {"slug": slug.strip()},
@@ -138,12 +133,7 @@ class SqlAlchemyBlogRepository:
             )
             if not row:
                 raise NotFoundError(f"Blog post '{slug}' not found")
-            return {
-                **dict(row),
-                "id": str(row["id"]),
-                "version_lock": int(row["version_lock"]),
-                "published_at": row["published_at"].isoformat(),
-            }
+            return self._serialize_post(row)
 
     def create_post(self, ctx: CompanyContext, data: dict[str, Any]) -> dict[str, Any]:
         pid = uuid4()
@@ -151,14 +141,18 @@ class SqlAlchemyBlogRepository:
             data.get("cover_image_url"), "cover_image_url", allow_relative=True
         )
         cover_url = safe_cover or ""
+        normalized_translations = normalize_translations(
+            data.get("translations"), BLOG_TRANSLATION_FIELDS
+        )
         try:
             with company_session(ctx) as conn:
                 conn.execute(
                     text(
                         "INSERT INTO blog_posts (id, company_id, slug, title, excerpt, content_md, "
-                        "cover_image_url, seo_title, seo_description, author_name, is_published) "
+                        "cover_image_url, seo_title, seo_description, author_name, is_published, "
+                        "translations_json) "
                         "VALUES (:id, :cid, :slug, :title, :exc, :md, :cover, :st, :sd, :auth, "
-                        ":pub)"
+                        ":pub, CAST(:trans AS jsonb))"
                     ),
                     {
                         "id": pid,
@@ -172,11 +166,18 @@ class SqlAlchemyBlogRepository:
                         "sd": str(data.get("seo_description", "")) or str(data.get("excerpt", "")),
                         "auth": str(data.get("author_name", "")),
                         "pub": bool(data.get("is_published", True)),
+                        "trans": json.dumps(normalized_translations),
                     },
                 )
         except IntegrityError as exc:
             raise ConflictError(f"Blog slug '{data['slug']}' already exists") from exc
-        return {**data, "id": str(pid), "cover_image_url": cover_url, "version_lock": 1}
+        return {
+            **data,
+            "id": str(pid),
+            "cover_image_url": cover_url,
+            "translations": normalized_translations,
+            "version_lock": 1,
+        }
 
     def update_post(
         self, ctx: CompanyContext, post_id: UUID, data: dict[str, Any]
@@ -184,11 +185,7 @@ class SqlAlchemyBlogRepository:
         with company_session(ctx) as conn:
             existing = (
                 conn.execute(
-                    text(
-                        "SELECT id, slug, title, excerpt, content_md, cover_image_url, seo_title, "
-                        "seo_description, author_name, is_published, version_lock, published_at "
-                        "FROM blog_posts WHERE id = :post_id"
-                    ),
+                    text(f"SELECT {_BLOG_COLUMNS} FROM blog_posts WHERE id = :post_id"),
                     {"post_id": post_id},
                 )
                 .mappings()
@@ -240,6 +237,11 @@ class SqlAlchemyBlogRepository:
                 set_clauses.append("is_published = :pub_val")
                 params["pub_val"] = bool(data["is_published"])
 
+            if "translations" in data and data["translations"] is not None:
+                norm_trans = normalize_translations(data["translations"], BLOG_TRANSLATION_FIELDS)
+                set_clauses.append("translations_json = CAST(:trans_val AS jsonb)")
+                params["trans_val"] = json.dumps(norm_trans)
+
             expected_version = data.get("version_lock")
             if not set_clauses:
                 if expected_version is not None and int(existing["version_lock"]) != int(
@@ -249,12 +251,7 @@ class SqlAlchemyBlogRepository:
                         f"Stale record version: expected v{expected_version}, "
                         f"current v{int(existing['version_lock'])} — reload and retry"
                     )
-                return {
-                    **dict(existing),
-                    "id": str(existing["id"]),
-                    "version_lock": int(existing["version_lock"]),
-                    "published_at": existing["published_at"].isoformat(),
-                }
+                return self._serialize_post(existing)
 
             set_clauses.append("version_lock = version_lock + 1")
             where_sql = "WHERE id = :post_id"
@@ -266,10 +263,7 @@ class SqlAlchemyBlogRepository:
                 conn.execute(
                     text(
                         f"UPDATE blog_posts SET {', '.join(set_clauses)} "
-                        f"{where_sql} "
-                        "RETURNING id, slug, title, excerpt, content_md, cover_image_url, "
-                        "seo_title, seo_description, author_name, is_published, version_lock, "
-                        "published_at"
+                        f"{where_sql} RETURNING {_BLOG_COLUMNS}"
                     ),
                     params,
                 )
@@ -291,12 +285,7 @@ class SqlAlchemyBlogRepository:
                         f"current v{int(cur['version_lock'])} — reload and retry"
                     )
                 raise NotFoundError("Blog post not found")
-            return {
-                **dict(updated),
-                "id": str(updated["id"]),
-                "version_lock": int(updated["version_lock"]),
-                "published_at": updated["published_at"].isoformat(),
-            }
+            return self._serialize_post(updated)
 
     def delete_post(self, ctx: CompanyContext, post_id: UUID) -> None:
         with company_session(ctx) as conn:

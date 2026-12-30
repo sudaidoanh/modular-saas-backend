@@ -37,6 +37,8 @@ router = APIRouter(tags=["blog"])
 def list_public_blog(
     response: Response,
     q: str | None = None,
+    lang: str | None = None,
+    accept_language: str | None = Header(default=None, alias="Accept-Language"),
     page: int = Query(default=1, ge=1, le=MAX_PAGE),
     page_size: int = Query(default=DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.BLOG)),
@@ -47,6 +49,9 @@ def list_public_blog(
         q=q,
         page=page,
         page_size=page_size,
+        lang=lang,
+        accept_language=accept_language,
+        localize=True,
     )
     response.headers["X-Total-Count"] = str(total_count)
     return items
@@ -55,10 +60,17 @@ def list_public_blog(
 @router.get("/api/public/blog/{slug}")
 def get_public_blog_post(
     slug: str,
+    lang: str | None = None,
+    accept_language: str | None = Header(default=None, alias="Accept-Language"),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.BLOG)),
 ) -> dict[str, Any]:
     try:
-        return BlogApplicationService().get_public_blog_post_detail(ctx, slug)
+        return BlogApplicationService().get_public_blog_post_detail(
+            ctx,
+            slug,
+            lang=lang,
+            accept_language=accept_language,
+        )
     except DomainError as exc:
         raise_http_from_domain(exc)
 

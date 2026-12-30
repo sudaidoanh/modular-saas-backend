@@ -36,6 +36,8 @@ def list_lookup_previews(
     response: Response,
     q: str | None = None,
     category: str | None = None,
+    lang: str | None = None,
+    accept_language: str | None = Header(default=None, alias="Accept-Language"),
     page: int = Query(default=1, ge=1, le=MAX_PAGE),
     page_size: int = Query(default=DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.LOOKUP)),
@@ -46,6 +48,8 @@ def list_lookup_previews(
         category=category,
         page=page,
         page_size=page_size,
+        lang=lang,
+        accept_language=accept_language,
     )
     response.headers["X-Total-Count"] = str(total_count)
     return items

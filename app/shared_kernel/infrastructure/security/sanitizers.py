@@ -1,13 +1,25 @@
 from __future__ import annotations
 
+import re
 from typing import Any
 from urllib.parse import urlsplit
 
 from app.shared_kernel.domain.exceptions import ValidationError
 
+MAX_LOGO_BYTES = 512 * 1024  # 512 KiB
+
 _ALLOWED_ABSOLUTE_SCHEMES = frozenset({"http", "https"})
 _CSV_DANGEROUS_LEADING = ("=", "+", "-", "@", "\t", "\r")
 _CSV_DANGEROUS_AFTER_SPACE = ("=", "+", "-", "@")
+_SVG_FORBIDDEN_SUBSTRINGS = (
+    "<script",
+    "</script",
+    "<foreignobject",
+    "javascript:",
+    "vbscript:",
+    "data:text/html",
+)
+_SVG_EVENT_HANDLER_RE = re.compile(r"\bon[a-z]+\s*=", re.IGNORECASE)
 
 
 def validate_safe_url(
@@ -73,3 +85,46 @@ def sanitize_log_value(value: Any) -> str:
     if value is None:
         return ""
     return str(value).replace("\r", "").replace("\n", "").replace("\x00", "")
+
+
+def validate_logo_upload(
+    raw_bytes: bytes,
+    filename: str | None,
+    content_type: str | None,
+) -> tuple[str, str]:
+    """Validate uploaded logo bytes by magic header and sanitize SVG against XSS."""
+    _ = filename, content_type
+    if not raw_bytes:
+        raise ValidationError("Logo file cannot be empty")
+    if len(raw_bytes) > MAX_LOGO_BYTES:
+        raise ValidationError("Logo file exceeds maximum allowed size of 512 KB")
+
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ("png", "image/png")
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        return ("jpg", "image/jpeg")
+    if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        return ("webp", "image/webp")
+
+    try:
+        decoded = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        decoded = ""
+
+    if decoded:
+        trimmed = decoded.lstrip("\ufeff \t\r\n")
+        lowered = trimmed.lower()
+        if lowered.startswith("<svg") or (lowered.startswith("<?xml") and "<svg" in lowered):
+            for forbidden in _SVG_FORBIDDEN_SUBSTRINGS:
+                if forbidden in lowered:
+                    raise ValidationError(
+                        "Unsafe SVG logo rejected: scripts, foreignObject, and active URIs "
+                        "are forbidden"
+                    )
+            if _SVG_EVENT_HANDLER_RE.search(lowered):
+                raise ValidationError(
+                    "Unsafe SVG logo rejected: inline event handlers are forbidden"
+                )
+            return ("svg", "image/svg+xml")
+
+    raise ValidationError("Unsupported logo format. Allowed: PNG, JPEG, WEBP, SVG (<= 512 KB)")

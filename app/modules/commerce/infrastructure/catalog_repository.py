@@ -1,15 +1,22 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import Connection, text
+from sqlalchemy import Connection, RowMapping, text
 from sqlalchemy.exc import IntegrityError
 
 from app.shared_kernel.domain.exceptions import (
     ConflictError,
     NotFoundError,
     ValidationError,
+)
+from app.shared_kernel.domain.rules import (
+    CATEGORY_TRANSLATION_FIELDS,
+    PRODUCT_TRANSLATION_FIELDS,
+    normalize_translations,
+    parse_translations_json,
 )
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.session import company_session
@@ -24,23 +31,58 @@ def _parse_uuid(value: str, field_name: str) -> UUID:
 
 
 class SqlAlchemyCatalogRepository:
+    @staticmethod
+    def _serialize_category(row: RowMapping) -> dict[str, Any]:
+        return {
+            "id": str(row["id"]),
+            "name": str(row["name"]),
+            "slug": str(row["slug"]),
+            "description": str(row["description"] or ""),
+            "icon": str(row["icon"]),
+            "sort_order": int(row["sort_order"]),
+            "is_visible": bool(row["is_visible"]),
+            "translations": parse_translations_json(row["translations_json"]),
+            "version_lock": int(row["version_lock"]),
+        }
+
+    @staticmethod
+    def _serialize_product(row: RowMapping, *, include_created_at: bool = False) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "id": str(row["id"]),
+            "branch_id": str(row["branch_id"]) if row["branch_id"] else None,
+            "branch_name": row["branch_name"],
+            "category_id": str(row["category_id"]) if row["category_id"] else None,
+            "category_name": row["category_name"],
+            "category_slug": row["category_slug"],
+            "sku": str(row["sku"]),
+            "name": str(row["name"]),
+            "description": str(row["description"] or ""),
+            "price_cents": int(row["price_cents"]),
+            "currency": str(row["currency"]),
+            "stock_qty": int(row["stock_qty"]),
+            "image_url": str(row["image_url"] or ""),
+            "is_active": bool(row["is_active"]),
+            "translations": parse_translations_json(row["translations_json"]),
+            "version_lock": int(row["version_lock"]),
+        }
+        if include_created_at and "created_at" in row:
+            out["created_at"] = row["created_at"].isoformat()
+        return out
+
     def list_categories(self, ctx: CompanyContext) -> list[dict[str, Any]]:
         with company_session(ctx) as conn:
             rows = (
                 conn.execute(
                     text(
                         "SELECT id, name, slug, description, icon, sort_order, is_visible, "
-                        "version_lock "
+                        "translations_json, version_lock "
                         "FROM categories ORDER BY sort_order ASC, name ASC"
                     )
                 )
                 .mappings()
                 .all()
             )
-            return [
-                {**dict(r), "id": str(r["id"]), "version_lock": int(r["version_lock"])}
-                for r in rows
-            ]
+            return [self._serialize_category(r) for r in rows]
 
     def list_categories_paginated(
         self,
@@ -75,7 +117,7 @@ class SqlAlchemyCatalogRepository:
                 conn.execute(
                     text(
                         "SELECT id, name, slug, description, icon, sort_order, is_visible, "
-                        f"version_lock FROM categories {where_sql} "
+                        f"translations_json, version_lock FROM categories {where_sql} "
                         "ORDER BY sort_order ASC, name ASC, id ASC "
                         "LIMIT :limit_val OFFSET :offset_val"
                     ),
@@ -84,11 +126,7 @@ class SqlAlchemyCatalogRepository:
                 .mappings()
                 .all()
             )
-            items = [
-                {**dict(r), "id": str(r["id"]), "version_lock": int(r["version_lock"])}
-                for r in rows
-            ]
-            return items, total_count
+            return [self._serialize_category(r) for r in rows], total_count
 
     def get_category(self, ctx: CompanyContext, category_id: UUID) -> dict[str, Any]:
         with company_session(ctx) as conn:
@@ -96,7 +134,7 @@ class SqlAlchemyCatalogRepository:
                 conn.execute(
                     text(
                         "SELECT id, name, slug, description, icon, sort_order, is_visible, "
-                        "version_lock FROM categories WHERE id = :cat_id"
+                        "translations_json, version_lock FROM categories WHERE id = :cat_id"
                     ),
                     {"cat_id": category_id},
                 )
@@ -105,21 +143,22 @@ class SqlAlchemyCatalogRepository:
             )
             if not row:
                 raise NotFoundError("Category not found")
-            return {
-                **dict(row),
-                "id": str(row["id"]),
-                "version_lock": int(row["version_lock"]),
-            }
+            return self._serialize_category(row)
 
     def create_category(self, ctx: CompanyContext, data: dict[str, Any]) -> dict[str, Any]:
         cid = uuid4()
+        normalized_translations = normalize_translations(
+            data.get("translations"), CATEGORY_TRANSLATION_FIELDS
+        )
         try:
             with company_session(ctx) as conn:
                 conn.execute(
                     text(
                         "INSERT INTO categories "
-                        "(id, company_id, name, slug, description, icon, sort_order, is_visible) "
-                        "VALUES (:id, :cid, :name, :slug, :desc, :icon, :sort, :vis)"
+                        "(id, company_id, name, slug, description, icon, sort_order, is_visible, "
+                        "translations_json) "
+                        "VALUES (:id, :cid, :name, :slug, :desc, :icon, :sort, :vis, "
+                        "CAST(:trans AS jsonb))"
                     ),
                     {
                         "id": cid,
@@ -130,11 +169,17 @@ class SqlAlchemyCatalogRepository:
                         "icon": str(data.get("icon", "tag")),
                         "sort": int(data.get("sort_order", 0)),
                         "vis": bool(data.get("is_visible", True)),
+                        "trans": json.dumps(normalized_translations),
                     },
                 )
         except IntegrityError as exc:
             raise ConflictError(f"Category slug '{data['slug']}' already exists") from exc
-        return {**data, "id": str(cid), "version_lock": 1}
+        return {
+            **data,
+            "id": str(cid),
+            "translations": normalized_translations,
+            "version_lock": 1,
+        }
 
     def update_category(
         self, ctx: CompanyContext, category_id: UUID, data: dict[str, Any]
@@ -145,7 +190,7 @@ class SqlAlchemyCatalogRepository:
                     conn.execute(
                         text(
                             "SELECT id, name, slug, description, icon, sort_order, is_visible, "
-                            "version_lock FROM categories WHERE id = :cat_id"
+                            "translations_json, version_lock FROM categories WHERE id = :cat_id"
                         ),
                         {"cat_id": category_id},
                     )
@@ -184,6 +229,13 @@ class SqlAlchemyCatalogRepository:
                     set_clauses.append("is_visible = :vis_val")
                     params["vis_val"] = bool(data["is_visible"])
 
+                if "translations" in data and data["translations"] is not None:
+                    norm_trans = normalize_translations(
+                        data["translations"], CATEGORY_TRANSLATION_FIELDS
+                    )
+                    set_clauses.append("translations_json = CAST(:trans_val AS jsonb)")
+                    params["trans_val"] = json.dumps(norm_trans)
+
                 expected_version = data.get("version_lock")
                 if not set_clauses:
                     if expected_version is not None and int(existing["version_lock"]) != int(
@@ -193,11 +245,7 @@ class SqlAlchemyCatalogRepository:
                             f"Stale record version: expected v{expected_version}, "
                             f"current v{int(existing['version_lock'])} — reload and retry"
                         )
-                    return {
-                        **dict(existing),
-                        "id": str(existing["id"]),
-                        "version_lock": int(existing["version_lock"]),
-                    }
+                    return self._serialize_category(existing)
 
                 set_clauses.append("version_lock = version_lock + 1")
                 where_sql = "WHERE id = :cat_id"
@@ -211,7 +259,7 @@ class SqlAlchemyCatalogRepository:
                             f"UPDATE categories SET {', '.join(set_clauses)} "
                             f"{where_sql} "
                             "RETURNING id, name, slug, description, icon, sort_order, is_visible, "
-                            "version_lock"
+                            "translations_json, version_lock"
                         ),
                         params,
                     )
@@ -233,11 +281,7 @@ class SqlAlchemyCatalogRepository:
                             f"current v{int(cur['version_lock'])} — reload and retry"
                         )
                     raise NotFoundError("Category not found")
-                return {
-                    **dict(updated),
-                    "id": str(updated["id"]),
-                    "version_lock": int(updated["version_lock"]),
-                }
+                return self._serialize_category(updated)
         except IntegrityError as exc:
             raise ConflictError(f"Category slug '{data.get('slug')}' already exists") from exc
 
@@ -255,7 +299,7 @@ class SqlAlchemyCatalogRepository:
                     "SELECT p.id, p.branch_id, b.name AS branch_name, p.category_id, "
                     "c.name AS category_name, c.slug AS category_slug, p.sku, p.name, "
                     "p.description, p.price_cents, p.currency, p.stock_qty, p.image_url, "
-                    "p.is_active, p.version_lock "
+                    "p.is_active, p.translations_json, p.version_lock "
                     "FROM products p "
                     "LEFT JOIN categories c ON c.id = p.category_id "
                     "LEFT JOIN branches b ON b.id = p.branch_id "
@@ -268,13 +312,7 @@ class SqlAlchemyCatalogRepository:
         )
         if not row:
             raise NotFoundError("Product not found")
-        return {
-            **dict(row),
-            "id": str(row["id"]),
-            "branch_id": str(row["branch_id"]) if row["branch_id"] else None,
-            "category_id": str(row["category_id"]) if row["category_id"] else None,
-            "version_lock": int(row["version_lock"]),
-        }
+        return SqlAlchemyCatalogRepository._serialize_product(row)
 
     def get_product(self, ctx: CompanyContext, product_id: UUID) -> dict[str, Any]:
         with company_session(ctx) as conn:
@@ -289,7 +327,8 @@ class SqlAlchemyCatalogRepository:
         query = (
             "SELECT p.id, p.branch_id, b.name AS branch_name, p.category_id, "
             "c.name AS category_name, c.slug AS category_slug, p.sku, p.name, p.description, "
-            "p.price_cents, p.currency, p.stock_qty, p.image_url, p.is_active, p.version_lock "
+            "p.price_cents, p.currency, p.stock_qty, p.image_url, p.is_active, "
+            "p.translations_json, p.version_lock "
             "FROM products p "
             "LEFT JOIN categories c ON c.id = p.category_id "
             "LEFT JOIN branches b ON b.id = p.branch_id WHERE 1=1 "
@@ -304,16 +343,7 @@ class SqlAlchemyCatalogRepository:
         query += "ORDER BY p.created_at DESC"
         with company_session(ctx) as conn:
             rows = conn.execute(text(query), params).mappings().all()
-            return [
-                {
-                    **dict(r),
-                    "id": str(r["id"]),
-                    "branch_id": str(r["branch_id"]) if r["branch_id"] else None,
-                    "category_id": str(r["category_id"]) if r["category_id"] else None,
-                    "version_lock": int(r["version_lock"]),
-                }
-                for r in rows
-            ]
+            return [self._serialize_product(r) for r in rows]
 
     def list_products_paginated(
         self,
@@ -363,7 +393,8 @@ class SqlAlchemyCatalogRepository:
                         "SELECT p.id, p.branch_id, b.name AS branch_name, p.category_id, "
                         "c.name AS category_name, c.slug AS category_slug, p.sku, p.name, "
                         "p.description, p.price_cents, p.currency, p.stock_qty, p.image_url, "
-                        f"p.is_active, p.version_lock {from_clause}{where_sql} "
+                        "p.is_active, p.translations_json, p.version_lock "
+                        f"{from_clause}{where_sql} "
                         "ORDER BY p.created_at DESC, p.id ASC LIMIT :limit_val OFFSET :offset_val"
                     ),
                     {**params, "limit_val": page_size, "offset_val": offset},
@@ -371,17 +402,7 @@ class SqlAlchemyCatalogRepository:
                 .mappings()
                 .all()
             )
-            items = [
-                {
-                    **dict(r),
-                    "id": str(r["id"]),
-                    "branch_id": str(r["branch_id"]) if r["branch_id"] else None,
-                    "category_id": str(r["category_id"]) if r["category_id"] else None,
-                    "version_lock": int(r["version_lock"]),
-                }
-                for r in rows
-            ]
-            return items, total_count
+            return [self._serialize_product(r) for r in rows], total_count
 
     def get_public_product_by_sku(
         self, ctx: CompanyContext, sku: str
@@ -393,7 +414,7 @@ class SqlAlchemyCatalogRepository:
                         "SELECT p.id, p.branch_id, b.name AS branch_name, p.category_id, "
                         "c.name AS category_name, c.slug AS category_slug, p.sku, p.name, "
                         "p.description, p.price_cents, p.currency, p.stock_qty, p.image_url, "
-                        "p.is_active, p.version_lock, p.created_at "
+                        "p.is_active, p.translations_json, p.version_lock, p.created_at "
                         "FROM products p "
                         "LEFT JOIN categories c ON c.id = p.category_id "
                         "LEFT JOIN branches b ON b.id = p.branch_id "
@@ -421,14 +442,7 @@ class SqlAlchemyCatalogRepository:
                 .mappings()
                 .all()
             )
-            product = {
-                **dict(row),
-                "id": str(row["id"]),
-                "branch_id": str(row["branch_id"]) if row["branch_id"] else None,
-                "category_id": str(row["category_id"]) if row["category_id"] else None,
-                "version_lock": int(row["version_lock"]),
-                "created_at": row["created_at"].isoformat(),
-            }
+            product = self._serialize_product(row, include_created_at=True)
             branch_stock = [
                 {
                     "branch_id": str(sr["branch_id"]),
@@ -481,13 +495,17 @@ class SqlAlchemyCatalogRepository:
         stock_qty = int(data.get("stock_qty", 10))
         safe_image_url = validate_safe_url(data.get("image_url"), "image_url", allow_relative=True)
         image_url = safe_image_url or ""
+        normalized_translations = normalize_translations(
+            data.get("translations"), PRODUCT_TRANSLATION_FIELDS
+        )
         try:
             with company_session(ctx) as conn:
                 conn.execute(
                     text(
                         "INSERT INTO products (id, company_id, branch_id, category_id, sku, name, "
-                        "description, price_cents, stock_qty, image_url) "
-                        "VALUES (:id, :cid, :bid, :catid, :sku, :name, :desc, :price, :stock, :img)"
+                        "description, price_cents, stock_qty, image_url, translations_json) "
+                        "VALUES (:id, :cid, :bid, :catid, :sku, :name, :desc, :price, :stock, "
+                        ":img, CAST(:trans AS jsonb))"
                     ),
                     {
                         "id": pid,
@@ -500,6 +518,7 @@ class SqlAlchemyCatalogRepository:
                         "price": int(data["price_cents"]),
                         "stock": stock_qty,
                         "img": image_url,
+                        "trans": json.dumps(normalized_translations),
                     },
                 )
                 inv_branch_id = branch_id
@@ -532,7 +551,13 @@ class SqlAlchemyCatalogRepository:
                     )
         except IntegrityError as exc:
             raise ConflictError(f"SKU '{data['sku']}' already exists") from exc
-        return {**data, "id": str(pid), "image_url": image_url, "version_lock": 1}
+        return {
+            **data,
+            "id": str(pid),
+            "image_url": image_url,
+            "translations": normalized_translations,
+            "version_lock": 1,
+        }
 
     def update_product(
         self, ctx: CompanyContext, product_id: UUID, data: dict[str, Any]
@@ -615,6 +640,13 @@ class SqlAlchemyCatalogRepository:
                 if data.get("is_active") is not None:
                     set_clauses.append("is_active = :active_val")
                     params["active_val"] = bool(data["is_active"])
+
+                if "translations" in data and data["translations"] is not None:
+                    norm_trans = normalize_translations(
+                        data["translations"], PRODUCT_TRANSLATION_FIELDS
+                    )
+                    set_clauses.append("translations_json = CAST(:trans_val AS jsonb)")
+                    params["trans_val"] = json.dumps(norm_trans)
 
                 expected_version = data.get("version_lock")
                 if set_clauses:

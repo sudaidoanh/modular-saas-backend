@@ -4,15 +4,28 @@ from typing import Any
 from uuid import UUID
 
 from app.modules.lookup.infrastructure.repository import SqlAlchemyLookupRepository
+from app.shared_kernel.domain.rules import apply_localized_fields, resolve_locale
 from app.shared_kernel.domain.value_objects import CompanyContext
+
+_LOOKUP_LOCALIZED_FIELDS: tuple[str, ...] = ("subject_name", "summary", "description")
 
 
 class LookupApplicationService:
     def __init__(self, lookup: SqlAlchemyLookupRepository | None = None) -> None:
         self._lookup = lookup or SqlAlchemyLookupRepository()
 
-    def list_public_previews(self, ctx: CompanyContext) -> list[dict[str, Any]]:
-        return self._lookup.list_public_previews(ctx)
+    def list_public_previews(
+        self,
+        ctx: CompanyContext,
+        *,
+        lang: str | None = None,
+        accept_language: str | None = None,
+    ) -> list[dict[str, Any]]:
+        resolved = resolve_locale(lang, accept_language)
+        return [
+            apply_localized_fields(item, resolved, _LOOKUP_LOCALIZED_FIELDS)
+            for item in self._lookup.list_public_previews(ctx)
+        ]
 
     def list_public_previews_paginated(
         self,
@@ -22,14 +35,21 @@ class LookupApplicationService:
         category: str | None = None,
         page: int = 1,
         page_size: int = 20,
+        lang: str | None = None,
+        accept_language: str | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
-        return self._lookup.list_public_previews_paginated(
+        items, total = self._lookup.list_public_previews_paginated(
             ctx,
             q=q,
             category=category,
             page=page,
             page_size=page_size,
         )
+        resolved = resolve_locale(lang, accept_language)
+        localized = [
+            apply_localized_fields(item, resolved, _LOOKUP_LOCALIZED_FIELDS) for item in items
+        ]
+        return localized, total
 
     def create_paid_lookup_order(
         self,

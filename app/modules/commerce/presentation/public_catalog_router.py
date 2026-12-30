@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Header, Query, Response
 
 from app.modules.commerce.application.service import CommerceApplicationService
 from app.shared_kernel.domain.constants import (
@@ -25,6 +25,8 @@ def list_public_catalog(
     category: str | None = None,
     branch_id: str | None = None,
     q: str | None = None,
+    lang: str | None = None,
+    accept_language: str | None = Header(default=None, alias="Accept-Language"),
     page: int = Query(default=1, ge=1, le=MAX_PAGE),
     page_size: int = Query(default=DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
@@ -38,6 +40,9 @@ def list_public_catalog(
             active_only=True,
             page=page,
             page_size=page_size,
+            lang=lang,
+            accept_language=accept_language,
+            localize=True,
         )
     except DomainError as exc:
         raise_http_from_domain(exc)
@@ -48,9 +53,16 @@ def list_public_catalog(
 @router.get("/api/public/products/{sku}")
 def get_public_product_detail(
     sku: str,
+    lang: str | None = None,
+    accept_language: str | None = Header(default=None, alias="Accept-Language"),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> dict[str, Any]:
     try:
-        return CommerceApplicationService().get_public_product_detail(ctx, sku)
+        return CommerceApplicationService().get_public_product_detail(
+            ctx,
+            sku,
+            lang=lang,
+            accept_language=accept_language,
+        )
     except DomainError as exc:
         raise_http_from_domain(exc)
