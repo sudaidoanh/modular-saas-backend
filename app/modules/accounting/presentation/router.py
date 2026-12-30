@@ -35,8 +35,8 @@ def trial_balance(
     branch_id: str | None = None,
     date_from: date | None = None,
     date_to: date | None = None,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ACCOUNTING)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ACCOUNTING_READ)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ACCOUNTING)),
 ) -> dict[str, Any]:
     effective_branch = enforce_branch_scope(principal, ctx.slug, branch_id)
     try:
@@ -56,8 +56,8 @@ def financial_statements(
     branch_id: str | None = None,
     date_from: date | None = None,
     date_to: date | None = None,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ACCOUNTING)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ACCOUNTING_READ)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ACCOUNTING)),
 ) -> dict[str, Any]:
     effective_branch = enforce_branch_scope(principal, ctx.slug, branch_id)
     try:
@@ -80,8 +80,8 @@ def list_journals(
     date_to: date | None = None,
     page: int = Query(default=1, ge=1, le=MAX_PAGE),
     page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ACCOUNTING)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ACCOUNTING_READ)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ACCOUNTING)),
 ) -> list[dict[str, Any]]:
     effective_branch = enforce_branch_scope(principal, ctx.slug, branch_id)
     try:
@@ -105,8 +105,8 @@ def create_manual_journal(
     body: ManualJournalRequest,
     response: Response,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ACCOUNTING)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ACCOUNTING_WRITE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ACCOUNTING)),
 ) -> dict[str, Any]:
     effective_branch = enforce_branch_scope(principal, ctx.slug, body.branch_id)
     lines = [(ln.account_code, ln.debit_cents, ln.credit_cents, ln.memo) for ln in body.lines]
@@ -137,8 +137,8 @@ def create_manual_journal(
 
 @router.get("/period-locks")
 def list_period_locks(
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ACCOUNTING)),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.ACCOUNTING_READ)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ACCOUNTING)),
 ) -> list[dict[str, Any]]:
     try:
         return AccountingApplicationService().list_period_locks(ctx)
@@ -149,8 +149,8 @@ def list_period_locks(
 @router.post("/period-locks", status_code=201)
 def create_period_lock(
     body: PeriodLockCreateRequest,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ACCOUNTING)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ACCOUNTING_WRITE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ACCOUNTING)),
 ) -> dict[str, Any]:
     try:
         validate_period_month(body.period_month)
@@ -166,8 +166,8 @@ def create_period_lock(
 @router.delete("/period-locks/{period_month}", status_code=204)
 def delete_period_lock(
     period_month: str,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ACCOUNTING)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ACCOUNTING_WRITE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ACCOUNTING)),
 ) -> None:
     try:
         validate_period_month(period_month)

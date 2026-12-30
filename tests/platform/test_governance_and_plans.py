@@ -21,7 +21,7 @@ from tests.conftest import login_as
 
 def test_team_manage_permission_and_enforce_branch_scope() -> None:
     assert Permission.TEAM_MANAGE == "team:manage"
-    assert has_permission(Role.PLATFORM_ADMIN, Permission.TEAM_MANAGE)
+    assert not has_permission(Role.PLATFORM_ADMIN, Permission.TEAM_MANAGE)
     assert has_permission(Role.COMPANY_OWNER, Permission.TEAM_MANAGE)
     assert not has_permission(Role.BRANCH_MANAGER, Permission.TEAM_MANAGE)
     assert not has_permission(Role.ACCOUNTANT, Permission.TEAM_MANAGE)
@@ -38,9 +38,10 @@ def test_team_manage_permission_and_enforce_branch_scope() -> None:
         is_platform_admin=True,
         memberships={},
     )
-    assert enforce_branch_scope(platform_admin, "kuro-group", None) is None
-    assert enforce_branch_scope(platform_admin, "kuro-group", branch_a) == branch_a
-    assert enforce_branch_scope(platform_admin, "kuro-group", branch_b) == branch_b
+    for target in (None, branch_a, branch_b):
+        with pytest.raises(HTTPException) as plat_exc:
+            enforce_branch_scope(platform_admin, "kuro-group", target)
+        assert plat_exc.value.status_code == 403
 
     company_wide_owner = AuthPrincipal(
         user_id=uuid4(),
@@ -191,6 +192,13 @@ def test_platform_plan_update_and_restore(client: TestClient) -> None:
     )
     assert bad_desc.status_code == 422
 
+    bad_discount = client.patch(
+        "/api/platform/plans/starter",
+        headers=platform_headers,
+        json={"module_discount_pct": 95},
+    )
+    assert bad_discount.status_code == 422
+
     try:
         updated_desc = "Updated Starter plan for multi-branch pilots."
         resp = client.patch(
@@ -198,6 +206,7 @@ def test_platform_plan_update_and_restore(client: TestClient) -> None:
             headers=platform_headers,
             json={
                 "max_branches": 5,
+                "module_discount_pct": 10,
                 "description": updated_desc,
             },
         )
@@ -205,6 +214,7 @@ def test_platform_plan_update_and_restore(client: TestClient) -> None:
         updated = resp.json()
         assert updated["code"] == "starter"
         assert updated["max_branches"] == 5
+        assert updated["module_discount_pct"] == 10
         assert updated["description"] == updated_desc
         assert updated["monthly_price_cents"] == original["monthly_price_cents"]
 
@@ -212,6 +222,7 @@ def test_platform_plan_update_and_restore(client: TestClient) -> None:
         fetched = plan_repo.get_plan("starter")
         assert fetched is not None
         assert fetched["max_branches"] == 5
+        assert fetched["module_discount_pct"] == 10
         assert fetched["description"] == updated_desc
 
         # Also update monthly_price_cents
@@ -228,6 +239,7 @@ def test_platform_plan_update_and_restore(client: TestClient) -> None:
             {
                 "monthly_price_cents": original["monthly_price_cents"],
                 "max_branches": original["max_branches"],
+                "module_discount_pct": original["module_discount_pct"],
                 "description": original["description"],
             },
         )

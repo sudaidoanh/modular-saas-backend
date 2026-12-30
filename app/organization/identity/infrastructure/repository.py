@@ -33,10 +33,15 @@ def serialize_principal(principal: AuthPrincipal) -> dict[str, Any]:
         "email": principal.email,
         "full_name": principal.full_name,
         "is_platform_admin": principal.is_platform_admin,
-        "memberships": {
-            slug: {"role": claim.role.value, "branch_id": claim.branch_id}
-            for slug, claim in principal.memberships.items()
-        },
+        "realm": principal.realm.value,
+        "memberships": (
+            {}
+            if principal.is_platform_admin
+            else {
+                slug: {"role": claim.role.value, "branch_id": claim.branch_id}
+                for slug, claim in principal.memberships.items()
+            }
+        ),
     }
 
 
@@ -70,32 +75,36 @@ class SqlAlchemyIdentityRepository:
             if not verify_password(password, str(user["password_hash"])):
                 raise AuthenticationError("Invalid email or password")
 
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT c.slug, m.role, m.branch_id "
-                        "FROM public.company_memberships m "
-                        "JOIN public.companies c ON c.id = m.company_id "
-                        "WHERE m.user_id = :uid"
-                    ),
-                    {"uid": user["id"]},
+            is_platform_admin = bool(user["is_platform_admin"])
+            if is_platform_admin:
+                memberships: dict[str, MembershipClaim] = {}
+            else:
+                rows = (
+                    conn.execute(
+                        text(
+                            "SELECT c.slug, m.role, m.branch_id "
+                            "FROM public.company_memberships m "
+                            "JOIN public.companies c ON c.id = m.company_id "
+                            "WHERE m.user_id = :uid"
+                        ),
+                        {"uid": user["id"]},
+                    )
+                    .mappings()
+                    .all()
                 )
-                .mappings()
-                .all()
-            )
+                memberships = {
+                    str(r["slug"]): MembershipClaim(
+                        role=Role(str(r["role"])),
+                        branch_id=str(r["branch_id"]) if r["branch_id"] else None,
+                    )
+                    for r in rows
+                }
 
-        memberships = {
-            str(r["slug"]): MembershipClaim(
-                role=Role(str(r["role"])),
-                branch_id=str(r["branch_id"]) if r["branch_id"] else None,
-            )
-            for r in rows
-        }
         principal = AuthPrincipal(
             user_id=user["id"],
             email=str(user["email"]),
             full_name=str(user["full_name"]),
-            is_platform_admin=bool(user["is_platform_admin"]),
+            is_platform_admin=is_platform_admin,
             memberships=memberships,
         )
         return {
@@ -326,6 +335,10 @@ class SqlAlchemyIdentityRepository:
                     .first()
                 )
                 if existing:
+                    if bool(existing["is_platform_admin"]):
+                        raise ConflictError(
+                            "Platform administrator accounts cannot be added to tenant workspaces"
+                        )
                     user_id = UUID(str(existing["id"]))
                     membership_rows = (
                         conn.execute(
@@ -341,7 +354,7 @@ class SqlAlchemyIdentityRepository:
                     member_company_ids = {UUID(str(r["company_id"])) for r in membership_rows}
                     if ctx.company_id in member_company_ids:
                         raise ConflictError("User is already a member of this company")
-                    if bool(existing["is_platform_admin"]) or member_company_ids:
+                    if member_company_ids:
                         raise ConflictError("Email is already registered to an existing account")
                     stored_email = str(existing["email"])
                     stored_name = str(existing["full_name"])

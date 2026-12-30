@@ -16,7 +16,12 @@ from app.platform.billing.infrastructure.repository import (
     SqlAlchemyBillingRepository,
     calculate_commission_cents,
 )
-from app.shared_kernel.domain.constants import DEFAULT_CURRENCY, OrderStatus, PaymentStatus
+from app.shared_kernel.domain.constants import (
+    DEFAULT_CURRENCY,
+    ModuleKey,
+    OrderStatus,
+    PaymentStatus,
+)
 from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError, ValidationError
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.session import company_session
@@ -80,17 +85,19 @@ class SqlAlchemyOrderRepository:
                 if not prod:
                     raise NotFoundError(f"Product {pid} not found")
 
-                branch_inv = (
-                    conn.execute(
-                        text(
-                            "SELECT id, stock_qty FROM branch_inventory "
-                            "WHERE branch_id = :bid AND product_id = :pid FOR UPDATE"
-                        ),
-                        {"bid": resolved_branch, "pid": pid},
+                branch_inv = None
+                if ctx.has_module(ModuleKey.INVENTORY):
+                    branch_inv = (
+                        conn.execute(
+                            text(
+                                "SELECT id, stock_qty FROM branch_inventory "
+                                "WHERE branch_id = :bid AND product_id = :pid FOR UPDATE"
+                            ),
+                            {"bid": resolved_branch, "pid": pid},
+                        )
+                        .mappings()
+                        .first()
                     )
-                    .mappings()
-                    .first()
-                )
                 if branch_inv is not None and int(branch_inv["stock_qty"]) < needed_qty:
                     raise ValidationError(f"Insufficient branch stock for {prod['name']}")
                 if int(prod["stock_qty"]) < needed_qty:
@@ -570,24 +577,25 @@ class SqlAlchemyOrderRepository:
                         text("UPDATE products SET stock_qty = stock_qty + :qty WHERE id = :pid"),
                         {"qty": restock_qty, "pid": item["product_id"]},
                     )
-                    conn.execute(
-                        text(
-                            "INSERT INTO branch_inventory "
-                            "(id, company_id, branch_id, product_id, stock_qty, updated_at) "
-                            "VALUES (:id, :cid, :bid, :pid, :qty, NOW()) "
-                            "ON CONFLICT (branch_id, product_id) "
-                            "DO UPDATE SET "
-                            "stock_qty = branch_inventory.stock_qty + EXCLUDED.stock_qty, "
-                            "updated_at = NOW()"
-                        ),
-                        {
-                            "id": uuid4(),
-                            "cid": ctx.company_id,
-                            "bid": order["branch_id"],
-                            "pid": item["product_id"],
-                            "qty": restock_qty,
-                        },
-                    )
+                    if ctx.has_module(ModuleKey.INVENTORY):
+                        conn.execute(
+                            text(
+                                "INSERT INTO branch_inventory "
+                                "(id, company_id, branch_id, product_id, stock_qty, updated_at) "
+                                "VALUES (:id, :cid, :bid, :pid, :qty, NOW()) "
+                                "ON CONFLICT (branch_id, product_id) "
+                                "DO UPDATE SET "
+                                "stock_qty = branch_inventory.stock_qty + EXCLUDED.stock_qty, "
+                                "updated_at = NOW()"
+                            ),
+                            {
+                                "id": uuid4(),
+                                "cid": ctx.company_id,
+                                "bid": order["branch_id"],
+                                "pid": item["product_id"],
+                                "qty": restock_qty,
+                            },
+                        )
 
             order_branch_uuid = UUID(str(order["branch_id"]))
             branch_name = str(order["branch_name"])
@@ -607,16 +615,18 @@ class SqlAlchemyOrderRepository:
                     ("5200", 0, comm_reversal, "Reversal of 1% commission expense")
                 )
 
-            journal_res = SqlAlchemyAccountingRepository().post_balanced_journal(
-                ctx=ctx,
-                branch_id=order_branch_uuid,
-                reference_type="commerce_order_refund",
-                reference_id=refund_id,
-                description=f"Order {order_number} refund ({new_pst}): {clean_reason}",
-                lines=journal_lines,
-                entry_date=today_date,
-                conn=conn,
-            )
+            journal_res: dict[str, Any] | None = None
+            if ctx.has_module(ModuleKey.ACCOUNTING):
+                journal_res = SqlAlchemyAccountingRepository().post_balanced_journal(
+                    ctx=ctx,
+                    branch_id=order_branch_uuid,
+                    reference_type="commerce_order_refund",
+                    reference_id=refund_id,
+                    description=f"Order {order_number} refund ({new_pst}): {clean_reason}",
+                    lines=journal_lines,
+                    entry_date=today_date,
+                    conn=conn,
+                )
 
             email_subject = f"[{ctx.name}] Refund Processed for Order {order_number}"
             email_body = (

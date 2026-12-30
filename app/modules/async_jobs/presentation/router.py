@@ -26,8 +26,8 @@ router = APIRouter(prefix="/api/admin/jobs", tags=["async_jobs"])
 @router.post("/import-products", status_code=202)
 async def import_products(
     file: UploadFile = File(...),
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ASYNC_JOBS)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.JOBS_IMPORT)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ASYNC_JOBS)),
     cloud: CloudServices = Depends(get_cloud_services),
     mail: SmtpMailAdapter = Depends(get_mail_adapter),
 ) -> dict[str, Any]:
@@ -43,8 +43,8 @@ async def import_products(
 
 @router.post("/export-orders", status_code=202)
 def export_orders(
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ASYNC_JOBS)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.JOBS_EXPORT)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ASYNC_JOBS)),
     cloud: CloudServices = Depends(get_cloud_services),
     mail: SmtpMailAdapter = Depends(get_mail_adapter),
 ) -> dict[str, Any]:
@@ -53,8 +53,8 @@ def export_orders(
 
 @router.post("/process")
 def process_jobs(
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ASYNC_JOBS)),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.DASHBOARD_VIEW)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ASYNC_JOBS)),
     cloud: CloudServices = Depends(get_cloud_services),
     mail: SmtpMailAdapter = Depends(get_mail_adapter),
 ) -> dict[str, Any]:
@@ -68,8 +68,8 @@ def list_jobs(
     job_type: str | None = None,
     page: int = Query(default=1, ge=1, le=MAX_PAGE),
     page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ASYNC_JOBS)),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.DASHBOARD_VIEW)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ASYNC_JOBS)),
     cloud: CloudServices = Depends(get_cloud_services),
     mail: SmtpMailAdapter = Depends(get_mail_adapter),
 ) -> dict[str, Any]:
@@ -87,8 +87,8 @@ def list_jobs(
 @router.get("/{job_id}/download")
 def download_export(
     job_id: UUID,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ASYNC_JOBS)),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.JOBS_EXPORT)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ASYNC_JOBS)),
     cloud: CloudServices = Depends(get_cloud_services),
     mail: SmtpMailAdapter = Depends(get_mail_adapter),
 ) -> Response:

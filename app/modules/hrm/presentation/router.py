@@ -37,8 +37,8 @@ def list_employees(
     status: str | None = None,
     page: int = Query(default=1, ge=1, le=MAX_PAGE),
     page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.HRM)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.HRM_READ)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.HRM)),
 ) -> list[dict[str, Any]]:
     try:
         effective_branch = resolve_hrm_branch_scope(principal, ctx.slug, branch_id)
@@ -59,8 +59,8 @@ def list_employees(
 @router.get("/employees/{employee_id}")
 def get_employee(
     employee_id: UUID,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.HRM)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.HRM_READ)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.HRM)),
 ) -> dict[str, Any]:
     service = HrmApplicationService()
     try:
@@ -79,8 +79,8 @@ def create_employee(
     body: EmployeeCreateRequest,
     response: Response,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.HRM)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.HRM_WRITE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.HRM)),
 ) -> dict[str, Any]:
     data = body.model_dump()
     try:
@@ -103,8 +103,8 @@ def create_employee(
 def update_employee(
     employee_id: UUID,
     body: EmployeeUpdateRequest,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.HRM)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.HRM_WRITE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.HRM)),
 ) -> dict[str, Any]:
     service = HrmApplicationService()
     try:
@@ -124,8 +124,8 @@ def update_employee(
 @router.delete("/employees/{employee_id}", status_code=204)
 def delete_employee(
     employee_id: UUID,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.HRM)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.HRM_WRITE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.HRM)),
 ) -> Response:
     service = HrmApplicationService()
     try:
@@ -147,8 +147,8 @@ def list_payroll_runs(
     pay_month: str | None = None,
     page: int = Query(default=1, ge=1, le=MAX_PAGE),
     page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.HRM)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.HRM_READ)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.HRM)),
 ) -> list[dict[str, Any]]:
     try:
         effective_branch = resolve_hrm_branch_scope(principal, ctx.slug, branch_id)
@@ -170,8 +170,8 @@ def run_monthly_payroll(
     body: PayrollRunRequest,
     response: Response,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.HRM)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.HRM_WRITE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.HRM)),
 ) -> dict[str, Any]:
     payload = body.model_dump()
     try:

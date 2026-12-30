@@ -14,7 +14,10 @@ from app.shared_kernel.domain.exceptions import AuthorizationError, NotFoundErro
 from app.shared_kernel.domain.ports import MailPort, PaymentGatewayPort
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.config import get_settings
-from app.shared_kernel.infrastructure.db.migrations import get_migration_status, run_all_migrations
+from app.shared_kernel.infrastructure.db.migrations import (
+    get_migration_status,
+    run_control_migrations,
+)
 
 
 class PlatformApplicationService:
@@ -115,15 +118,42 @@ class PlatformApplicationService:
         return get_migration_status()
 
     def run_migrations(self) -> dict[str, Any]:
-        return run_all_migrations()
+        """Platform Admin runs control-plane (public) migrations ONLY — never tenant DDL."""
+        return run_control_migrations()
 
     def get_company_billing_overview(self, ctx: CompanyContext) -> dict[str, Any]:
         data = self._billing.list_company_billing(ctx.company_id)
+        sub_details = self._companies.get_company_subscription_details(ctx.company_id)
         data["plan_code"] = ctx.plan_code
         data["max_branches"] = ctx.max_branches
+        data["module_discount_pct"] = sub_details["module_discount_pct"]
+        data["registered_at"] = sub_details["registered_at"]
+        data["billing_anchor_day"] = sub_details["billing_anchor_day"]
+        data["next_billing_at"] = sub_details["next_billing_at"]
+        data["plan_status"] = sub_details["plan_status"]
+        data["plan_cancelled_at"] = sub_details["plan_cancelled_at"]
+        data["plan_purge_after"] = sub_details["plan_purge_after"]
+        data["plan_days_remaining"] = sub_details["plan_days_remaining"]
         data["enabled_modules"] = sorted(m.value for m in ctx.enabled_modules)
         data["available_plans"] = self._plans.list_plans()
+        data["module_catalog"] = self._companies.list_company_module_catalog(ctx)
+        data["retention_notices"] = self._companies.list_retention_notices(ctx.company_id)
         return data
+
+    def subscribe_company_module(self, ctx: CompanyContext, module_code: str) -> dict[str, Any]:
+        return self._companies.subscribe_module(ctx, module_code)
+
+    def cancel_company_module(self, ctx: CompanyContext, module_code: str) -> dict[str, Any]:
+        return self._companies.cancel_module(ctx, module_code)
+
+    def restore_company_module(self, ctx: CompanyContext, module_code: str) -> dict[str, Any]:
+        return self._companies.restore_module(ctx, module_code)
+
+    def cancel_company_plan(self, ctx: CompanyContext) -> dict[str, Any]:
+        return self._companies.cancel_plan(ctx)
+
+    def restore_company_plan(self, ctx: CompanyContext) -> dict[str, Any]:
+        return self._companies.restore_plan(ctx)
 
     def generate_company_monthly_invoice(
         self, ctx: CompanyContext, billing_month: str | None

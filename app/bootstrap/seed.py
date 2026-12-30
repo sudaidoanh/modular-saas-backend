@@ -16,8 +16,9 @@ from app.shared_kernel.infrastructure.security.jwt_service import hash_password
 
 
 def initialize_company_workspace(ctx: CompanyContext) -> None:
-    """Seeds default branches, Chart of Accounts, workspace UI/SEO, commerce, HRM, lookup & blog."""
-    SqlAlchemyAccountingRepository().seed_chart_of_accounts(ctx)
+    """Seeds core workspace + only the modules currently enabled for the company."""
+    if ctx.has_module(ModuleKey.ACCOUNTING):
+        SqlAlchemyAccountingRepository().seed_chart_of_accounts(ctx)
 
     is_fashion = ctx.industry == "fashion"
     is_tech = ctx.industry == "electronics"
@@ -173,7 +174,10 @@ def initialize_company_workspace(ctx: CompanyContext) -> None:
                 },
             )
 
-        if int(conn.execute(text("SELECT COUNT(*) FROM categories")).scalar_one()) == 0:
+        if (
+            ctx.has_module(ModuleKey.COMMERCE)
+            and int(conn.execute(text("SELECT COUNT(*) FROM categories")).scalar_one()) == 0
+        ):
             c1, c2 = uuid4(), uuid4()
             cat_rows = (
                 [
@@ -285,7 +289,10 @@ def initialize_company_workspace(ctx: CompanyContext) -> None:
                     },
                 )
 
-        if int(conn.execute(text("SELECT COUNT(*) FROM employees")).scalar_one()) == 0:
+        if (
+            ctx.has_module(ModuleKey.HRM)
+            and int(conn.execute(text("SELECT COUNT(*) FROM employees")).scalar_one()) == 0
+        ):
             conn.execute(
                 text(
                     "INSERT INTO employees (id, company_id, branch_id, employee_code, full_name, "
@@ -306,7 +313,10 @@ def initialize_company_workspace(ctx: CompanyContext) -> None:
                 },
             )
 
-        if int(conn.execute(text("SELECT COUNT(*) FROM lookup_records")).scalar_one()) == 0:
+        if (
+            ctx.has_module(ModuleKey.LOOKUP)
+            and int(conn.execute(text("SELECT COUNT(*) FROM lookup_records")).scalar_one()) == 0
+        ):
             code = f"VER-{ctx.slug[:4].upper()}-2026"
             conn.execute(
                 text(
@@ -331,7 +341,10 @@ def initialize_company_workspace(ctx: CompanyContext) -> None:
                 },
             )
 
-        if int(conn.execute(text("SELECT COUNT(*) FROM blog_posts")).scalar_one()) == 0:
+        if (
+            ctx.has_module(ModuleKey.BLOG)
+            and int(conn.execute(text("SELECT COUNT(*) FROM blog_posts")).scalar_one()) == 0
+        ):
             blog_title = f"How {ctx.name} Connects Multi-Branch Retail, Accounting & Lookup"
             blog_excerpt = (
                 "Inside our modular company workspace powered by isolated PostgreSQL "
@@ -360,7 +373,8 @@ def initialize_company_workspace(ctx: CompanyContext) -> None:
                 },
             )
 
-    backfill_branch_inventory(ctx)
+    if ctx.has_module(ModuleKey.COMMERCE) and ctx.has_module(ModuleKey.INVENTORY):
+        backfill_branch_inventory(ctx)
     backfill_seeded_visuals(ctx)
     backfill_bilingual_and_branding(ctx)
 
@@ -756,53 +770,57 @@ def backfill_bilingual_and_branding(ctx: CompanyContext) -> None:
                 {"tr": json.dumps(btrans), "code": bcode},
             )
 
-        for cslug, (cdesc, ctrans) in category_backfills.items():
+        if ctx.has_module(ModuleKey.COMMERCE):
+            for cslug, (cdesc, ctrans) in category_backfills.items():
+                conn.execute(
+                    text(
+                        "UPDATE categories SET description = :desc "
+                        "WHERE slug = :slug AND (description IS NULL OR description = '')"
+                    ),
+                    {"desc": cdesc, "slug": cslug},
+                )
+                conn.execute(
+                    text(
+                        "UPDATE categories SET translations_json = CAST(:tr AS jsonb) "
+                        "WHERE slug = :slug AND translations_json = '{}'::jsonb"
+                    ),
+                    {"tr": json.dumps(ctrans), "slug": cslug},
+                )
+
+            for sku, ptrans in product_backfills.items():
+                conn.execute(
+                    text(
+                        "UPDATE products SET translations_json = CAST(:tr AS jsonb) "
+                        "WHERE upper(sku) = :sku AND translations_json = '{}'::jsonb"
+                    ),
+                    {"tr": json.dumps(ptrans), "sku": sku},
+                )
+
+        if ctx.has_module(ModuleKey.BLOG):
             conn.execute(
                 text(
-                    "UPDATE categories SET description = :desc "
-                    "WHERE slug = :slug AND (description IS NULL OR description = '')"
+                    "UPDATE blog_posts SET translations_json = CAST(:tr AS jsonb) "
+                    "WHERE slug = 'launch-multi-branch-platform' "
+                    "AND translations_json = '{}'::jsonb"
                 ),
-                {"desc": cdesc, "slug": cslug},
+                {"tr": json.dumps(blog_translations)},
+            )
+
+        if ctx.has_module(ModuleKey.LOOKUP):
+            conn.execute(
+                text(
+                    "UPDATE lookup_records SET description = :desc "
+                    "WHERE upper(record_code) = :code AND (description IS NULL OR description = '')"
+                ),
+                {"desc": lookup_desc, "code": lookup_code},
             )
             conn.execute(
                 text(
-                    "UPDATE categories SET translations_json = CAST(:tr AS jsonb) "
-                    "WHERE slug = :slug AND translations_json = '{}'::jsonb"
+                    "UPDATE lookup_records SET translations_json = CAST(:tr AS jsonb) "
+                    "WHERE upper(record_code) = :code AND translations_json = '{}'::jsonb"
                 ),
-                {"tr": json.dumps(ctrans), "slug": cslug},
+                {"tr": json.dumps(lookup_translations), "code": lookup_code},
             )
-
-        for sku, ptrans in product_backfills.items():
-            conn.execute(
-                text(
-                    "UPDATE products SET translations_json = CAST(:tr AS jsonb) "
-                    "WHERE upper(sku) = :sku AND translations_json = '{}'::jsonb"
-                ),
-                {"tr": json.dumps(ptrans), "sku": sku},
-            )
-
-        conn.execute(
-            text(
-                "UPDATE blog_posts SET translations_json = CAST(:tr AS jsonb) "
-                "WHERE slug = 'launch-multi-branch-platform' AND translations_json = '{}'::jsonb"
-            ),
-            {"tr": json.dumps(blog_translations)},
-        )
-
-        conn.execute(
-            text(
-                "UPDATE lookup_records SET description = :desc "
-                "WHERE upper(record_code) = :code AND (description IS NULL OR description = '')"
-            ),
-            {"desc": lookup_desc, "code": lookup_code},
-        )
-        conn.execute(
-            text(
-                "UPDATE lookup_records SET translations_json = CAST(:tr AS jsonb) "
-                "WHERE upper(record_code) = :code AND translations_json = '{}'::jsonb"
-            ),
-            {"tr": json.dumps(lookup_translations), "code": lookup_code},
-        )
 
 
 def backfill_seeded_visuals(ctx: CompanyContext) -> None:
@@ -817,31 +835,33 @@ def backfill_seeded_visuals(ctx: CompanyContext) -> None:
         "/images/blog-hardware.svg" if ctx.industry == "electronics" else "/images/blog-retail.svg"
     )
     with company_session(ctx) as conn:
-        for sku, img_path in sku_visuals.items():
-            conn.execute(
-                text(
-                    "UPDATE products SET image_url = :img "
-                    "WHERE upper(sku) = :sku AND (image_url IS NULL OR image_url = '')"
-                ),
-                {"img": img_path, "sku": sku},
-            )
-        if ctx.slug in {"kuro-group", "volt-labs"}:
-            conn.execute(
-                text(
-                    "UPDATE blog_posts SET cover_image_url = :cover "
-                    "WHERE cover_image_url IS NULL OR cover_image_url = ''"
-                ),
-                {"cover": blog_cover},
-            )
-        else:
-            conn.execute(
-                text(
-                    "UPDATE blog_posts SET cover_image_url = :cover "
-                    "WHERE slug = 'launch-multi-branch-platform' "
-                    "AND (cover_image_url IS NULL OR cover_image_url = '')"
-                ),
-                {"cover": blog_cover},
-            )
+        if ctx.has_module(ModuleKey.COMMERCE):
+            for sku, img_path in sku_visuals.items():
+                conn.execute(
+                    text(
+                        "UPDATE products SET image_url = :img "
+                        "WHERE upper(sku) = :sku AND (image_url IS NULL OR image_url = '')"
+                    ),
+                    {"img": img_path, "sku": sku},
+                )
+        if ctx.has_module(ModuleKey.BLOG):
+            if ctx.slug in {"kuro-group", "volt-labs"}:
+                conn.execute(
+                    text(
+                        "UPDATE blog_posts SET cover_image_url = :cover "
+                        "WHERE cover_image_url IS NULL OR cover_image_url = ''"
+                    ),
+                    {"cover": blog_cover},
+                )
+            else:
+                conn.execute(
+                    text(
+                        "UPDATE blog_posts SET cover_image_url = :cover "
+                        "WHERE slug = 'launch-multi-branch-platform' "
+                        "AND (cover_image_url IS NULL OR cover_image_url = '')"
+                    ),
+                    {"cover": blog_cover},
+                )
 
 
 def backfill_branch_inventory(ctx: CompanyContext) -> None:
@@ -892,13 +912,82 @@ def bootstrap_and_seed() -> None:
     # Idempotently run control-plane & all existing company schema migrations (active & suspended)
     run_all_migrations()
 
-    SqlAlchemyPlanRepository().seed_default_plans()
+    plan_repo = SqlAlchemyPlanRepository()
+    plan_repo.seed_default_plans()
+    plan_repo.seed_default_modules()
     comp_repo = SqlAlchemyCompanyRepository()
     acct_repo = SqlAlchemyAccountingRepository()
 
-    # Idempotently backfill Chart of Accounts & branch inventory for all existing companies
+    demo_company_specs: tuple[tuple[str, str, str, str, str, tuple[str, ...]], ...] = (
+        (
+            "kuro-group",
+            "Kuro Retail Group",
+            "fashion",
+            "owner@kuro.dev",
+            PlanCode.ENTERPRISE.value,
+            (
+                ModuleKey.BLOG.value,
+                ModuleKey.COMMERCE.value,
+                ModuleKey.INVENTORY.value,
+                ModuleKey.ACCOUNTING.value,
+                ModuleKey.HRM.value,
+                ModuleKey.LOOKUP.value,
+                ModuleKey.ASYNC_JOBS.value,
+            ),
+        ),
+        (
+            "volt-labs",
+            "Volt Hardware Labs",
+            "electronics",
+            "owner@volt.dev",
+            PlanCode.GROWTH.value,
+            (
+                ModuleKey.BLOG.value,
+                ModuleKey.COMMERCE.value,
+                ModuleKey.INVENTORY.value,
+                ModuleKey.ACCOUNTING.value,
+                ModuleKey.LOOKUP.value,
+                ModuleKey.ASYNC_JOBS.value,
+            ),
+        ),
+    )
+
+    seeded_companies: dict[str, CompanyContext] = {}
+    for slug, name, industry, owner_email, plan_code, target_modules in demo_company_specs:
+        created_fresh = False
+        try:
+            ctx = comp_repo.get_active_company_by_slug(slug)
+        except Exception:
+            ctx = comp_repo.create_company_with_schema(
+                slug=slug,
+                name=name,
+                industry=industry,
+                owner_email=owner_email,
+                plan_code=plan_code,
+            )
+            created_fresh = True
+        with admin_transaction() as conn:
+            existing_mod_count = int(
+                conn.execute(
+                    text(
+                        "SELECT COUNT(*) FROM public.company_module_subscriptions "
+                        "WHERE company_id = :cid"
+                    ),
+                    {"cid": ctx.company_id},
+                ).scalar_one()
+            )
+        if created_fresh or existing_mod_count == 0:
+            for mod_code in target_modules:
+                comp_repo.subscribe_module(ctx, mod_code)
+        ctx = comp_repo.get_active_company_by_slug(slug)
+        initialize_company_workspace(ctx)
+        seeded_companies[slug] = ctx
+
+    # Idempotently backfill Chart of Accounts & branch inventory for all other active companies
     all_companies = comp_repo.list_companies()
     for comp in all_companies:
+        if str(comp["status"]) != "active" or str(comp["slug"]) in seeded_companies:
+            continue
         existing_ctx = CompanyContext(
             company_id=UUID(str(comp["id"])),
             slug=str(comp["slug"]),
@@ -910,32 +999,12 @@ def bootstrap_and_seed() -> None:
             enabled_modules=frozenset(ModuleKey(m) for m in (comp["enabled_modules"] or [])),
             owner_email=str(comp["owner_email"]),
         )
-        acct_repo.seed_chart_of_accounts(existing_ctx)
-        backfill_branch_inventory(existing_ctx)
-
-    seeded_companies: dict[str, CompanyContext] = {}
-    for slug, name, industry, owner_email, plan_code in (
-        ("kuro-group", "Kuro Retail Group", "fashion", "owner@kuro.dev", PlanCode.ENTERPRISE.value),
-        (
-            "volt-labs",
-            "Volt Hardware Labs",
-            "electronics",
-            "owner@volt.dev",
-            PlanCode.GROWTH.value,
-        ),
-    ):
-        try:
-            ctx = comp_repo.get_active_company_by_slug(slug)
-        except Exception:
-            ctx = comp_repo.create_company_with_schema(
-                slug=slug,
-                name=name,
-                industry=industry,
-                owner_email=owner_email,
-                plan_code=plan_code,
-            )
-        initialize_company_workspace(ctx)
-        seeded_companies[slug] = ctx
+        if existing_ctx.has_module(ModuleKey.ACCOUNTING):
+            acct_repo.seed_chart_of_accounts(existing_ctx)
+        if existing_ctx.has_module(ModuleKey.COMMERCE) and existing_ctx.has_module(
+            ModuleKey.INVENTORY
+        ):
+            backfill_branch_inventory(existing_ctx)
 
     demo_users: list[tuple[str, str, str, bool, list[tuple[str, Role]]]] = [
         ("platform@nexus.dev", "DemoPass123!", "Doanh Su (Platform Operator)", True, []),

@@ -9,7 +9,7 @@ from uuid import UUID
 
 import jwt
 
-from app.shared_kernel.domain.constants import Role
+from app.shared_kernel.domain.constants import AuthRealm, Role
 from app.shared_kernel.domain.exceptions import AuthenticationError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, MembershipClaim
 from app.shared_kernel.infrastructure.config import get_settings
@@ -47,10 +47,15 @@ def create_access_token(principal: AuthPrincipal) -> str:
         "email": principal.email,
         "full_name": principal.full_name,
         "is_platform_admin": principal.is_platform_admin,
-        "memberships": {
-            slug: {"role": claim.role.value, "branch_id": claim.branch_id}
-            for slug, claim in principal.memberships.items()
-        },
+        "realm": principal.realm.value,
+        "memberships": (
+            {}
+            if principal.is_platform_admin
+            else {
+                slug: {"role": claim.role.value, "branch_id": claim.branch_id}
+                for slug, claim in principal.memberships.items()
+            }
+        ),
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(minutes=settings.jwt_expire_minutes)).timestamp()),
     }
@@ -70,13 +75,28 @@ def decode_access_token(token: str) -> AuthPrincipal:
             raise AuthenticationError("Customer portal tokens cannot access admin APIs")
         raise AuthenticationError(f"Invalid access token use: '{token_use}'")
 
+    is_platform_admin = bool(payload.get("is_platform_admin", False))
+    raw_realm = payload.get("realm")
+    if raw_realm is not None:
+        try:
+            parsed_realm = AuthRealm(str(raw_realm))
+        except ValueError as exc:
+            raise AuthenticationError(f"Invalid access token realm: '{raw_realm}'") from exc
+        expected_realm = AuthRealm.PLATFORM if is_platform_admin else AuthRealm.TENANT
+        if parsed_realm != expected_realm:
+            raise AuthenticationError(
+                f"Token realm '{parsed_realm.value}' does not match principal type"
+            )
+
     try:
-        raw_memberships: dict[str, dict[str, Any]] = payload.get("memberships") or {}
+        raw_memberships: dict[str, dict[str, Any]] = (
+            {} if is_platform_admin else (payload.get("memberships") or {})
+        )
         return AuthPrincipal(
             user_id=UUID(str(payload["sub"])),
             email=str(payload["email"]),
             full_name=str(payload["full_name"]),
-            is_platform_admin=bool(payload.get("is_platform_admin", False)),
+            is_platform_admin=is_platform_admin,
             memberships={
                 slug: MembershipClaim(
                     role=Role(str(data["role"])),

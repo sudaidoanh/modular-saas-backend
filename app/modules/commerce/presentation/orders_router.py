@@ -69,8 +69,8 @@ def list_orders(
     status: str | None = None,
     page: int = Query(default=1, ge=1, le=MAX_PAGE),
     page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ORDERS_READ)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> list[dict[str, Any]]:
     effective_branch = enforce_branch_scope(principal, ctx.slug, branch_id)
     try:
@@ -91,8 +91,8 @@ def list_orders(
 @router.get("/api/admin/orders/{order_id}")
 def get_order_detail(
     order_id: UUID,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ORDERS_READ)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> dict[str, Any]:
     service = CommerceApplicationService()
     try:
@@ -110,8 +110,8 @@ def get_order_detail(
 def update_order_status(
     order_id: UUID,
     body: OrderStatusUpdateRequest,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ORDERS_MANAGE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> dict[str, Any]:
     service = CommerceApplicationService()
     try:
@@ -138,8 +138,8 @@ def refund_order(
     body: OrderRefundRequest,
     response: Response,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ORDERS_MANAGE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> dict[str, Any]:
     service = CommerceApplicationService()
     try:
@@ -174,8 +174,8 @@ def refund_order(
 @router.get("/api/admin/orders/{order_id}/refunds")
 def list_order_refunds(
     order_id: UUID,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ORDERS_READ)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> list[dict[str, Any]]:
     service = CommerceApplicationService()
     try:

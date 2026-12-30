@@ -6,7 +6,12 @@ from urllib.parse import urlparse
 from fastapi import Depends, Header, HTTPException, Query, Request
 
 from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
-from app.shared_kernel.domain.constants import RESERVED_SUBDOMAINS, ModuleKey, Permission
+from app.shared_kernel.domain.constants import (
+    RESERVED_SUBDOMAINS,
+    AuthRealm,
+    ModuleKey,
+    Permission,
+)
 from app.shared_kernel.domain.exceptions import AuthenticationError, NotFoundError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.cloud.factory import CloudServices, build_cloud_services
@@ -93,14 +98,22 @@ def get_current_principal(authorization: str | None = Header(default=None)) -> A
     principal = SqlAlchemyPrincipalRepository().load_principal(decoded.user_id)
     if principal is None:
         raise HTTPException(status_code=401, detail="User account no longer exists")
+    if decoded.realm != principal.realm:
+        raise HTTPException(status_code=401, detail="Token realm no longer matches account")
     return principal
 
 
 def require_platform_admin(
     principal: AuthPrincipal = Depends(get_current_principal),
 ) -> AuthPrincipal:
-    if not principal.is_platform_admin:
-        raise HTTPException(status_code=403, detail="Platform Super-Admin permission required")
+    if not (principal.is_platform_admin and principal.realm == AuthRealm.PLATFORM):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Platform Super-Admin permission required "
+                "(tenant accounts are isolated from platform console)"
+            ),
+        )
     return principal
 
 
@@ -109,6 +122,14 @@ def require_company_permission(permission: Permission) -> Callable[..., AuthPrin
         ctx: CompanyContext = Depends(get_company_context),
         principal: AuthPrincipal = Depends(get_current_principal),
     ) -> AuthPrincipal:
+        if principal.is_platform_admin or principal.realm != AuthRealm.TENANT:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Platform accounts are isolated from tenant workspaces "
+                    "and cannot access tenant data"
+                ),
+            )
         if not principal.can(ctx.slug, permission):
             role = principal.role_for_company(ctx.slug)
             raise HTTPException(
@@ -145,6 +166,11 @@ def enforce_branch_scope(
     company_slug: str,
     target_branch_id: str | None,
 ) -> str | None:
+    if principal.is_platform_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="Platform accounts are isolated from tenant workspaces",
+        )
     scope = principal.branch_scope_for(company_slug)
     if scope is None:
         return target_branch_id

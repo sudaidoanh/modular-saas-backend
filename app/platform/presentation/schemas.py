@@ -34,6 +34,7 @@ class CompanyStatusUpdateRequest(BaseModel):
 class PlanUpdateRequest(BaseModel):
     monthly_price_cents: int | None = Field(default=None, ge=0)
     max_branches: int | None = Field(default=None, ge=1)
+    module_discount_pct: int | None = Field(default=None, ge=0, le=90)
     description: str | None = None
     version_lock: int | None = Field(default=None, ge=1)
 

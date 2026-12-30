@@ -8,9 +8,18 @@ from uuid import uuid4
 
 from sqlalchemy import Connection, text
 
-from app.shared_kernel.infrastructure.db.company_ddl import provision_company_schema
+from app.shared_kernel.domain.constants import DB_OWNER_ROLE, ModuleKey
+from app.shared_kernel.infrastructure.db.company_ddl import (
+    MODULE_PROVISION_ORDER,
+    provision_company_core_schema,
+    provision_company_module_schema,
+)
 from app.shared_kernel.infrastructure.db.control_ddl import ensure_control_plane_tables
-from app.shared_kernel.infrastructure.db.session import admin_transaction, control_session
+from app.shared_kernel.infrastructure.db.session import (
+    admin_transaction,
+    control_session,
+    owner_transaction,
+)
 
 
 @dataclass(frozen=True)
@@ -43,6 +52,13 @@ CONTROL_MIGRATIONS: tuple[MigrationStep, ...] = (
     MigrationStep(
         version="0004_idempotency_and_security",
         description="Platform idempotency keys, control version_lock & OTP attempt tracking",
+        scope="control",
+    ),
+    MigrationStep(
+        version="0005_phase4a_modular_billing_retention",
+        description=(
+            "Module catalog, a-la-carte subscriptions, retention countdowns & anniversary billing"
+        ),
         scope="control",
     ),
 )
@@ -90,6 +106,7 @@ def _record_migrations(
 ) -> tuple[int, int]:
     applied = 0
     skipped = 0
+    executed_by_role = str(conn.execute(text("SELECT current_user")).scalar_one())
     existing_rows = (
         conn.execute(
             text(
@@ -117,8 +134,8 @@ def _record_migrations(
         inserted = conn.execute(
             text(
                 "INSERT INTO public.schema_migration_history "
-                "(id, target_schema, version, description, checksum) "
-                "VALUES (:id, :target_schema, :version, :description, :checksum) "
+                "(id, target_schema, version, description, checksum, executed_by_role) "
+                "VALUES (:id, :target_schema, :version, :description, :checksum, :role) "
                 "ON CONFLICT (target_schema, version) DO NOTHING "
                 "RETURNING version"
             ),
@@ -128,6 +145,7 @@ def _record_migrations(
                 "version": step.version,
                 "description": step.description,
                 "checksum": expected_checksum,
+                "role": executed_by_role,
             },
         ).first()
         if inserted is not None:
@@ -153,22 +171,51 @@ def _record_migrations(
 
 
 def record_company_migrations(conn: Connection, schema_name: str) -> tuple[int, int]:
-    """Idempotently record all company schema migration versions for a provisioned company."""
+    """Idempotently record all company baseline migration versions for a provisioned company."""
     return _record_migrations(conn, schema_name, COMPANY_MIGRATIONS)
 
 
-def run_all_migrations() -> dict[str, Any]:
-    """Idempotently apply control-plane and every company schema migration (active & suspended)."""
-    total_applied = 0
-    total_skipped = 0
-    schema_results: list[dict[str, Any]] = []
+def record_company_module_migration(
+    conn: Connection, schema_name: str, module_key: ModuleKey
+) -> bool:
+    """Idempotently record a per-module migration version (`module_<key>_v1`)."""
+    step = MigrationStep(
+        version=f"module_{module_key.value}_v1",
+        description=f"Module '{module_key.value}' tables & FORCE RLS",
+        scope="company",
+    )
+    applied, _skipped = _record_migrations(conn, schema_name, (step,))
+    return applied > 0
 
+
+def migrate_company_core_as_owner(schema_name: str) -> tuple[int, int]:
+    """Provision core tenant tables and record baseline migrations as msb_owner."""
+    with owner_transaction() as conn:
+        provision_company_core_schema(conn, schema_name)
+        return record_company_migrations(conn, schema_name)
+
+
+def migrate_company_module_as_owner(schema_name: str, module_key: ModuleKey) -> bool:
+    """Provision a single module's tables with FORCE RLS as msb_owner."""
+    with owner_transaction() as conn:
+        provision_company_module_schema(conn, schema_name, module_key)
+        return record_company_module_migration(conn, schema_name, module_key)
+
+
+def run_control_migrations() -> dict[str, Any]:
+    """Apply public control-plane migrations ONLY (never touches tenant schemas)."""
     with admin_transaction() as conn:
         ensure_control_plane_tables(conn)
         ctrl_applied, ctrl_skipped = _record_migrations(conn, "public", CONTROL_MIGRATIONS)
-        total_applied += ctrl_applied
-        total_skipped += ctrl_skipped
-        schema_results.append(
+        role_name = str(conn.execute(text("SELECT current_user")).scalar_one())
+
+    return {
+        "applied_count": ctrl_applied,
+        "skipped_count": ctrl_skipped,
+        "latest_control_version": CONTROL_MIGRATIONS[-1].version,
+        "latest_company_version": COMPANY_MIGRATIONS[-1].version,
+        "tenant_migrations_managed_by": DB_OWNER_ROLE,
+        "schemas": [
             {
                 "target_schema": "public",
                 "company_slug": None,
@@ -176,13 +223,48 @@ def run_all_migrations() -> dict[str, Any]:
                 "applied_count": ctrl_applied,
                 "skipped_count": ctrl_skipped,
                 "latest_version": CONTROL_MIGRATIONS[-1].version,
+                "executed_by_role": role_name,
             }
-        )
+        ],
+    }
 
+
+def _resolve_company_modules_to_migrate(
+    conn: Connection, company_id: Any, fallback_enabled: list[str]
+) -> list[ModuleKey]:
+    mod_rows = (
+        conn.execute(
+            text(
+                "SELECT module_code FROM public.company_module_subscriptions "
+                "WHERE company_id = :cid AND status IN ('active', 'pending_deletion')"
+            ),
+            {"cid": company_id},
+        )
+        .scalars()
+        .all()
+    )
+    raw_codes = [str(m) for m in mod_rows] if mod_rows else [str(m) for m in fallback_enabled]
+    valid_set = set(raw_codes)
+    return [mk for mk in MODULE_PROVISION_ORDER if mk.value in valid_set]
+
+
+def run_all_migrations() -> dict[str, Any]:
+    """Apply public control migrations (msb_admin) and tenant module schemas (msb_owner)."""
+    ctrl_res = run_control_migrations()
+    total_applied = int(ctrl_res["applied_count"])
+    total_skipped = int(ctrl_res["skipped_count"])
+    schema_results: list[dict[str, Any]] = list(ctrl_res["schemas"])
+
+    with owner_transaction() as conn:
+        owner_role = str(conn.execute(text("SELECT current_user")).scalar_one())
         companies = (
             conn.execute(
                 text(
-                    "SELECT slug, schema_name, status FROM public.companies ORDER BY created_at ASC"
+                    "SELECT c.id, c.slug, c.schema_name, c.status, s.enabled_modules "
+                    "FROM public.companies c "
+                    "LEFT JOIN public.company_subscriptions s ON s.company_id = c.id "
+                    "WHERE c.status <> 'purged' "
+                    "ORDER BY c.created_at ASC"
                 )
             )
             .mappings()
@@ -190,8 +272,20 @@ def run_all_migrations() -> dict[str, Any]:
         )
         for company in companies:
             schema_name = str(company["schema_name"])
-            provision_company_schema(conn, schema_name)
+            provision_company_core_schema(conn, schema_name)
             comp_applied, comp_skipped = record_company_migrations(conn, schema_name)
+
+            fallback_enabled = list(company["enabled_modules"] or [])
+            modules_to_migrate = _resolve_company_modules_to_migrate(
+                conn, company["id"], fallback_enabled
+            )
+            for mk in modules_to_migrate:
+                provision_company_module_schema(conn, schema_name, mk)
+                if record_company_module_migration(conn, schema_name, mk):
+                    comp_applied += 1
+                else:
+                    comp_skipped += 1
+
             total_applied += comp_applied
             total_skipped += comp_skipped
             schema_results.append(
@@ -202,6 +296,7 @@ def run_all_migrations() -> dict[str, Any]:
                     "applied_count": comp_applied,
                     "skipped_count": comp_skipped,
                     "latest_version": COMPANY_MIGRATIONS[-1].version,
+                    "executed_by_role": owner_role,
                 }
             )
 
@@ -210,6 +305,7 @@ def run_all_migrations() -> dict[str, Any]:
         "skipped_count": total_skipped,
         "latest_control_version": CONTROL_MIGRATIONS[-1].version,
         "latest_company_version": COMPANY_MIGRATIONS[-1].version,
+        "tenant_migrations_managed_by": DB_OWNER_ROLE,
         "schemas": schema_results,
     }
 
@@ -233,8 +329,14 @@ def _summarize_schema_status(
     if latest_version is None and applied_versions:
         latest_version = max(applied_versions)
 
-    timestamps = [r["applied_at"] for r in rows if isinstance(r["applied_at"], datetime)]
-    last_applied_at = max(timestamps).isoformat() if timestamps else None
+    dated_rows = [r for r in rows if isinstance(r.get("applied_at"), datetime)]
+    last_applied_at: str | None = None
+    executed_by_role = "msb_admin" if target_schema == "public" else DB_OWNER_ROLE
+    if dated_rows:
+        latest_row = max(dated_rows, key=lambda r: (r["applied_at"], str(r["version"])))
+        last_applied_at = latest_row["applied_at"].isoformat()
+        if latest_row.get("executed_by_role"):
+            executed_by_role = str(latest_row["executed_by_role"])
 
     return {
         "target_schema": target_schema,
@@ -245,6 +347,7 @@ def _summarize_schema_status(
         "latest_version": latest_version,
         "up_to_date": expected_versions.issubset(applied_versions),
         "last_applied_at": last_applied_at,
+        "executed_by_role": executed_by_role,
     }
 
 
@@ -254,7 +357,7 @@ def get_migration_status() -> dict[str, Any]:
         history_rows = (
             conn.execute(
                 text(
-                    "SELECT target_schema, version, applied_at "
+                    "SELECT target_schema, version, applied_at, executed_by_role "
                     "FROM public.schema_migration_history "
                     "ORDER BY target_schema ASC, version ASC"
                 )
@@ -265,7 +368,8 @@ def get_migration_status() -> dict[str, Any]:
         companies = (
             conn.execute(
                 text(
-                    "SELECT slug, schema_name, status FROM public.companies ORDER BY created_at ASC"
+                    "SELECT slug, schema_name, status FROM public.companies "
+                    "WHERE status <> 'purged' ORDER BY created_at ASC"
                 )
             )
             .mappings()
@@ -303,5 +407,6 @@ def get_migration_status() -> dict[str, Any]:
         "latest_company_version": COMPANY_MIGRATIONS[-1].version,
         "total_control_migrations": len(CONTROL_MIGRATIONS),
         "total_company_migrations": len(COMPANY_MIGRATIONS),
+        "tenant_migrations_managed_by": DB_OWNER_ROLE,
         "schemas": schemas,
     }

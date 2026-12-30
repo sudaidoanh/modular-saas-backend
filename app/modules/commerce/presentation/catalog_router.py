@@ -37,8 +37,8 @@ def list_categories(
     is_visible: bool | None = None,
     page: int = Query(default=1, ge=1, le=MAX_PAGE),
     page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_READ)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> list[dict[str, Any]]:
     try:
         items, total_count = CommerceApplicationService().list_categories_paginated(
@@ -57,8 +57,8 @@ def list_categories(
 @router.get("/api/admin/categories/{category_id}")
 def get_category(
     category_id: UUID,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_READ)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> dict[str, Any]:
     try:
         return CommerceApplicationService().get_category(ctx, category_id)
@@ -71,8 +71,8 @@ def create_category(
     body: CategoryCreateRequest,
     response: Response,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_WRITE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> dict[str, Any]:
     payload = body.model_dump()
     try:
@@ -94,8 +94,8 @@ def create_category(
 def update_category(
     category_id: UUID,
     body: CategoryUpdateRequest,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_WRITE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> dict[str, Any]:
     try:
         return CommerceApplicationService().update_category(
@@ -108,8 +108,8 @@ def update_category(
 @router.delete("/api/admin/categories/{category_id}", status_code=204)
 def delete_category(
     category_id: UUID,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_WRITE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> Response:
     try:
         CommerceApplicationService().delete_category(ctx, category_id)
@@ -126,8 +126,8 @@ def list_products(
     q: str | None = None,
     page: int = Query(default=1, ge=1, le=MAX_PAGE),
     page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_READ)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> list[dict[str, Any]]:
     effective_branch = enforce_branch_scope(principal, ctx.slug, branch_id)
     try:
@@ -148,8 +148,8 @@ def list_products(
 @router.get("/api/admin/products/{product_id}")
 def get_product(
     product_id: UUID,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_READ)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> dict[str, Any]:
     try:
         product = CommerceApplicationService().get_product(ctx, product_id)
@@ -164,8 +164,8 @@ def create_product(
     body: ProductCreateRequest,
     response: Response,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_WRITE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> dict[str, Any]:
     data = body.model_dump()
     data["branch_id"] = enforce_branch_scope(principal, ctx.slug, body.branch_id)
@@ -189,8 +189,8 @@ def create_product(
 def update_product(
     product_id: UUID,
     body: ProductUpdateRequest,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_WRITE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> dict[str, Any]:
     service = CommerceApplicationService()
     try:
@@ -212,8 +212,8 @@ def update_product(
 @router.delete("/api/admin/products/{product_id}", status_code=204)
 def delete_product(
     product_id: UUID,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_WRITE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> Response:
     service = CommerceApplicationService()
     try:

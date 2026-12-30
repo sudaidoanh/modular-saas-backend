@@ -38,6 +38,7 @@ _CORS_ALLOW_HEADERS = [
     "Authorization",
     "Content-Type",
     "X-Company-Slug",
+    "X-Auth-Realm",
     "Idempotency-Key",
     "X-Sandbox-Signature",
     "X-Customer-Token",

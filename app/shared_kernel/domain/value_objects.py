@@ -4,12 +4,12 @@ import re
 from dataclasses import dataclass, field
 from uuid import UUID
 
-from app.shared_kernel.domain.constants import ModuleKey, Permission, Role
+from app.shared_kernel.domain.constants import AuthRealm, ModuleKey, Permission, Role
 
 SLUG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$")
 
 ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
-    Role.PLATFORM_ADMIN: frozenset(Permission),
+    Role.PLATFORM_ADMIN: frozenset({Permission.PLATFORM_MANAGE}),
     Role.COMPANY_OWNER: frozenset(p for p in Permission if p != Permission.PLATFORM_MANAGE),
     Role.BRANCH_MANAGER: frozenset(
         {
@@ -107,9 +107,13 @@ class AuthPrincipal:
     is_platform_admin: bool
     memberships: dict[str, MembershipClaim] = field(default_factory=dict)
 
+    @property
+    def realm(self) -> AuthRealm:
+        return AuthRealm.PLATFORM if self.is_platform_admin else AuthRealm.TENANT
+
     def role_for_company(self, company_slug: str) -> Role | None:
         if self.is_platform_admin:
-            return Role.PLATFORM_ADMIN
+            return None
         claim = self.memberships.get(company_slug)
         return claim.role if claim else None
 
@@ -120,6 +124,8 @@ class AuthPrincipal:
         return claim.branch_id if claim else None
 
     def can(self, company_slug: str, permission: Permission) -> bool:
+        if self.is_platform_admin:
+            return False
         role = self.role_for_company(company_slug)
         if role is None:
             return False

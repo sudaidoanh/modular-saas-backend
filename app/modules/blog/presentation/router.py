@@ -82,8 +82,8 @@ def list_admin_blog(
     is_published: bool | None = None,
     page: int = Query(default=1, ge=1, le=MAX_PAGE),
     page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.BLOG)),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.DASHBOARD_VIEW)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.BLOG)),
 ) -> list[dict[str, Any]]:
     items, total_count = BlogApplicationService().list_posts_paginated(
         ctx,
@@ -100,8 +100,8 @@ def list_admin_blog(
 @router.get("/api/admin/blog/{post_id}")
 def get_admin_blog_post(
     post_id: UUID,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.BLOG)),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.BLOG_WRITE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.BLOG)),
 ) -> dict[str, Any]:
     try:
         return BlogApplicationService().get_post(ctx, post_id)
@@ -114,8 +114,8 @@ def create_blog_post(
     body: BlogPostCreateRequest,
     response: Response,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.BLOG)),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.BLOG_WRITE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.BLOG)),
 ) -> dict[str, Any]:
     payload = body.model_dump()
     try:
@@ -138,8 +138,8 @@ def create_blog_post(
 def update_blog_post(
     post_id: UUID,
     body: BlogPostUpdateRequest,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.BLOG)),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.BLOG_WRITE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.BLOG)),
 ) -> dict[str, Any]:
     try:
         payload = validate_blog_update_payload(body.model_dump(exclude_unset=True))
@@ -151,8 +151,8 @@ def update_blog_post(
 @router.delete("/api/admin/blog/{post_id}", status_code=204)
 def delete_blog_post(
     post_id: UUID,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.BLOG)),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.BLOG_WRITE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.BLOG)),
 ) -> Response:
     try:
         BlogApplicationService().delete_post(ctx, post_id)

@@ -39,14 +39,14 @@ def test_isolation_proof_verifies_all_18_forced_rls_tables_and_coa(client: TestC
         assert tables[new_table]["rls_enabled"] is True
         assert tables[new_table]["rls_forced"] is True
 
-    # Verify volt-labs (second existing company) was also upgraded to >= 22 FORCE RLS tables
+    # Verify volt-labs (6 subscribed modules, HRM unsubscribed) has >= 21 FORCE RLS tables
     volt_token = login_as(client, "owner@volt.dev")
     volt_headers = {"Authorization": f"Bearer {volt_token}", "X-Company-Slug": "volt-labs"}
     volt_proof = client.get("/api/admin/isolation-proof", headers=volt_headers)
     assert volt_proof.status_code == 200, volt_proof.text
     volt_layer3 = volt_proof.json()["layer_3_force_rls"]
     assert volt_layer3["all_tables_forced"] is True
-    assert len(volt_layer3["tables"]) >= 22
+    assert len(volt_layer3["tables"]) >= 21
 
     # Verify new Chart of Accounts codes (2200, 3100, 5300) were seeded
     tb = client.get("/api/admin/accounting/trial-balance", headers=kuro_headers)

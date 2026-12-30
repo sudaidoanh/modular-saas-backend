@@ -89,8 +89,8 @@ def list_admin_lookup_records(
     category: str | None = None,
     page: int = Query(default=1, ge=1, le=MAX_PAGE),
     page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.LOOKUP)),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.LOOKUP_MANAGE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.LOOKUP)),
 ) -> list[dict[str, Any]]:
     items, total_count = LookupApplicationService().list_admin_records_paginated(
         ctx,
@@ -107,8 +107,8 @@ def list_admin_lookup_records(
 @router.get("/api/admin/lookup/{record_id}", include_in_schema=False)
 def get_admin_lookup_record(
     record_id: UUID,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.LOOKUP)),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.LOOKUP_MANAGE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.LOOKUP)),
 ) -> dict[str, Any]:
     try:
         return LookupApplicationService().get_admin_record(ctx, record_id)
@@ -121,8 +121,8 @@ def create_lookup_record(
     body: LookupRecordCreateRequest,
     response: Response,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.LOOKUP)),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.LOOKUP_MANAGE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.LOOKUP)),
 ) -> dict[str, Any]:
     payload = body.model_dump()
     try:
@@ -144,8 +144,8 @@ def create_lookup_record(
 def update_lookup_record(
     record_id: UUID,
     body: LookupRecordUpdateRequest,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.LOOKUP)),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.LOOKUP_MANAGE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.LOOKUP)),
 ) -> dict[str, Any]:
     try:
         payload = validate_lookup_update_payload(body.model_dump(exclude_unset=True))
@@ -157,8 +157,8 @@ def update_lookup_record(
 @router.delete("/api/admin/lookup/records/{record_id}", status_code=204)
 def delete_lookup_record(
     record_id: UUID,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.LOOKUP)),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.LOOKUP_MANAGE)),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.LOOKUP)),
 ) -> Response:
     try:
         LookupApplicationService().delete_record(ctx, record_id)

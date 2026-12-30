@@ -29,6 +29,9 @@ class Settings(BaseSettings):
     admin_database_url: str = (
         "postgresql+psycopg://msb_admin:msb_admin_dev_password@localhost:5439/modular_saas"
     )
+    owner_database_url: str = (
+        "postgresql+psycopg://msb_owner:msb_owner_dev_password@localhost:5439/modular_saas"
+    )
     app_database_url: str = (
         "postgresql+psycopg://app_runtime:app_runtime_dev_password@localhost:5439/modular_saas"
     )

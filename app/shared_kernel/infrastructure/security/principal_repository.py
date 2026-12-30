@@ -26,31 +26,35 @@ class SqlAlchemyPrincipalRepository:
             if not user:
                 return None
 
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT c.slug, m.role, m.branch_id "
-                        "FROM public.company_memberships m "
-                        "JOIN public.companies c ON c.id = m.company_id "
-                        "WHERE m.user_id = :uid"
-                    ),
-                    {"uid": user_id},
+            is_platform_admin = bool(user["is_platform_admin"])
+            if is_platform_admin:
+                memberships: dict[str, MembershipClaim] = {}
+            else:
+                rows = (
+                    conn.execute(
+                        text(
+                            "SELECT c.slug, m.role, m.branch_id "
+                            "FROM public.company_memberships m "
+                            "JOIN public.companies c ON c.id = m.company_id "
+                            "WHERE m.user_id = :uid"
+                        ),
+                        {"uid": user_id},
+                    )
+                    .mappings()
+                    .all()
                 )
-                .mappings()
-                .all()
-            )
+                memberships = {
+                    str(r["slug"]): MembershipClaim(
+                        role=Role(str(r["role"])),
+                        branch_id=str(r["branch_id"]) if r["branch_id"] else None,
+                    )
+                    for r in rows
+                }
 
-        memberships = {
-            str(r["slug"]): MembershipClaim(
-                role=Role(str(r["role"])),
-                branch_id=str(r["branch_id"]) if r["branch_id"] else None,
-            )
-            for r in rows
-        }
         return AuthPrincipal(
             user_id=UUID(str(user["id"])),
             email=str(user["email"]),
             full_name=str(user["full_name"]),
-            is_platform_admin=bool(user["is_platform_admin"]),
+            is_platform_admin=is_platform_admin,
             memberships=memberships,
         )

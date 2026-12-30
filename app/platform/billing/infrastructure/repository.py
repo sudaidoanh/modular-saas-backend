@@ -133,11 +133,53 @@ class SqlAlchemyBillingRepository:
                 branch_map[bkey]["commission_cents"] += int(a["commission_cents"])
             breakdown = list(branch_map.values())
 
+            plan_row = (
+                conn.execute(
+                    text(
+                        "SELECT p.monthly_price_cents "
+                        "FROM public.company_subscriptions s "
+                        "JOIN public.plans p ON p.code = s.plan_code "
+                        "WHERE s.company_id = :cid"
+                    ),
+                    {"cid": company_id},
+                )
+                .mappings()
+                .first()
+            )
+            plan_fee_cents = int(plan_row["monthly_price_cents"]) if plan_row else 0
+
+            mod_rows = (
+                conn.execute(
+                    text(
+                        "SELECT cms.module_code, mc.name AS module_name, "
+                        "cms.effective_price_cents "
+                        "FROM public.company_module_subscriptions cms "
+                        "JOIN public.module_catalog mc ON mc.code = cms.module_code "
+                        "WHERE cms.company_id = :cid AND cms.status = 'active' "
+                        "ORDER BY mc.sort_order ASC, cms.module_code ASC"
+                    ),
+                    {"cid": company_id},
+                )
+                .mappings()
+                .all()
+            )
+            module_breakdown: list[dict[str, Any]] = [
+                {
+                    "module_code": str(m["module_code"]),
+                    "module_name": str(m["module_name"]),
+                    "effective_price_cents": int(m["effective_price_cents"]),
+                }
+                for m in mod_rows
+            ]
+            modules_fee_cents = sum(int(m["effective_price_cents"]) for m in module_breakdown)
+            total_due_cents = plan_fee_cents + modules_fee_cents + commission_due
+
             existing = (
                 conn.execute(
                     text(
                         "SELECT id, invoice_number, status FROM public.monthly_commission_invoices "
-                        "WHERE company_id = :cid AND billing_month = :bm"
+                        "WHERE company_id = :cid AND billing_month = :bm "
+                        "AND invoice_type = 'commission'"
                     ),
                     {"cid": company_id, "bm": month},
                 )
@@ -157,7 +199,10 @@ class SqlAlchemyBillingRepository:
                         "UPDATE public.monthly_commission_invoices "
                         "SET gross_sales_cents = :gross, refunds_cents = :ref, "
                         "net_sales_cents = :net, commission_due_cents = :due, "
-                        "branch_breakdown_json = CAST(:brk AS jsonb), due_date = :dd "
+                        "plan_fee_cents = :pfee, modules_fee_cents = :mfee, "
+                        "total_due_cents = :tdue, "
+                        "branch_breakdown_json = CAST(:brk AS jsonb), "
+                        "module_breakdown_json = CAST(:mbrk AS jsonb), due_date = :dd "
                         "WHERE id = :id"
                     ),
                     {
@@ -165,7 +210,11 @@ class SqlAlchemyBillingRepository:
                         "ref": refunds,
                         "net": net_sales,
                         "due": commission_due,
+                        "pfee": plan_fee_cents,
+                        "mfee": modules_fee_cents,
+                        "tdue": total_due_cents,
                         "brk": json.dumps(breakdown),
+                        "mbrk": json.dumps(module_breakdown),
                         "dd": due_dt,
                         "id": inv_id,
                     },
@@ -176,11 +225,13 @@ class SqlAlchemyBillingRepository:
                 conn.execute(
                     text(
                         "INSERT INTO public.monthly_commission_invoices "
-                        "(id, invoice_number, company_id, billing_month, due_date, "
+                        "(id, invoice_number, company_id, billing_month, invoice_type, due_date, "
                         "gross_sales_cents, refunds_cents, net_sales_cents, commission_rate_bps, "
-                        "commission_due_cents, status, branch_breakdown_json) "
-                        "VALUES (:id, :num, :cid, :bm, :dd, :gross, :ref, :net, :bps, :due, "
-                        "'issued', CAST(:brk AS jsonb))"
+                        "commission_due_cents, plan_fee_cents, modules_fee_cents, "
+                        "total_due_cents, status, branch_breakdown_json, module_breakdown_json) "
+                        "VALUES (:id, :num, :cid, :bm, 'commission', :dd, :gross, :ref, :net, "
+                        ":bps, :due, :pfee, :mfee, :tdue, 'issued', CAST(:brk AS jsonb), "
+                        "CAST(:mbrk AS jsonb))"
                     ),
                     {
                         "id": inv_id,
@@ -193,7 +244,11 @@ class SqlAlchemyBillingRepository:
                         "net": net_sales,
                         "bps": PLATFORM_COMMISSION_RATE_BPS,
                         "due": commission_due,
+                        "pfee": plan_fee_cents,
+                        "mfee": modules_fee_cents,
+                        "tdue": total_due_cents,
                         "brk": json.dumps(breakdown),
+                        "mbrk": json.dumps(module_breakdown),
                     },
                 )
 
@@ -228,7 +283,7 @@ class SqlAlchemyBillingRepository:
                 conn.execute(
                     text(
                         "SELECT * FROM public.monthly_commission_invoices "
-                        "WHERE company_id = :cid ORDER BY billing_month DESC"
+                        "WHERE company_id = :cid ORDER BY billing_month DESC, created_at DESC"
                     ),
                     {"cid": company_id},
                 )
@@ -330,6 +385,12 @@ class SqlAlchemyBillingRepository:
         rate_bps = int(invoice.get("commission_rate_bps", PLATFORM_COMMISSION_RATE_BPS))
         rate_pct = rate_bps / 100
         commission_due_cents = int(invoice["commission_due_cents"])
+        plan_fee_cents = int(invoice.get("plan_fee_cents", 0))
+        modules_fee_cents = int(invoice.get("modules_fee_cents", 0))
+        total_due_cents = int(
+            invoice.get("total_due_cents")
+            or (plan_fee_cents + modules_fee_cents + commission_due_cents)
+        )
 
         breakdown = invoice.get("branch_breakdown") or []
         branch_rows_html: list[str] = []
@@ -354,6 +415,40 @@ class SqlAlchemyBillingRepository:
         paid_meta_html = (
             f"<div><strong>Paid At:</strong> {safe_paid_at}</div>" if safe_paid_at else ""
         )
+
+        module_breakdown = invoice.get("module_breakdown") or []
+        subscription_rows_html: list[str] = []
+        if plan_fee_cents > 0 or modules_fee_cents > 0:
+            subscription_rows_html.append(
+                "<tr>"
+                "<td>Base Plan Subscription Fee</td>"
+                f'<td class="num">{_format_usd(plan_fee_cents)}</td>'
+                "</tr>"
+            )
+            if module_breakdown:
+                for mod in module_breakdown:
+                    m_name = html.escape(
+                        str(mod.get("module_name") or mod.get("module_code") or "Module"),
+                        quote=True,
+                    )
+                    m_code = html.escape(str(mod.get("module_code") or ""), quote=True)
+                    m_price = int(mod.get("effective_price_cents", 0))
+                    label = (
+                        f"Module Add-On: {m_name} (<code>{m_code}</code>)"
+                        if m_code
+                        else f"Module Add-On: {m_name}"
+                    )
+                    subscription_rows_html.append(
+                        f'<tr><td>{label}</td><td class="num">{_format_usd(m_price)}</td></tr>'
+                    )
+            elif modules_fee_cents > 0:
+                subscription_rows_html.append(
+                    "<tr>"
+                    "<td>Active Add-on Modules Fee</td>"
+                    f'<td class="num">{_format_usd(modules_fee_cents)}</td>'
+                    "</tr>"
+                )
+        subscription_rows_block = "\n        ".join(subscription_rows_html)
 
         return f"""<!DOCTYPE html>
 <html lang="en">
@@ -545,9 +640,14 @@ class SqlAlchemyBillingRepository:
           <td><strong>Net Commissionable Sales</strong></td>
           <td class="num"><strong>{_format_usd(net_cents)}</strong></td>
         </tr>
-        <tr class="total-row">
+        {subscription_rows_block}
+        <tr>
           <td>Platform Commission Due ({rate_pct:.2f}% / {rate_bps} bps)</td>
           <td class="num">{_format_usd(commission_due_cents)}</td>
+        </tr>
+        <tr class="total-row">
+          <td>Total Statement Due</td>
+          <td class="num">{_format_usd(total_due_cents)}</td>
         </tr>
       </tbody>
     </table>
@@ -629,18 +729,31 @@ class SqlAlchemyBillingRepository:
         }
 
     def _serialize_invoice(self, row: dict[str, Any]) -> dict[str, Any]:
+        plan_fee = int(row.get("plan_fee_cents") or 0)
+        modules_fee = int(row.get("modules_fee_cents") or 0)
+        commission_due = int(row["commission_due_cents"])
+        raw_total = int(row.get("total_due_cents") or 0)
+        total_due = raw_total if raw_total > 0 else (plan_fee + modules_fee + commission_due)
         return {
             "id": str(row["id"]),
             "invoice_number": str(row["invoice_number"]),
             "company_id": str(row["company_id"]),
             "billing_month": str(row["billing_month"]),
+            "invoice_type": str(row.get("invoice_type") or "commission"),
             "due_date": row["due_date"].isoformat(),
             "gross_sales_cents": int(row["gross_sales_cents"]),
             "refunds_cents": int(row["refunds_cents"]),
             "net_sales_cents": int(row["net_sales_cents"]),
             "commission_rate_bps": int(row["commission_rate_bps"]),
-            "commission_due_cents": int(row["commission_due_cents"]),
+            "commission_due_cents": commission_due,
+            "plan_fee_cents": plan_fee,
+            "modules_fee_cents": modules_fee,
+            "total_due_cents": total_due,
+            "period_start": row["period_start"].isoformat() if row.get("period_start") else None,
+            "period_end": row["period_end"].isoformat() if row.get("period_end") else None,
             "status": str(row["status"]),
             "branch_breakdown": row["branch_breakdown_json"],
+            "module_breakdown": row.get("module_breakdown_json") or [],
+            "calculated_by_role": str(row.get("calculated_by_role") or "app_runtime"),
             "paid_at": row["paid_at"].isoformat() if row.get("paid_at") else None,
         }

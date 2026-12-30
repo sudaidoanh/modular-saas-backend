@@ -12,6 +12,7 @@ from app.platform.billing.infrastructure.repository import (
 )
 from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
 from app.shared_kernel.domain.constants import (
+    ModuleKey,
     OrderStatus,
     PaymentEventType,
     PaymentFlowType,
@@ -176,7 +177,9 @@ class SqlAlchemyPaymentWebhookRepository:
                 },
             )
 
-            if event_type == PaymentEventType.SUCCEEDED.value:
+            if event_type == PaymentEventType.SUCCEEDED.value and ctx.has_module(
+                ModuleKey.ACCOUNTING
+            ):
                 sale_lines: list[tuple[str, int, int, str]] = [
                     ("1120", total_cents, 0, f"Gateway settlement {order['order_number']}"),
                     ("4000", 0, total_cents, f"Product sales revenue {order['order_number']}"),
@@ -197,7 +200,9 @@ class SqlAlchemyPaymentWebhookRepository:
                     lines=sale_lines,
                     conn=conn,
                 )
-            elif event_type == PaymentEventType.REFUNDED.value:
+            elif event_type == PaymentEventType.REFUNDED.value and ctx.has_module(
+                ModuleKey.ACCOUNTING
+            ):
                 refund_lines: list[tuple[str, int, int, str]] = [
                     ("4900", ledger_amount, 0, f"Customer refund {order['order_number']}"),
                     ("1120", 0, ledger_amount, f"Cash refund payout {order['order_number']}"),
@@ -267,7 +272,15 @@ class SqlAlchemyPaymentWebhookRepository:
         if event_type != PaymentEventType.SUCCEEDED.value:
             return {"status": "failed", "invoice_id": str(invoice_id)}
 
-        due_cents = int(inv["commission_due_cents"])
+        plan_fee_cents = int(inv.get("plan_fee_cents") or 0)
+        modules_fee_cents = int(inv.get("modules_fee_cents") or 0)
+        commission_due_cents = int(inv.get("commission_due_cents") or 0)
+        raw_total = int(inv.get("total_due_cents") or 0)
+        due_cents = (
+            raw_total
+            if raw_total > 0
+            else (plan_fee_cents + modules_fee_cents + commission_due_cents)
+        )
 
         with company_session(ctx) as conn:
             conn.execute(
@@ -287,17 +300,33 @@ class SqlAlchemyPaymentWebhookRepository:
                     "ikey": idempotency_key,
                 },
             )
-            if due_cents > 0:
+            if due_cents > 0 and ctx.has_module(ModuleKey.ACCOUNTING):
+                journal_lines: list[tuple[str, int, int, str]] = []
+                comm_debit = min(commission_due_cents, due_cents)
+                sub_debit = due_cents - comm_debit
+                if comm_debit > 0:
+                    journal_lines.append(
+                        ("2150", comm_debit, 0, f"Clear payable {inv['invoice_number']}")
+                    )
+                if sub_debit > 0:
+                    journal_lines.append(
+                        (
+                            "5100",
+                            sub_debit,
+                            0,
+                            f"Platform subscription & modules fee {inv['invoice_number']}",
+                        )
+                    )
+                journal_lines.append(
+                    ("1120", 0, due_cents, f"Paid platform invoice {inv['invoice_number']}")
+                )
                 self._accounting.post_balanced_journal(
                     ctx=ctx,
                     branch_id=None,
                     reference_type="platform_commission_paid",
                     reference_id=invoice_id,
-                    description=f"Settled 1% Platform Commission Invoice {inv['invoice_number']}",
-                    lines=[
-                        ("2150", due_cents, 0, f"Clear payable {inv['invoice_number']}"),
-                        ("1120", 0, due_cents, f"Paid platform invoice {inv['invoice_number']}"),
-                    ],
+                    description=f"Settled Platform Billing Invoice {inv['invoice_number']}",
+                    lines=journal_lines,
                     conn=conn,
                 )
 
@@ -341,7 +370,7 @@ class SqlAlchemyPaymentWebhookRepository:
                     "ikey": idempotency_key,
                 },
             )
-            if amount > 0:
+            if amount > 0 and ctx.has_module(ModuleKey.ACCOUNTING):
                 self._accounting.post_balanced_journal(
                     ctx=ctx,
                     branch_id=None,
@@ -432,7 +461,11 @@ class SqlAlchemyPaymentWebhookRepository:
                 .mappings()
                 .first()
             )
-            if new_st == PaymentStatus.PAID.value and fee > 0:
+            if (
+                new_st == PaymentStatus.PAID.value
+                and fee > 0
+                and ctx.has_module(ModuleKey.ACCOUNTING)
+            ):
                 self._accounting.post_balanced_journal(
                     ctx=ctx,
                     branch_id=None,

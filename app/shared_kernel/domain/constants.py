@@ -3,6 +3,7 @@ from __future__ import annotations
 from enum import StrEnum
 
 APP_RUNTIME_ROLE = "app_runtime"
+DB_OWNER_ROLE = "msb_owner"
 DEFAULT_CURRENCY = "USD"
 DEFAULT_ACCENT_COLOR = "#0F766E"
 DEFAULT_SURFACE_THEME = "light"
@@ -41,8 +42,14 @@ COMPANY_TABLES: tuple[str, ...] = (
 )
 
 
+class AuthRealm(StrEnum):
+    PLATFORM = "platform"
+    TENANT = "tenant"
+
+
 class ModuleKey(StrEnum):
     COMMERCE = "commerce"
+    INVENTORY = "inventory"
     ACCOUNTING = "accounting"
     HRM = "hrm"
     LOOKUP = "lookup"

@@ -785,6 +785,58 @@ def test_arch101_router_forbids_create_model_and_schema_subclasses(tmp_path: Pat
         assert "ARCH101" in _rules(scan_file(path, rel)), f"Expected ARCH101 for:\n{snippet}"
 
 
+def test_arch604_owner_transaction_allowlist(tmp_path: Path) -> None:
+    for rel in (
+        "app/modules/commerce/infrastructure/repository.py",
+        "app/platform/billing/infrastructure/repository.py",
+        "app/shared_kernel/infrastructure/mail/smtp_mail.py",
+    ):
+        for snippet in [
+            "def f() -> None:\n    owner_transaction()\n",
+            "def f(ctx: object) -> None:\n    owner_company_read_session(ctx)\n",
+            (
+                "from app.shared_kernel.infrastructure.db.session import owner_transaction as ot\n"
+                "def f() -> None:\n"
+                "    ot()\n"
+            ),
+            (
+                "from app.shared_kernel.infrastructure.db.session import (\n"
+                "    owner_company_read_session as ocrs,\n"
+                ")\n"
+                "def f(ctx: object) -> None:\n"
+                "    ocrs(ctx)\n"
+            ),
+        ]:
+            path = _write(tmp_path, rel, snippet)
+            assert "ARCH604" in _rules(scan_file(path, rel)), (
+                f"Expected ARCH604 in {rel} for:\n{snippet}"
+            )
+
+    for allowed_rel in (
+        "app/shared_kernel/infrastructure/db/migrations.py",
+        "app/platform/companies/infrastructure/repository.py",
+        "app/platform/billing/infrastructure/owner_billing_repository.py",
+        "app/platform/billing/infrastructure/owner_retention_repository.py",
+        "app/bootstrap/seed.py",
+    ):
+        ok_path = _write(
+            tmp_path,
+            allowed_rel,
+            (
+                "from app.shared_kernel.infrastructure.db.session import (\n"
+                "    owner_company_read_session,\n"
+                "    owner_transaction,\n"
+                ")\n"
+                "def run(ctx: object) -> None:\n"
+                "    with owner_transaction():\n"
+                "        pass\n"
+                "    with owner_company_read_session(ctx):\n"
+                "        pass\n"
+            ),
+        )
+        assert scan_file(ok_path, allowed_rel) == [], f"Expected 0 violations for {allowed_rel}"
+
+
 def test_full_app_tree_passes_architecture_scanner() -> None:
     scanned_files = collect_files(REPO_ROOT)
     assert len(scanned_files) >= 70, f"Expected >= 70 app files, scanned {len(scanned_files)}"
