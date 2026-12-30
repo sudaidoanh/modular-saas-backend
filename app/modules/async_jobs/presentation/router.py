@@ -3,11 +3,11 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Query, Response, UploadFile
 
 from app.modules.async_jobs.application.service import AsyncJobsApplicationService
 from app.modules.async_jobs.presentation.validators import validate_csv_upload
-from app.shared_kernel.domain.constants import ModuleKey, Permission
+from app.shared_kernel.domain.constants import MAX_PAGE, MAX_PAGE_SIZE, ModuleKey, Permission
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.cloud.factory import CloudServices
@@ -63,12 +63,25 @@ def process_jobs(
 
 @router.get("")
 def list_jobs(
+    response: Response,
+    status: str | None = None,
+    job_type: str | None = None,
+    page: int = Query(default=1, ge=1, le=MAX_PAGE),
+    page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ASYNC_JOBS)),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.DASHBOARD_VIEW)),
     cloud: CloudServices = Depends(get_cloud_services),
     mail: SmtpMailAdapter = Depends(get_mail_adapter),
 ) -> dict[str, Any]:
-    return AsyncJobsApplicationService(cloud, mail).list_jobs(ctx)
+    body, total_count = AsyncJobsApplicationService(cloud, mail).list_jobs_paginated(
+        ctx,
+        status=status,
+        job_type=job_type,
+        page=page,
+        page_size=page_size,
+    )
+    response.headers["X-Total-Count"] = str(total_count)
+    return body
 
 
 @router.get("/{job_id}/download")

@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, Query, Response
 
 from app.organization.audit.application.service import AuditApplicationService
 from app.organization.audit.presentation.validators import require_company_wide_outbox_scope
-from app.shared_kernel.domain.constants import Permission
+from app.shared_kernel.domain.constants import MAX_PAGE, MAX_PAGE_SIZE, Permission
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.mail.smtp_mail import SmtpMailAdapter
@@ -27,8 +27,8 @@ def list_audit_logs(
     q: str | None = None,
     action: str | None = None,
     branch_id: str | None = None,
-    page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=50, ge=1, le=200),
+    page: int = Query(default=1, ge=1, le=MAX_PAGE),
+    page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
     ctx: CompanyContext = Depends(get_company_context),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ISOLATION_INSPECT)),
 ) -> list[dict[str, Any]]:
@@ -52,8 +52,8 @@ def list_audit_logs(
 def list_outbox_events(
     response: Response,
     status: str | None = None,
-    page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=50, ge=1, le=200),
+    page: int = Query(default=1, ge=1, le=MAX_PAGE),
+    page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
     ctx: CompanyContext = Depends(get_company_context),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ISOLATION_INSPECT)),
 ) -> list[dict[str, Any]]:

@@ -8,6 +8,10 @@ DEFAULT_ACCENT_COLOR = "#0F766E"
 DEFAULT_SURFACE_THEME = "light"
 PLATFORM_COMMISSION_RATE_BPS = 100  # 1.00% GMV commission due on the 1st of each month
 
+MAX_PAGE = 200
+MAX_PAGE_SIZE = 200
+DEFAULT_PAGE_SIZE = 20
+
 RESERVED_SUBDOMAINS: frozenset[str] = frozenset({"www", "platform", "api", "admin"})
 
 COMPANY_TABLES: tuple[str, ...] = (

@@ -22,6 +22,25 @@ class BlogApplicationService:
     ) -> list[dict[str, Any]]:
         return self._blog.list_posts(ctx, published_only=published_only)
 
+    def list_posts_paginated(
+        self,
+        ctx: CompanyContext,
+        *,
+        published_only: bool = False,
+        is_published: bool | None = None,
+        q: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        return self._blog.list_posts_paginated(
+            ctx,
+            published_only=published_only,
+            is_published=is_published,
+            q=q,
+            page=page,
+            page_size=page_size,
+        )
+
     def get_post(self, ctx: CompanyContext, post_id: UUID) -> dict[str, Any]:
         return self._blog.get_post(ctx, post_id)
 

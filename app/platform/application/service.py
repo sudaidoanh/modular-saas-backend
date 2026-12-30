@@ -44,6 +44,23 @@ class PlatformApplicationService:
             "revenue": self._billing.platform_revenue_summary(),
         }
 
+    def list_companies_paginated(
+        self,
+        *,
+        q: str | None = None,
+        status: str | None = None,
+        plan_code: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        return self._companies.list_companies_paginated(
+            q=q,
+            status=status,
+            plan_code=plan_code,
+            page=page,
+            page_size=page_size,
+        )
+
     def provision_company(
         self,
         slug: str,

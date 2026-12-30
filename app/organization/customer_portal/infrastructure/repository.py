@@ -111,7 +111,25 @@ class SqlAlchemyCustomerPortalRepository:
         return False
 
     def list_orders(self, ctx: CompanyContext, customer_email: str) -> list[dict[str, Any]]:
+        items, _total = self.list_orders_paginated(ctx, customer_email, page=1, page_size=50)
+        return items
+
+    def list_orders_paginated(
+        self,
+        ctx: CompanyContext,
+        customer_email: str,
+        *,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        offset = (page - 1) * page_size
         with company_session(ctx) as conn:
+            total_count = int(
+                conn.execute(
+                    text("SELECT COUNT(*) FROM orders WHERE lower(customer_email) = lower(:email)"),
+                    {"email": customer_email},
+                ).scalar_one()
+            )
             order_rows = (
                 conn.execute(
                     text(
@@ -121,15 +139,15 @@ class SqlAlchemyCustomerPortalRepository:
                         "FROM orders o "
                         "JOIN branches b ON b.id = o.branch_id "
                         "WHERE lower(o.customer_email) = lower(:email) "
-                        "ORDER BY o.created_at DESC LIMIT 50"
+                        "ORDER BY o.created_at DESC, o.id ASC LIMIT :limit_val OFFSET :offset_val"
                     ),
-                    {"email": customer_email},
+                    {"email": customer_email, "limit_val": page_size, "offset_val": offset},
                 )
                 .mappings()
                 .all()
             )
             if not order_rows:
-                return []
+                return [], total_count
 
             order_ids = [r["id"] for r in order_rows]
 
@@ -205,10 +223,32 @@ class SqlAlchemyCustomerPortalRepository:
                     "refunds": refunds_by_order.get(oid_str, []),
                 }
             )
-        return result
+        return result, total_count
 
     def list_lookups(self, ctx: CompanyContext, customer_email: str) -> list[dict[str, Any]]:
+        items, _total = self.list_lookups_paginated(ctx, customer_email, page=1, page_size=50)
+        return items
+
+    def list_lookups_paginated(
+        self,
+        ctx: CompanyContext,
+        customer_email: str,
+        *,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        offset = (page - 1) * page_size
         with company_session(ctx) as conn:
+            total_count = int(
+                conn.execute(
+                    text(
+                        "SELECT COUNT(*) FROM lookup_orders lo "
+                        "WHERE lower(lo.requester_email) = lower(:email) "
+                        "  AND lo.payment_status = 'paid'"
+                    ),
+                    {"email": customer_email},
+                ).scalar_one()
+            )
             rows = (
                 conn.execute(
                     text(
@@ -219,9 +259,9 @@ class SqlAlchemyCustomerPortalRepository:
                         "JOIN lookup_records lr ON lr.record_code = lo.record_code "
                         "WHERE lower(lo.requester_email) = lower(:email) "
                         "  AND lo.payment_status = 'paid' "
-                        "ORDER BY lo.created_at DESC LIMIT 50"
+                        "ORDER BY lo.created_at DESC, lo.id ASC LIMIT :limit_val OFFSET :offset_val"
                     ),
-                    {"email": customer_email},
+                    {"email": customer_email, "limit_val": page_size, "offset_val": offset},
                 )
                 .mappings()
                 .all()
@@ -253,4 +293,4 @@ class SqlAlchemyCustomerPortalRepository:
                     "created_at": row["created_at"].isoformat(),
                 }
             )
-        return results
+        return results, total_count

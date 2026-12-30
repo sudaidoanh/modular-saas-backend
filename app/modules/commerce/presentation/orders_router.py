@@ -16,7 +16,7 @@ from app.modules.commerce.presentation.validators import (
     validate_order_status,
     validate_refund_input,
 )
-from app.shared_kernel.domain.constants import ModuleKey, Permission
+from app.shared_kernel.domain.constants import MAX_PAGE, MAX_PAGE_SIZE, ModuleKey, Permission
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.presentation.dependencies import (
@@ -67,8 +67,8 @@ def list_orders(
     branch_id: str | None = None,
     q: str | None = None,
     status: str | None = None,
-    page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=50, ge=1, le=200),
+    page: int = Query(default=1, ge=1, le=MAX_PAGE),
+    page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ORDERS_READ)),
 ) -> list[dict[str, Any]]:

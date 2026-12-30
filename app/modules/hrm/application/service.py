@@ -17,6 +17,7 @@ class HrmApplicationService:
         *,
         branch_id: str | None = None,
         q: str | None = None,
+        status: str | None = None,
         page: int = 1,
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
@@ -24,6 +25,7 @@ class HrmApplicationService:
             ctx,
             branch_id=branch_id,
             q=q,
+            status=status,
             page=page,
             page_size=page_size,
         )
@@ -49,6 +51,23 @@ class HrmApplicationService:
         self, ctx: CompanyContext, *, branch_id: str | None = None
     ) -> list[dict[str, Any]]:
         return self._hrm.list_payroll_runs(ctx, branch_id=branch_id)
+
+    def list_payroll_runs_paginated(
+        self,
+        ctx: CompanyContext,
+        *,
+        branch_id: str | None = None,
+        pay_month: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        return self._hrm.list_payroll_runs_paginated(
+            ctx,
+            branch_id=branch_id,
+            pay_month=pay_month,
+            page=page,
+            page_size=page_size,
+        )
 
     def run_monthly_payroll(
         self,

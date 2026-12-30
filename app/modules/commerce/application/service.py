@@ -73,6 +73,23 @@ class CommerceApplicationService:
     def list_categories(self, ctx: CompanyContext) -> list[dict[str, Any]]:
         return self._catalog.list_categories(ctx)
 
+    def list_categories_paginated(
+        self,
+        ctx: CompanyContext,
+        *,
+        q: str | None = None,
+        is_visible: bool | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        return self._catalog.list_categories_paginated(
+            ctx,
+            q=q,
+            is_visible=is_visible,
+            page=page,
+            page_size=page_size,
+        )
+
     def get_category(self, ctx: CompanyContext, category_id: UUID) -> dict[str, Any]:
         return self._catalog.get_category(ctx, category_id)
 
@@ -92,8 +109,10 @@ class CommerceApplicationService:
         ctx: CompanyContext,
         *,
         category_slug: str | None = None,
+        category_id: str | None = None,
         branch_id: str | None = None,
         q: str | None = None,
+        active_only: bool = False,
         page: int = 1,
         page_size: int = 50,
         principal: AuthPrincipal | None = None,
@@ -106,8 +125,10 @@ class CommerceApplicationService:
         return self._catalog.list_products_paginated(
             ctx,
             category_slug=category_slug,
+            category_id=category_id,
             branch_id=effective_branch,
             q=q,
+            active_only=active_only,
             page=page,
             page_size=page_size,
         )

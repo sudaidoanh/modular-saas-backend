@@ -14,6 +14,23 @@ class LookupApplicationService:
     def list_public_previews(self, ctx: CompanyContext) -> list[dict[str, Any]]:
         return self._lookup.list_public_previews(ctx)
 
+    def list_public_previews_paginated(
+        self,
+        ctx: CompanyContext,
+        *,
+        q: str | None = None,
+        category: str | None = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> tuple[list[dict[str, Any]], int]:
+        return self._lookup.list_public_previews_paginated(
+            ctx,
+            q=q,
+            category=category,
+            page=page,
+            page_size=page_size,
+        )
+
     def create_paid_lookup_order(
         self,
         ctx: CompanyContext,
@@ -25,6 +42,23 @@ class LookupApplicationService:
 
     def list_admin_records(self, ctx: CompanyContext) -> list[dict[str, Any]]:
         return self._lookup.list_admin_records(ctx)
+
+    def list_admin_records_paginated(
+        self,
+        ctx: CompanyContext,
+        *,
+        q: str | None = None,
+        category: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        return self._lookup.list_admin_records_paginated(
+            ctx,
+            q=q,
+            category=category,
+            page=page,
+            page_size=page_size,
+        )
 
     def get_admin_record(self, ctx: CompanyContext, record_id: UUID) -> dict[str, Any]:
         return self._lookup.get_admin_record(ctx, record_id)

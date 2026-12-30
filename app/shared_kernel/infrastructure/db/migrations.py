@@ -73,6 +73,13 @@ COMPANY_MIGRATIONS: tuple[MigrationStep, ...] = (
         description="Optimistic version_lock columns & tenant idempotency_keys with FORCE RLS",
         scope="company",
     ),
+    MigrationStep(
+        version="0006_phase3_i18n_logo_indexes",
+        description=(
+            "Composite filter indexes, localized translations, logo_url & storefront sidebar config"
+        ),
+        scope="company",
+    ),
 )
 
 

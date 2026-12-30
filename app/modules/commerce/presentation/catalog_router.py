@@ -16,7 +16,7 @@ from app.modules.commerce.presentation.validators import (
     assert_product_branch_mutable,
     validate_product_image_url,
 )
-from app.shared_kernel.domain.constants import ModuleKey, Permission
+from app.shared_kernel.domain.constants import MAX_PAGE, MAX_PAGE_SIZE, ModuleKey, Permission
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.presentation.dependencies import (
@@ -30,23 +30,28 @@ from app.shared_kernel.presentation.idempotency import execute_idempotent
 router = APIRouter()
 
 
-@router.get("/api/public/products/{sku}")
-def get_public_product_detail(
-    sku: str,
-    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
-) -> dict[str, Any]:
-    try:
-        return CommerceApplicationService().get_public_product_detail(ctx, sku)
-    except DomainError as exc:
-        raise_http_from_domain(exc)
-
-
 @router.get("/api/admin/categories")
 def list_categories(
+    response: Response,
+    q: str | None = None,
+    is_visible: bool | None = None,
+    page: int = Query(default=1, ge=1, le=MAX_PAGE),
+    page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_READ)),
 ) -> list[dict[str, Any]]:
-    return CommerceApplicationService().list_categories(ctx)
+    try:
+        items, total_count = CommerceApplicationService().list_categories_paginated(
+            ctx,
+            q=q,
+            is_visible=is_visible,
+            page=page,
+            page_size=page_size,
+        )
+    except DomainError as exc:
+        raise_http_from_domain(exc)
+    response.headers["X-Total-Count"] = str(total_count)
+    return items
 
 
 @router.get("/api/admin/categories/{category_id}")
@@ -116,10 +121,11 @@ def delete_category(
 @router.get("/api/admin/products")
 def list_products(
     response: Response,
+    category_id: str | None = None,
     branch_id: str | None = None,
     q: str | None = None,
-    page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=50, ge=1, le=200),
+    page: int = Query(default=1, ge=1, le=MAX_PAGE),
+    page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_READ)),
 ) -> list[dict[str, Any]]:
@@ -127,6 +133,7 @@ def list_products(
     try:
         items, total_count = CommerceApplicationService().list_products_paginated(
             ctx,
+            category_id=category_id,
             branch_id=effective_branch,
             q=q,
             page=page,

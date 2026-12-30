@@ -41,9 +41,9 @@ def test_migration_0004_0005_and_23_forced_rls_tables(client: TestClient) -> Non
     assert status_resp.status_code == 200, status_resp.text
     body = status_resp.json()
     assert body["latest_control_version"] == "0004_idempotency_and_security"
-    assert body["latest_company_version"] == "0005_version_lock_and_idempotency_23_tables"
+    assert body["latest_company_version"] == "0006_phase3_i18n_logo_indexes"
     assert body["total_control_migrations"] == 4
-    assert body["total_company_migrations"] == 5
+    assert body["total_company_migrations"] == 6
 
     for email, slug in (("owner@kuro.dev", "kuro-group"), ("owner@volt.dev", "volt-labs")):
         token = login_as(client, email)

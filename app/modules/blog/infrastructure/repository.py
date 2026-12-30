@@ -38,6 +38,66 @@ class SqlAlchemyBlogRepository:
                 for r in rows
             ]
 
+    def list_posts_paginated(
+        self,
+        ctx: CompanyContext,
+        *,
+        published_only: bool = False,
+        is_published: bool | None = None,
+        q: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        where_clauses = ["1=1"]
+        params: dict[str, Any] = {}
+        if published_only:
+            where_clauses.append("is_published = TRUE")
+        elif is_published is not None:
+            where_clauses.append("is_published = :pub_val")
+            params["pub_val"] = is_published
+        clean_q = q.strip() if q else ""
+        if clean_q:
+            pattern = f"%{clean_q}%"
+            where_clauses.append(
+                "(title ILIKE :q_title OR excerpt ILIKE :q_exc OR slug ILIKE :q_slug)"
+            )
+            params["q_title"] = pattern
+            params["q_exc"] = pattern
+            params["q_slug"] = pattern
+
+        where_sql = "WHERE " + " AND ".join(where_clauses)
+        offset = (page - 1) * page_size
+        with company_session(ctx) as conn:
+            total_count = int(
+                conn.execute(
+                    text(f"SELECT COUNT(*) FROM blog_posts {where_sql}"), params
+                ).scalar_one()
+            )
+            rows = (
+                conn.execute(
+                    text(
+                        "SELECT id, slug, title, excerpt, content_md, cover_image_url, seo_title, "
+                        "seo_description, author_name, is_published, version_lock, published_at "
+                        f"FROM blog_posts {where_sql} "
+                        "ORDER BY published_at DESC NULLS LAST, id ASC "
+                        "LIMIT :limit_val OFFSET :offset_val"
+                    ),
+                    {**params, "limit_val": page_size, "offset_val": offset},
+                )
+                .mappings()
+                .all()
+            )
+            items = [
+                {
+                    **dict(r),
+                    "id": str(r["id"]),
+                    "version_lock": int(r["version_lock"]),
+                    "published_at": r["published_at"].isoformat(),
+                }
+                for r in rows
+            ]
+            return items, total_count
+
     def get_post(self, ctx: CompanyContext, post_id: UUID) -> dict[str, Any]:
         with company_session(ctx) as conn:
             row = (

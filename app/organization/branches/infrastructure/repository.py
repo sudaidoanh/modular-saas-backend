@@ -77,6 +77,55 @@ class SqlAlchemyBranchRepository:
             )
             return [self._serialize_branch(r) for r in rows]
 
+    def list_branches_paginated(
+        self,
+        ctx: CompanyContext,
+        *,
+        q: str | None = None,
+        status: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        where_clauses = ["1=1"]
+        params: dict[str, Any] = {}
+        clean_q = q.strip() if q else ""
+        if clean_q:
+            pattern = f"%{clean_q}%"
+            where_clauses.append("(name ILIKE :q_name OR code ILIKE :q_code OR city ILIKE :q_city)")
+            params["q_name"] = pattern
+            params["q_code"] = pattern
+            params["q_city"] = pattern
+        clean_status = status.strip().lower() if status else ""
+        if clean_status:
+            if clean_status == "active":
+                where_clauses.append("is_active = TRUE")
+            elif clean_status in {"inactive", "archived"}:
+                where_clauses.append("is_active = FALSE")
+            else:
+                where_clauses.append("1=0")
+
+        where_sql = "WHERE " + " AND ".join(where_clauses)
+        offset = (page - 1) * page_size
+        with company_session(ctx) as conn:
+            total_count = int(
+                conn.execute(
+                    text(f"SELECT COUNT(*) FROM branches {where_sql}"), params
+                ).scalar_one()
+            )
+            rows = (
+                conn.execute(
+                    text(
+                        f"SELECT {_BRANCH_COLUMNS} FROM branches {where_sql} "
+                        "ORDER BY is_headquarters DESC, created_at ASC, id ASC "
+                        "LIMIT :limit_val OFFSET :offset_val"
+                    ),
+                    {**params, "limit_val": page_size, "offset_val": offset},
+                )
+                .mappings()
+                .all()
+            )
+            return [self._serialize_branch(r) for r in rows], total_count
+
     def create_branch(self, ctx: CompanyContext, data: dict[str, Any]) -> dict[str, Any]:
         bid = uuid4()
         try:

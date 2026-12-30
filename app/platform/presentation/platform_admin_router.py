@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Response
+from fastapi import APIRouter, Depends, Header, Query, Response
 
 from app.platform.application.service import PlatformApplicationService
 from app.platform.presentation.schemas import (
@@ -13,6 +13,7 @@ from app.platform.presentation.schemas import (
     PlanUpdateRequest,
     ProvisionCompanyRequest,
 )
+from app.shared_kernel.domain.constants import MAX_PAGE, MAX_PAGE_SIZE
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal
 from app.shared_kernel.infrastructure.cloud.factory import CloudServices
@@ -41,6 +42,27 @@ def platform_overview(
     cloud: CloudServices = Depends(get_cloud_services),
 ) -> dict[str, Any]:
     return PlatformApplicationService().get_platform_overview(cloud_provider=cloud.provider)
+
+
+@router.get("/api/platform/companies")
+def list_platform_companies(
+    response: Response,
+    q: str | None = None,
+    status: str | None = None,
+    plan_code: str | None = None,
+    page: int = Query(default=1, ge=1, le=MAX_PAGE),
+    page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
+    _admin: AuthPrincipal = Depends(require_platform_admin),
+) -> list[dict[str, Any]]:
+    items, total_count = PlatformApplicationService().list_companies_paginated(
+        q=q,
+        status=status,
+        plan_code=plan_code,
+        page=page,
+        page_size=page_size,
+    )
+    response.headers["X-Total-Count"] = str(total_count)
+    return items
 
 
 @router.post("/api/platform/companies", status_code=201)

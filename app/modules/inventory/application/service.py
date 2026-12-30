@@ -25,6 +25,25 @@ class InventoryApplicationService:
             q=q,
         )
 
+    def list_inventory_paginated(
+        self,
+        ctx: CompanyContext,
+        *,
+        branch_id: str | None = None,
+        product_id: str | None = None,
+        q: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        return self._inventory.list_inventory_paginated(
+            ctx,
+            branch_id=branch_id,
+            product_id=product_id,
+            q=q,
+            page=page,
+            page_size=page_size,
+        )
+
     def upsert_stock(
         self,
         ctx: CompanyContext,
@@ -47,6 +66,21 @@ class InventoryApplicationService:
         branch_id: str | None = None,
     ) -> list[dict[str, Any]]:
         return self._inventory.list_transfers(ctx, branch_id=branch_id)
+
+    def list_transfers_paginated(
+        self,
+        ctx: CompanyContext,
+        *,
+        branch_id: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        return self._inventory.list_transfers_paginated(
+            ctx,
+            branch_id=branch_id,
+            page=page,
+            page_size=page_size,
+        )
 
     def transfer_stock(
         self,

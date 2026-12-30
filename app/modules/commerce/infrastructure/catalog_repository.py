@@ -42,6 +42,54 @@ class SqlAlchemyCatalogRepository:
                 for r in rows
             ]
 
+    def list_categories_paginated(
+        self,
+        ctx: CompanyContext,
+        *,
+        q: str | None = None,
+        is_visible: bool | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        where_clauses = ["1=1"]
+        params: dict[str, Any] = {}
+        clean_q = q.strip() if q else ""
+        if clean_q:
+            pattern = f"%{clean_q}%"
+            where_clauses.append("(name ILIKE :q_name OR slug ILIKE :q_slug)")
+            params["q_name"] = pattern
+            params["q_slug"] = pattern
+        if is_visible is not None:
+            where_clauses.append("is_visible = :vis_val")
+            params["vis_val"] = is_visible
+
+        where_sql = "WHERE " + " AND ".join(where_clauses)
+        offset = (page - 1) * page_size
+        with company_session(ctx) as conn:
+            total_count = int(
+                conn.execute(
+                    text(f"SELECT COUNT(*) FROM categories {where_sql}"), params
+                ).scalar_one()
+            )
+            rows = (
+                conn.execute(
+                    text(
+                        "SELECT id, name, slug, description, icon, sort_order, is_visible, "
+                        f"version_lock FROM categories {where_sql} "
+                        "ORDER BY sort_order ASC, name ASC, id ASC "
+                        "LIMIT :limit_val OFFSET :offset_val"
+                    ),
+                    {**params, "limit_val": page_size, "offset_val": offset},
+                )
+                .mappings()
+                .all()
+            )
+            items = [
+                {**dict(r), "id": str(r["id"]), "version_lock": int(r["version_lock"])}
+                for r in rows
+            ]
+            return items, total_count
+
     def get_category(self, ctx: CompanyContext, category_id: UUID) -> dict[str, Any]:
         with company_session(ctx) as conn:
             row = (
@@ -271,8 +319,10 @@ class SqlAlchemyCatalogRepository:
         self,
         ctx: CompanyContext,
         category_slug: str | None = None,
+        category_id: str | None = None,
         branch_id: str | None = None,
         q: str | None = None,
+        active_only: bool = False,
         page: int = 1,
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
@@ -283,9 +333,14 @@ class SqlAlchemyCatalogRepository:
         )
         where_clauses = ["1=1"]
         params: dict[str, Any] = {}
+        if active_only:
+            where_clauses.append("p.is_active = TRUE")
         if category_slug:
             where_clauses.append("c.slug = :cslug")
-            params["cslug"] = category_slug
+            params["cslug"] = category_slug.strip().lower()
+        if category_id:
+            where_clauses.append("p.category_id = :catid")
+            params["catid"] = _parse_uuid(category_id, "category_id")
         if branch_id:
             where_clauses.append("(p.branch_id = :bid OR p.branch_id IS NULL)")
             params["bid"] = _parse_uuid(branch_id, "branch_id")
@@ -309,7 +364,7 @@ class SqlAlchemyCatalogRepository:
                         "c.name AS category_name, c.slug AS category_slug, p.sku, p.name, "
                         "p.description, p.price_cents, p.currency, p.stock_qty, p.image_url, "
                         f"p.is_active, p.version_lock {from_clause}{where_sql} "
-                        "ORDER BY p.created_at DESC LIMIT :limit_val OFFSET :offset_val"
+                        "ORDER BY p.created_at DESC, p.id ASC LIMIT :limit_val OFFSET :offset_val"
                     ),
                     {**params, "limit_val": page_size, "offset_val": offset},
                 )

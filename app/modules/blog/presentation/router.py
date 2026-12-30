@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Response
+from fastapi import APIRouter, Depends, Header, Query, Response
 
 from app.modules.blog.application.service import BlogApplicationService
 from app.modules.blog.presentation.schemas import (
@@ -14,7 +14,13 @@ from app.modules.blog.presentation.validators import (
     validate_blog_create_payload,
     validate_blog_update_payload,
 )
-from app.shared_kernel.domain.constants import ModuleKey, Permission
+from app.shared_kernel.domain.constants import (
+    DEFAULT_PAGE_SIZE,
+    MAX_PAGE,
+    MAX_PAGE_SIZE,
+    ModuleKey,
+    Permission,
+)
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.presentation.dependencies import (
@@ -29,9 +35,21 @@ router = APIRouter(tags=["blog"])
 
 @router.get("/api/public/blog")
 def list_public_blog(
+    response: Response,
+    q: str | None = None,
+    page: int = Query(default=1, ge=1, le=MAX_PAGE),
+    page_size: int = Query(default=DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.BLOG)),
 ) -> list[dict[str, Any]]:
-    return BlogApplicationService().list_posts(ctx, published_only=True)
+    items, total_count = BlogApplicationService().list_posts_paginated(
+        ctx,
+        published_only=True,
+        q=q,
+        page=page,
+        page_size=page_size,
+    )
+    response.headers["X-Total-Count"] = str(total_count)
+    return items
 
 
 @router.get("/api/public/blog/{slug}")
@@ -47,10 +65,24 @@ def get_public_blog_post(
 
 @router.get("/api/admin/blog")
 def list_admin_blog(
+    response: Response,
+    q: str | None = None,
+    is_published: bool | None = None,
+    page: int = Query(default=1, ge=1, le=MAX_PAGE),
+    page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.BLOG)),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.DASHBOARD_VIEW)),
 ) -> list[dict[str, Any]]:
-    return BlogApplicationService().list_posts(ctx, published_only=False)
+    items, total_count = BlogApplicationService().list_posts_paginated(
+        ctx,
+        published_only=False,
+        is_published=is_published,
+        q=q,
+        page=page,
+        page_size=page_size,
+    )
+    response.headers["X-Total-Count"] = str(total_count)
+    return items
 
 
 @router.get("/api/admin/blog/{post_id}")

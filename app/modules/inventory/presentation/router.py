@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, Response
+from fastapi import APIRouter, Depends, Header, Query, Response
 
 from app.modules.inventory.application.service import InventoryApplicationService
 from app.modules.inventory.presentation.schemas import (
@@ -13,7 +13,7 @@ from app.modules.inventory.presentation.validators import (
     validate_stock_transfer_input,
     validate_stock_upsert_input,
 )
-from app.shared_kernel.domain.constants import ModuleKey, Permission
+from app.shared_kernel.domain.constants import MAX_PAGE, MAX_PAGE_SIZE, ModuleKey, Permission
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.presentation.dependencies import (
@@ -29,22 +29,29 @@ router = APIRouter(prefix="/api/admin/inventory", tags=["inventory"])
 
 @router.get("")
 def list_inventory(
+    response: Response,
     branch_id: str | None = None,
     product_id: str | None = None,
     q: str | None = None,
+    page: int = Query(default=1, ge=1, le=MAX_PAGE),
+    page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_READ)),
 ) -> list[dict[str, Any]]:
     effective_branch = enforce_branch_scope(principal, ctx.slug, branch_id)
     try:
-        return InventoryApplicationService().list_inventory(
+        items, total_count = InventoryApplicationService().list_inventory_paginated(
             ctx,
             branch_id=effective_branch,
             product_id=product_id,
             q=q,
+            page=page,
+            page_size=page_size,
         )
     except DomainError as exc:
         raise_http_from_domain(exc)
+    response.headers["X-Total-Count"] = str(total_count)
+    return items
 
 
 @router.put("")
@@ -80,15 +87,25 @@ def upsert_inventory(
 
 @router.get("/transfers")
 def list_transfers(
+    response: Response,
     branch_id: str | None = None,
+    page: int = Query(default=1, ge=1, le=MAX_PAGE),
+    page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_READ)),
 ) -> list[dict[str, Any]]:
     effective_branch = enforce_branch_scope(principal, ctx.slug, branch_id)
     try:
-        return InventoryApplicationService().list_transfers(ctx, branch_id=effective_branch)
+        items, total_count = InventoryApplicationService().list_transfers_paginated(
+            ctx,
+            branch_id=effective_branch,
+            page=page,
+            page_size=page_size,
+        )
     except DomainError as exc:
         raise_http_from_domain(exc)
+    response.headers["X-Total-Count"] = str(total_count)
+    return items
 
 
 @router.post("/transfers", status_code=201)

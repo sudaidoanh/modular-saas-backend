@@ -14,6 +14,23 @@ class BranchApplicationService:
     def list_branches(self, ctx: CompanyContext) -> list[dict[str, Any]]:
         return self._branches.list_branches(ctx)
 
+    def list_branches_paginated(
+        self,
+        ctx: CompanyContext,
+        *,
+        q: str | None = None,
+        status: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        return self._branches.list_branches_paginated(
+            ctx,
+            q=q,
+            status=status,
+            page=page,
+            page_size=page_size,
+        )
+
     def get_branch(self, ctx: CompanyContext, branch_id: UUID) -> dict[str, Any]:
         return self._branches.get_branch(ctx, branch_id)
 

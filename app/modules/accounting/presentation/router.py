@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, Response
+from fastapi import APIRouter, Depends, Header, Query, Response
 
 from app.modules.accounting.application.service import AccountingApplicationService
 from app.modules.accounting.presentation.schemas import (
@@ -16,7 +16,7 @@ from app.modules.accounting.presentation.validators import (
     validate_journal_lines_balanced,
     validate_period_month,
 )
-from app.shared_kernel.domain.constants import ModuleKey, Permission
+from app.shared_kernel.domain.constants import MAX_PAGE, MAX_PAGE_SIZE, ModuleKey, Permission
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.presentation.dependencies import (
@@ -70,6 +70,34 @@ def financial_statements(
         )
     except DomainError as exc:
         raise_http_from_domain(exc)
+
+
+@router.get("/journals")
+def list_journals(
+    response: Response,
+    branch_id: str | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    page: int = Query(default=1, ge=1, le=MAX_PAGE),
+    page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ACCOUNTING)),
+    principal: AuthPrincipal = Depends(require_company_permission(Permission.ACCOUNTING_READ)),
+) -> list[dict[str, Any]]:
+    effective_branch = enforce_branch_scope(principal, ctx.slug, branch_id)
+    try:
+        validate_date_range(date_from, date_to)
+        items, total_count = AccountingApplicationService().list_journals_paginated(
+            ctx,
+            branch_id=effective_branch,
+            date_from=date_from,
+            date_to=date_to,
+            page=page,
+            page_size=page_size,
+        )
+    except DomainError as exc:
+        raise_http_from_domain(exc)
+    response.headers["X-Total-Count"] = str(total_count)
+    return items
 
 
 @router.post("/journals", status_code=201)

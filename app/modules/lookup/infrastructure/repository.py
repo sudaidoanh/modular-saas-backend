@@ -54,6 +54,56 @@ class SqlAlchemyLookupRepository:
             )
             return [dict(r) for r in rows]
 
+    @staticmethod
+    def _build_lookup_filters(q: str | None, category: str | None) -> tuple[str, dict[str, Any]]:
+        where_clauses = ["1=1"]
+        params: dict[str, Any] = {}
+        clean_cat = category.strip() if category else ""
+        if clean_cat:
+            where_clauses.append("lower(category) = lower(:cat_val)")
+            params["cat_val"] = clean_cat
+        clean_q = q.strip() if q else ""
+        if clean_q:
+            pattern = f"%{clean_q}%"
+            where_clauses.append(
+                "(record_code ILIKE :q_code OR subject_name ILIKE :q_subj OR summary ILIKE :q_sum)"
+            )
+            params["q_code"] = pattern
+            params["q_subj"] = pattern
+            params["q_sum"] = pattern
+        return "WHERE " + " AND ".join(where_clauses), params
+
+    def list_public_previews_paginated(
+        self,
+        ctx: CompanyContext,
+        *,
+        q: str | None = None,
+        category: str | None = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> tuple[list[dict[str, Any]], int]:
+        where_sql, params = self._build_lookup_filters(q, category)
+        offset = (page - 1) * page_size
+        with company_session(ctx) as conn:
+            total_count = int(
+                conn.execute(
+                    text(f"SELECT COUNT(*) FROM lookup_records {where_sql}"), params
+                ).scalar_one()
+            )
+            rows = (
+                conn.execute(
+                    text(
+                        "SELECT record_code, category, subject_name, status_badge, summary, "
+                        f"query_fee_cents FROM lookup_records {where_sql} "
+                        "ORDER BY created_at DESC, id ASC LIMIT :limit_val OFFSET :offset_val"
+                    ),
+                    {**params, "limit_val": page_size, "offset_val": offset},
+                )
+                .mappings()
+                .all()
+            )
+            return [dict(r) for r in rows], total_count
+
     def get_admin_record(self, ctx: CompanyContext, record_id: UUID) -> dict[str, Any]:
         with company_session(ctx) as conn:
             row = (
@@ -86,6 +136,38 @@ class SqlAlchemyLookupRepository:
                 .all()
             )
             return [self._serialize_admin_record(r) for r in rows]
+
+    def list_admin_records_paginated(
+        self,
+        ctx: CompanyContext,
+        *,
+        q: str | None = None,
+        category: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        where_sql, params = self._build_lookup_filters(q, category)
+        offset = (page - 1) * page_size
+        with company_session(ctx) as conn:
+            total_count = int(
+                conn.execute(
+                    text(f"SELECT COUNT(*) FROM lookup_records {where_sql}"), params
+                ).scalar_one()
+            )
+            rows = (
+                conn.execute(
+                    text(
+                        "SELECT id, record_code, category, subject_name, status_badge, summary, "
+                        "details_json, query_fee_cents, version_lock, created_at "
+                        f"FROM lookup_records {where_sql} "
+                        "ORDER BY created_at DESC, id ASC LIMIT :limit_val OFFSET :offset_val"
+                    ),
+                    {**params, "limit_val": page_size, "offset_val": offset},
+                )
+                .mappings()
+                .all()
+            )
+            return [self._serialize_admin_record(r) for r in rows], total_count
 
     def create_record(self, ctx: CompanyContext, data: dict[str, Any]) -> dict[str, Any]:
         rid = uuid4()

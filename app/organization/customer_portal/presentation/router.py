@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query, Response
 
 from app.organization.customer_portal.application.service import CustomerPortalApplicationService
 from app.organization.customer_portal.presentation.schemas import (
@@ -13,6 +13,7 @@ from app.organization.customer_portal.presentation.validators import (
     normalize_customer_email,
     require_customer_email,
 )
+from app.shared_kernel.domain.constants import MAX_PAGE, MAX_PAGE_SIZE
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.mail.smtp_mail import SmtpMailAdapter
@@ -52,21 +53,35 @@ def verify_customer_otp(
 
 @router.get("/orders")
 def list_customer_orders(
+    response: Response,
+    page: int = Query(default=1, ge=1, le=MAX_PAGE),
+    page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
     ctx: CompanyContext = Depends(get_company_context),
     customer_email: str = Depends(require_customer_email),
 ) -> list[dict[str, Any]]:
     try:
-        return CustomerPortalApplicationService().list_orders(ctx, customer_email)
+        items, total_count = CustomerPortalApplicationService().list_orders_paginated(
+            ctx, customer_email, page=page, page_size=page_size
+        )
     except DomainError as exc:
         raise_http_from_domain(exc)
+    response.headers["X-Total-Count"] = str(total_count)
+    return items
 
 
 @router.get("/lookups")
 def list_customer_lookups(
+    response: Response,
+    page: int = Query(default=1, ge=1, le=MAX_PAGE),
+    page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
     ctx: CompanyContext = Depends(get_company_context),
     customer_email: str = Depends(require_customer_email),
 ) -> list[dict[str, Any]]:
     try:
-        return CustomerPortalApplicationService().list_lookups(ctx, customer_email)
+        items, total_count = CustomerPortalApplicationService().list_lookups_paginated(
+            ctx, customer_email, page=page, page_size=page_size
+        )
     except DomainError as exc:
         raise_http_from_domain(exc)
+    response.headers["X-Total-Count"] = str(total_count)
+    return items

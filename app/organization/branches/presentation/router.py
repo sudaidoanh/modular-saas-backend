@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Response
+from fastapi import APIRouter, Depends, Header, Query, Response
 
 from app.organization.branches.application.service import BranchApplicationService
 from app.organization.branches.presentation.schemas import (
@@ -13,7 +13,7 @@ from app.organization.branches.presentation.schemas import (
 from app.organization.branches.presentation.validators import (
     require_company_wide_branch_creation,
 )
-from app.shared_kernel.domain.constants import Permission
+from app.shared_kernel.domain.constants import MAX_PAGE, MAX_PAGE_SIZE, Permission
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.presentation.dependencies import (
@@ -29,10 +29,23 @@ router = APIRouter(prefix="/api/admin/branches", tags=["branches"])
 
 @router.get("")
 def list_branches(
+    response: Response,
+    q: str | None = None,
+    status: str | None = None,
+    page: int = Query(default=1, ge=1, le=MAX_PAGE),
+    page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
     ctx: CompanyContext = Depends(get_company_context),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.DASHBOARD_VIEW)),
 ) -> list[dict[str, Any]]:
-    return BranchApplicationService().list_branches(ctx)
+    items, total_count = BranchApplicationService().list_branches_paginated(
+        ctx,
+        q=q,
+        status=status,
+        page=page,
+        page_size=page_size,
+    )
+    response.headers["X-Total-Count"] = str(total_count)
+    return items
 
 
 @router.get("/{branch_id}")
