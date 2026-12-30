@@ -2,12 +2,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, Query, Response
 
-from app.organization.audit.infrastructure.repository import (
-    SqlAlchemyAuditRepository,
-    SqlAlchemyOutboxRepository,
-)
+from app.organization.audit.application.service import AuditApplicationService
+from app.organization.audit.presentation.validators import require_company_wide_outbox_scope
 from app.shared_kernel.domain.constants import Permission
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
@@ -36,7 +34,7 @@ def list_audit_logs(
 ) -> list[dict[str, Any]]:
     effective_branch = enforce_branch_scope(principal, ctx.slug, branch_id)
     try:
-        items, total = SqlAlchemyAuditRepository().list_logs_paginated(
+        items, total = AuditApplicationService().list_logs_paginated(
             ctx,
             branch_id=effective_branch,
             q=q,
@@ -59,13 +57,9 @@ def list_outbox_events(
     ctx: CompanyContext = Depends(get_company_context),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ISOLATION_INSPECT)),
 ) -> list[dict[str, Any]]:
-    if principal.branch_scope_for(ctx.slug) is not None:
-        raise HTTPException(
-            status_code=403,
-            detail="Forbidden: company-wide scope required for outbox inspection and relay",
-        )
+    require_company_wide_outbox_scope(principal, ctx.slug)
     try:
-        items, total = SqlAlchemyOutboxRepository().list_events_paginated(
+        items, total = AuditApplicationService().list_outbox_events_paginated(
             ctx,
             status=status,
             page=page,
@@ -83,12 +77,8 @@ def relay_outbox_events(
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ISOLATION_INSPECT)),
     mail: SmtpMailAdapter = Depends(get_mail_adapter),
 ) -> dict[str, int]:
-    if principal.branch_scope_for(ctx.slug) is not None:
-        raise HTTPException(
-            status_code=403,
-            detail="Forbidden: company-wide scope required for outbox inspection and relay",
-        )
+    require_company_wide_outbox_scope(principal, ctx.slug)
     try:
-        return SqlAlchemyOutboxRepository().relay_pending_events(ctx, mail)
+        return AuditApplicationService().relay_outbox_events(ctx, mail)
     except DomainError as exc:
         raise_http_from_domain(exc)

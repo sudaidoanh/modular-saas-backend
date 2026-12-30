@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.modules.accounting.infrastructure.repository import SqlAlchemyAccountingRepository
 from app.organization.audit.infrastructure.repository import SqlAlchemyAuditRepository
-from app.organization.branches.presentation.router import SqlAlchemyBranchRepository
+from app.organization.branches.infrastructure.repository import SqlAlchemyBranchRepository
 from app.shared_kernel.domain.constants import ModuleKey, Permission
 from app.shared_kernel.domain.exceptions import (
     ConflictError,

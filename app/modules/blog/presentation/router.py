@@ -215,7 +215,7 @@ def get_public_blog_post(
     slug: str,
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.BLOG)),
 ) -> dict[str, Any]:
-    from app.organization.workspace.presentation.router import SqlAlchemyWorkspaceRepository
+    from app.organization.workspace.infrastructure.repository import SqlAlchemyWorkspaceRepository
 
     try:
         post = SqlAlchemyBlogRepository().get_published_post_by_slug(ctx, slug)

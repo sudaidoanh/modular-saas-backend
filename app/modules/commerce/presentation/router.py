@@ -14,7 +14,7 @@ from app.organization.audit.infrastructure.repository import (
     SqlAlchemyAuditRepository,
     SqlAlchemyOutboxRepository,
 )
-from app.organization.branches.presentation.router import SqlAlchemyBranchRepository
+from app.organization.branches.infrastructure.repository import SqlAlchemyBranchRepository
 from app.platform.billing.infrastructure.repository import (
     SqlAlchemyBillingRepository,
     calculate_commission_cents,
@@ -1175,7 +1175,7 @@ def get_public_product_detail(
     sku: str,
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> dict[str, Any]:
-    from app.organization.workspace.presentation.router import SqlAlchemyWorkspaceRepository
+    from app.organization.workspace.infrastructure.repository import SqlAlchemyWorkspaceRepository
 
     try:
         product, branch_stock = SqlAlchemyCommerceRepository().get_public_product_by_sku(ctx, sku)
