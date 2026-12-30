@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/sudaidoanh/modular-saas-backend/compare/v0.6.0...v0.7.0) (2026-12-30)
+
+
+### Features
+
+* add version_lock OCC, Idempotency-Key guard, detail APIs & OWASP Top 10 hardening ([#11](https://github.com/sudaidoanh/modular-saas-backend/issues/11)) ([d566abd](https://github.com/sudaidoanh/modular-saas-backend/commit/d566abd73a5942ed9b5ca637244f4316c86671c3))
+
 ## [0.6.0](https://github.com/sudaidoanh/modular-saas-backend/compare/v0.5.0...v0.6.0) (2026-12-30)
 
 

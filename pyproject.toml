@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "modular-saas-backend"
-version = "0.6.0"
+version = "0.7.0"
 description = "Modular Multi-Tenant Enterprise SaaS Backend — Platform Subscriptions, Company/Branches, 1% Monthly GMV Billing, Composable Modules (Commerce, Accounting, HRM, Lookup, Blog)"
 requires-python = ">=3.11"
 dependencies = [
