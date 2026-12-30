@@ -41,7 +41,6 @@ _MODULE_TRACE_TABLES: dict[str, tuple[str, ...]] = {
         "branches",
         "workspace_ui_configs",
         "payment_ledger",
-        "maintenance_access_requests",
     ),
 }
 
@@ -68,7 +67,6 @@ _TABLE_ORDER_COLUMN: dict[str, str] = {
     "branches": "created_at",
     "workspace_ui_configs": "updated_at",
     "payment_ledger": "created_at",
-    "maintenance_access_requests": "created_at",
 }
 
 _MODULE_AUDIT_PREFIXES: dict[str, tuple[str, ...]] = {
@@ -761,6 +759,20 @@ class SqlAlchemyMaintenanceRepository:
         self, ctx: CompanyContext, technician_user_id: UUID, module_code: str
     ) -> dict[str, Any] | None:
         norm_module = _validate_module_code(module_code)
+        with control_session() as conn:
+            active_membership = conn.execute(
+                text(
+                    "SELECT 1 FROM public.company_memberships "
+                    "WHERE company_id = :cid AND user_id = :uid "
+                    "AND revoked_at IS NULL "
+                    "AND expires_at IS NOT NULL "
+                    "AND expires_at > NOW()"
+                ),
+                {"cid": ctx.company_id, "uid": technician_user_id},
+            ).first()
+        if not active_membership:
+            return None
+
         with company_session(ctx) as conn:
             row = (
                 conn.execute(

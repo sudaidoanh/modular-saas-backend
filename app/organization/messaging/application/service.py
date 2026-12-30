@@ -64,12 +64,24 @@ class TenantMessagingApplicationService:
             recipient_user_id=recipient_user_id,
             body=body,
         )
-        preview = body if len(body) <= 120 else f"{body[:117]}..."
+        is_dm = recipient_user_id is not None
+        if is_dm:
+            notif_title = f"Direct Message from {principal.full_name}"
+            notif_message = f"New direct message from {principal.full_name}"
+            target_user_ids: set[str] | None = {
+                str(principal.user_id),
+                str(recipient_user_id),
+            }
+        else:
+            notif_title = f"New Message from {principal.full_name}"
+            notif_message = body if len(body) <= 120 else f"{body[:117]}..."
+            target_user_ids = None
+
         notification_hub.publish_tenant(
             ctx.slug,
             "message.tenant_received",
-            f"New Message from {principal.full_name}",
-            preview,
+            notif_title,
+            notif_message,
             severity="info",
             metadata={
                 "message_id": msg["id"],
@@ -79,6 +91,7 @@ class TenantMessagingApplicationService:
                 "recipient_user_id": msg["recipient_user_id"],
                 "recipient_email": recipient_email,
             },
+            target_user_ids=target_user_ids,
         )
         return msg
 

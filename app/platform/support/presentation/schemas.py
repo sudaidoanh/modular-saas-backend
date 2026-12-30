@@ -16,7 +16,7 @@ class PlatformSupportTicketUpdateRequest(BaseModel):
     priority: str | None = Field(default=None, max_length=24)
     assignee_user_id: UUID | None = None
     resolution_summary: str | None = Field(default=None, max_length=4000)
-    version_lock: int | None = Field(default=None, ge=1)
+    version_lock: int = Field(..., ge=1)
 
 
 class PlatformSupportTicketMessageCreateRequest(BaseModel):

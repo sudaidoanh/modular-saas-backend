@@ -10,6 +10,7 @@ from app.shared_kernel.infrastructure.db.session import (
     admin_transaction,
     company_session,
 )
+from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
 from tests.conftest import login_as
 
 
@@ -258,6 +259,7 @@ def test_platform_internal_messaging_isolation(client: TestClient) -> None:
         assert bad_dm.status_code in {403, 404}, bad_dm.text
 
         # platform@nexus.dev sends DM to ops@nexus.dev + ops-general message
+        notification_hub.reset()
         dm_body = f"Ops DM {marker}"
         gen_body = f"Ops general {marker}"
 
@@ -267,8 +269,24 @@ def test_platform_internal_messaging_isolation(client: TestClient) -> None:
             json={"recipient_user_id": ops_uid, "body": dm_body},
         )
         assert dm_resp.status_code == 201, dm_resp.text
-        created_ids.append(dm_resp.json()["id"])
+        dm_id = dm_resp.json()["id"]
+        created_ids.append(dm_id)
         assert dm_resp.json()["room_key"] == _dm_room_key(plat_uid, ops_uid)
+
+        # Platform DM notification is visible to participants only and hides raw DM body
+        ops_notifs = client.get("/api/platform/notifications", headers=ops_h).json()
+        dm_notif = next(
+            (n for n in ops_notifs["notifications"] if n["metadata"].get("message_id") == dm_id),
+            None,
+        )
+        assert dm_notif is not None
+        assert dm_body not in dm_notif["message"]
+        assert "_target_user_ids" not in dm_notif
+        assert "_exclude_roles" not in dm_notif
+        outsider_notifs = notification_hub.list_notifications(
+            "platform", user_id=str(uuid4()), role="platform_admin"
+        )
+        assert all(n["metadata"].get("message_id") != dm_id for n in outsider_notifs)
 
         gen_resp = client.post(
             "/api/platform/messages",
@@ -585,10 +603,222 @@ def test_kanban_filters_unassign_and_validation_edge_cases(client: TestClient) -
         assert unassigned.json()["assignee_user_id"] is None
         assert unassigned.json()["assignee_email"] is None
         assert unassigned.json()["version_lock"] == 3
+
+        # Omitting version_lock on PATCH must fail with 422
+        missing_ver = client.patch(
+            f"/api/platform/support/tickets/{created_ticket_id}",
+            headers=plat_h,
+            json={"status": "investigating"},
+        )
+        assert missing_ver.status_code == 422, missing_ver.text
+
+        # Empty no-op PATCH (valid version_lock, no fields changed) must NOT bump version or notify
+        notification_hub.reset()
+        noop_patch = client.patch(
+            f"/api/platform/support/tickets/{created_ticket_id}",
+            headers=plat_h,
+            json={"version_lock": 3},
+        )
+        assert noop_patch.status_code == 200, noop_patch.text
+        assert noop_patch.json()["version_lock"] == 3
+        assert notification_hub.list_notifications("tenant:kuro-group") == []
+        assert notification_hub.list_notifications("platform") == []
     finally:
         if created_ticket_id:
             with admin_transaction() as conn:
                 conn.execute(
                     text("DELETE FROM public.support_tickets WHERE id = :tid"),
                     {"tid": UUID(created_ticket_id)},
+                )
+
+
+def test_scoped_notifications_isolate_private_dms_and_hide_support_from_maintenance_tech(
+    client: TestClient,
+) -> None:
+    owner_token = login_as(client, "owner@kuro.dev")
+    seller_token = login_as(client, "seller@kuro.dev")
+    acct_token = login_as(client, "accountant@kuro.dev")
+    plat_token = login_as(client, "platform@nexus.dev")
+
+    owner_h = _headers(owner_token, "kuro-group")
+    seller_h = _headers(seller_token, "kuro-group")
+    acct_h = _headers(acct_token, "kuro-group")
+    plat_h = _headers(plat_token)
+
+    marker = uuid4().hex[:8]
+    tech_email = f"notif-tech-{marker}@kuro.dev"
+    tech_user_id: str | None = None
+    created_msg_ids: list[str] = []
+    created_ticket_id: str | None = None
+
+    try:
+        tech_create = client.post(
+            "/api/admin/maintenance/technicians",
+            headers=owner_h,
+            json={
+                "email": tech_email,
+                "full_name": "Scoped Notif Tech",
+                "password": "TechPass123!",
+                "ttl_days": 2,
+            },
+        )
+        assert tech_create.status_code == 201, tech_create.text
+        tech_user_id = tech_create.json()["user_id"]
+        tech_token = login_as(client, tech_email, password="TechPass123!")
+        tech_h = _headers(tech_token, "kuro-group")
+
+        contacts = client.get("/api/admin/messages/contacts", headers=owner_h).json()
+        seller_uid = next(c["user_id"] for c in contacts if c["email"] == "seller@kuro.dev")
+
+        # 1. Private DM owner -> seller: REST + WS isolation
+        notification_hub.reset()
+        with (
+            client.websocket_connect(f"/api/ws/tenant/kuro-group?token={seller_token}") as ws_sel,
+            client.websocket_connect(f"/api/ws/tenant/kuro-group?token={acct_token}") as ws_acct,
+            client.websocket_connect(f"/api/ws/tenant/kuro-group?token={tech_token}") as ws_tech,
+        ):
+            assert ws_sel.receive_json()["type"] == "connected"
+            assert ws_acct.receive_json()["type"] == "connected"
+            assert ws_tech.receive_json()["type"] == "connected"
+
+            dm_secret = f"TOP-SECRET-DM-{marker}"
+            dm_resp = client.post(
+                "/api/admin/messages",
+                headers=owner_h,
+                json={"recipient_user_id": seller_uid, "body": dm_secret},
+            )
+            assert dm_resp.status_code == 201, dm_resp.text
+            dm_msg_id = dm_resp.json()["id"]
+            created_msg_ids.append(dm_msg_id)
+
+            # Seller receives live WS notification for DM without internal keys or raw secret text
+            sel_push = ws_sel.receive_json()
+            assert sel_push["type"] == "notification"
+            assert sel_push["notification"]["event_type"] == "message.tenant_received"
+            assert sel_push["notification"]["metadata"]["message_id"] == dm_msg_id
+            assert dm_secret not in sel_push["notification"]["message"]
+            assert "_target_user_ids" not in sel_push["notification"]
+            assert "_exclude_roles" not in sel_push["notification"]
+
+            # Send a public general message so ws_acct and ws_tech get a deterministic next frame
+            gen_resp = client.post(
+                "/api/admin/messages",
+                headers=owner_h,
+                json={"room_key": "general", "body": f"Public sync {marker}"},
+            )
+            assert gen_resp.status_code == 201, gen_resp.text
+            gen_msg_id = gen_resp.json()["id"]
+            created_msg_ids.append(gen_msg_id)
+
+            # First push received by accountant & tech MUST be the general message, NOT the DM!
+            acct_push = ws_acct.receive_json()
+            assert acct_push["notification"]["metadata"]["message_id"] == gen_msg_id
+            tech_push = ws_tech.receive_json()
+            assert tech_push["notification"]["metadata"]["message_id"] == gen_msg_id
+
+            # REST /api/admin/notifications: owner & seller see DM; accountant & tech do NOT
+            owner_notifs = client.get("/api/admin/notifications", headers=owner_h).json()
+            seller_notifs = client.get("/api/admin/notifications", headers=seller_h).json()
+            acct_notifs = client.get("/api/admin/notifications", headers=acct_h).json()
+            tech_notifs = client.get("/api/admin/notifications", headers=tech_h).json()
+
+            assert any(
+                n["metadata"].get("message_id") == dm_msg_id for n in owner_notifs["notifications"]
+            )
+            assert any(
+                n["metadata"].get("message_id") == dm_msg_id for n in seller_notifs["notifications"]
+            )
+            assert all(
+                n["metadata"].get("message_id") != dm_msg_id for n in acct_notifs["notifications"]
+            )
+            assert all(
+                n["metadata"].get("message_id") != dm_msg_id for n in tech_notifs["notifications"]
+            )
+            for payload in (owner_notifs, seller_notifs, acct_notifs, tech_notifs):
+                for n in payload["notifications"]:
+                    assert "_target_user_ids" not in n
+                    assert "_exclude_roles" not in n
+
+            # 2. Support ticket update & reply: owner/accountant see them, MAINTENANCE_TECH does NOT
+            ticket_resp = client.post(
+                "/api/admin/support/tickets",
+                headers=owner_h,
+                json={
+                    "subject": f"Confidential incident {marker}",
+                    "description": f"Internal ticket details {marker}",
+                    "category": "security",
+                    "priority": "high",
+                    "module_code": "commerce",
+                },
+            )
+            assert ticket_resp.status_code == 201, ticket_resp.text
+            created_ticket_id = ticket_resp.json()["id"]
+
+            upd_resp = client.patch(
+                f"/api/platform/support/tickets/{created_ticket_id}",
+                headers=plat_h,
+                json={"status": "investigating", "version_lock": 1},
+            )
+            assert upd_resp.status_code == 200, upd_resp.text
+
+            rep_resp = client.post(
+                f"/api/platform/support/tickets/{created_ticket_id}/messages",
+                headers=plat_h,
+                json={"body": f"Platform secret triage {marker}"},
+            )
+            assert rep_resp.status_code == 201, rep_resp.text
+
+            # Accountant WS receives both support.ticket_updated & support.ticket_reply
+            acct_evt_1 = ws_acct.receive_json()
+            acct_evt_2 = ws_acct.receive_json()
+            assert {
+                acct_evt_1["notification"]["event_type"],
+                acct_evt_2["notification"]["event_type"],
+            } == {"support.ticket_updated", "support.ticket_reply"}
+
+            # Emit a visible sentinel notification to prove tech WS skipped both support events
+            notification_hub.publish_tenant(
+                "kuro-group",
+                "sentinel.ping",
+                "Sentinel",
+                f"Sentinel {marker}",
+            )
+            tech_next = ws_tech.receive_json()
+            assert tech_next["notification"]["event_type"] == "sentinel.ping"
+
+            # REST check: owner sees both support notifications; tech sees NEITHER
+            owner_after = client.get("/api/admin/notifications", headers=owner_h).json()
+            tech_after = client.get("/api/admin/notifications", headers=tech_h).json()
+            owner_ticket_evts = {
+                n["event_type"]
+                for n in owner_after["notifications"]
+                if n["metadata"].get("ticket_id") == created_ticket_id
+            }
+            tech_ticket_evts = {
+                n["event_type"]
+                for n in tech_after["notifications"]
+                if n["metadata"].get("ticket_id") == created_ticket_id
+            }
+            assert owner_ticket_evts == {"support.ticket_updated", "support.ticket_reply"}
+            assert tech_ticket_evts == set()
+    finally:
+        if created_msg_ids:
+            kuro_ctx = SqlAlchemyCompanyRepository().get_active_company_by_slug("kuro-group")
+            with company_session(kuro_ctx) as conn:
+                for mid in created_msg_ids:
+                    conn.execute(
+                        text("DELETE FROM tenant_messages WHERE id = :mid"),
+                        {"mid": UUID(mid)},
+                    )
+        if created_ticket_id:
+            with admin_transaction() as conn:
+                conn.execute(
+                    text("DELETE FROM public.support_tickets WHERE id = :tid"),
+                    {"tid": UUID(created_ticket_id)},
+                )
+        if tech_user_id:
+            with admin_transaction() as conn:
+                conn.execute(
+                    text("DELETE FROM public.users WHERE id = :uid"),
+                    {"uid": UUID(tech_user_id)},
                 )

@@ -209,10 +209,18 @@ class PlatformApplicationService:
             "connections": notification_hub.connection_stats(),
         }
 
-    def list_platform_notifications(self, *, limit: int = 30) -> dict[str, Any]:
+    def list_platform_notifications(
+        self,
+        *,
+        limit: int = 30,
+        user_id: str | None = None,
+        role: str | None = None,
+    ) -> dict[str, Any]:
         return {
-            "unread_count": notification_hub.unread_count("platform"),
-            "notifications": notification_hub.list_notifications("platform", limit=limit),
+            "unread_count": notification_hub.unread_count("platform", user_id=user_id, role=role),
+            "notifications": notification_hub.list_notifications(
+                "platform", limit=limit, user_id=user_id, role=role
+            ),
         }
 
     def mark_platform_notifications_read(self) -> dict[str, int]:

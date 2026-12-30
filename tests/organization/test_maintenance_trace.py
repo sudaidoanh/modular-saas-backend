@@ -7,7 +7,11 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
+from starlette.websockets import WebSocketDisconnect
 
+from app.organization.maintenance.infrastructure.repository import (
+    SqlAlchemyMaintenanceRepository,
+)
 from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
 from app.shared_kernel.infrastructure.db.session import (
     company_read_only_session,
@@ -635,3 +639,152 @@ def test_team_api_blocks_maintenance_tech_and_shortening_expiry_clamps_grants(
     finally:
         _cleanup_tech_user(tech_email)
         _cleanup_tech_user(blocked_invite_email)
+
+
+def test_maintenance_tech_mutating_endpoints_blocked_audit_trace_excludes_requests_and_ws_eviction(
+    client: TestClient,
+) -> None:
+    owner_headers = _owner_headers(client)
+    seller_token = login_as(client, "seller@kuro.dev")
+    seller_headers = {"Authorization": f"Bearer {seller_token}", "X-Company-Slug": "kuro-group"}
+
+    suffix = uuid4().hex[:8]
+    tech_email = f"tech-sec-{suffix}@kuro.dev"
+    tech_pw = "MaintPass123!"
+
+    try:
+        created = client.post(
+            "/api/admin/maintenance/technicians",
+            headers=owner_headers,
+            json={
+                "email": tech_email,
+                "full_name": "Security Hardening Tech",
+                "password": tech_pw,
+                "ttl_days": 2,
+            },
+        )
+        assert created.status_code == 201, created.text
+        tech_id = created.json()["user_id"]
+
+        tech_token = login_as(client, tech_email, tech_pw)
+        tech_headers = {"Authorization": f"Bearer {tech_token}", "X-Company-Slug": "kuro-group"}
+
+        # 1. MAINTENANCE_TECH is strictly blocked from mutating DASHBOARD_VIEW endpoints
+        assert client.post("/api/admin/jobs/process", headers=tech_headers).status_code == 403
+        notif_read_resp = client.post("/api/admin/notifications/read-all", headers=tech_headers)
+        assert notif_read_resp.status_code == 403, notif_read_resp.text
+        assert "read-only" in notif_read_resp.json()["detail"].lower()
+
+        # Non-maintenance staff (e.g. seller with JOBS_IMPORT) can still trigger jobs/process
+        assert client.post("/api/admin/jobs/process", headers=seller_headers).status_code == 200
+
+        # 2. Audit trace grant must NOT expose maintenance_access_requests table
+        req_resp = client.post(
+            "/api/admin/maintenance/requests",
+            headers=tech_headers,
+            json={"module_code": "audit", "reason": "Inspect audit logs and outbox"},
+        )
+        assert req_resp.status_code == 201, req_resp.text
+        req_id = req_resp.json()["id"]
+
+        approve_resp = client.post(
+            f"/api/admin/maintenance/requests/{req_id}/approve",
+            headers=owner_headers,
+            json={"review_note": "Approved audit trace"},
+        )
+        assert approve_resp.status_code == 200, approve_resp.text
+
+        audit_trace = client.get("/api/admin/maintenance/trace/audit/data", headers=tech_headers)
+        assert audit_trace.status_code == 200, audit_trace.text
+        audit_table_names = {t["table_name"] for t in audit_trace.json()["tables"]}
+        assert "audit_logs" in audit_table_names
+        assert "maintenance_access_requests" not in audit_table_names
+
+        # 3. Revoking technician immediately evicts their live WebSocket with code 4401
+        notification_hub.reset()
+        with client.websocket_connect(f"/api/ws/tenant/kuro-group?token={tech_token}") as tech_ws:
+            initial = tech_ws.receive_json()
+            assert initial["type"] == "connected"
+            assert initial["channel"] == "tenant:kuro-group"
+
+            revoke_resp = client.post(
+                f"/api/admin/maintenance/technicians/{tech_id}/revoke",
+                headers=owner_headers,
+            )
+            assert revoke_resp.status_code == 200, revoke_resp.text
+
+            with pytest.raises(WebSocketDisconnect) as disconnect_exc:
+                tech_ws.receive_json()
+            assert disconnect_exc.value.code == 4401
+
+        # 3b. Expired live WS is closed with 4401 on broadcast and on ping receive
+        reactivated_ws = client.patch(
+            f"/api/admin/maintenance/technicians/{tech_id}/expiry",
+            headers=owner_headers,
+            json={"ttl_days": 2},
+        )
+        assert reactivated_ws.status_code == 200, reactivated_ws.text
+        fresh_ws_token = login_as(client, tech_email, tech_pw)
+
+        with client.websocket_connect(
+            f"/api/ws/tenant/kuro-group?token={fresh_ws_token}"
+        ) as exp_ws_broadcast:
+            assert exp_ws_broadcast.receive_json()["type"] == "connected"
+            notification_hub.update_user_expiry(tech_id, datetime.now(UTC) - timedelta(seconds=5))
+            notification_hub.publish_tenant("kuro-group", "expiry.probe", "Probe", "Trigger prune")
+            with pytest.raises(WebSocketDisconnect) as exp_b_exc:
+                exp_ws_broadcast.receive_json()
+            assert exp_b_exc.value.code == 4401
+
+        with client.websocket_connect(
+            f"/api/ws/tenant/kuro-group?token={fresh_ws_token}"
+        ) as exp_ws_ping:
+            assert exp_ws_ping.receive_json()["type"] == "connected"
+            notification_hub.update_user_expiry(tech_id, datetime.now(UTC) - timedelta(seconds=5))
+            exp_ws_ping.send_json({"type": "ping"})
+            with pytest.raises(WebSocketDisconnect) as exp_p_exc:
+                exp_ws_ping.receive_json()
+            assert exp_p_exc.value.code == 4401
+
+        # 4. Defense-in-depth: has_active_grant() returns None when membership is expired
+        reactivated = client.patch(
+            f"/api/admin/maintenance/technicians/{tech_id}/expiry",
+            headers=owner_headers,
+            json={"ttl_days": 2},
+        )
+        assert reactivated.status_code == 200, reactivated.text
+        tech_token_2 = login_as(client, tech_email, tech_pw)
+        tech_headers_2 = {
+            "Authorization": f"Bearer {tech_token_2}",
+            "X-Company-Slug": "kuro-group",
+        }
+        req2 = client.post(
+            "/api/admin/maintenance/requests",
+            headers=tech_headers_2,
+            json={"module_code": "commerce", "reason": "Verify membership expiry check"},
+        )
+        assert req2.status_code == 201, req2.text
+        app2 = client.post(
+            f"/api/admin/maintenance/requests/{req2.json()['id']}/approve",
+            headers=owner_headers,
+            json={},
+        )
+        assert app2.status_code == 200, app2.text
+
+        ctx = _kuro_ctx()
+        repo = SqlAlchemyMaintenanceRepository()
+        from uuid import UUID
+
+        assert repo.has_active_grant(ctx, UUID(tech_id), "commerce") is not None
+        with control_session() as conn:
+            conn.execute(
+                text(
+                    "UPDATE public.company_memberships "
+                    "SET expires_at = NOW() - INTERVAL '5 minutes' "
+                    "WHERE user_id = :uid AND company_id = :cid"
+                ),
+                {"uid": UUID(tech_id), "cid": ctx.company_id},
+            )
+        assert repo.has_active_grant(ctx, UUID(tech_id), "commerce") is None
+    finally:
+        _cleanup_tech_user(tech_email)

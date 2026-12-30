@@ -4,6 +4,7 @@ from typing import Any
 from uuid import UUID
 
 from app.platform.support.infrastructure.repository import SqlAlchemyPlatformSupportRepository
+from app.shared_kernel.domain.constants import Role
 from app.shared_kernel.domain.exceptions import NotFoundError
 from app.shared_kernel.domain.value_objects import AuthPrincipal
 from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
@@ -52,11 +53,23 @@ class PlatformSupportApplicationService:
             recipient_user_id=recipient_user_id,
             body=body,
         )
-        preview = body if len(body) <= 120 else f"{body[:117]}..."
+        is_dm = recipient_user_id is not None
+        if is_dm:
+            notif_title = f"Platform Direct Message — {principal.full_name}"
+            notif_message = f"New direct message from {principal.full_name}"
+            target_user_ids: set[str] | None = {
+                str(principal.user_id),
+                str(recipient_user_id),
+            }
+        else:
+            notif_title = f"Platform Chat — {principal.full_name}"
+            notif_message = body if len(body) <= 120 else f"{body[:117]}..."
+            target_user_ids = None
+
         notification_hub.publish_platform(
             "message.platform_received",
-            f"Platform Chat — {principal.full_name}",
-            preview,
+            notif_title,
+            notif_message,
             severity="info",
             metadata={
                 "message_id": msg["id"],
@@ -66,6 +79,7 @@ class PlatformSupportApplicationService:
                 "recipient_user_id": msg["recipient_user_id"],
                 "recipient_email": recipient_email,
             },
+            target_user_ids=target_user_ids,
         )
         return msg
 
@@ -131,6 +145,12 @@ class PlatformSupportApplicationService:
             assignee_email = str(admin["email"])
             assignee_name = str(admin["full_name"])
 
+        has_mutations = (
+            status is not None
+            or priority is not None
+            or assignee_provided
+            or resolution_summary is not None
+        )
         ticket = self._repo.update_ticket(
             ticket_id,
             status=status,
@@ -142,6 +162,10 @@ class PlatformSupportApplicationService:
             resolution_summary=resolution_summary,
             expected_version_lock=version_lock,
         )
+        if not has_mutations or (
+            version_lock is not None and int(ticket["version_lock"]) == int(version_lock)
+        ):
+            return ticket
 
         meta = {
             "ticket_id": ticket["id"],
@@ -165,6 +189,7 @@ class PlatformSupportApplicationService:
             summary_msg,
             severity=severity,
             metadata=meta,
+            exclude_roles={Role.MAINTENANCE_TECH.value},
         )
         notification_hub.publish_platform(
             "support.ticket_updated",
@@ -200,5 +225,6 @@ class PlatformSupportApplicationService:
                 "message_id": msg["id"],
                 "sender_email": principal.email,
             },
+            exclude_roles={Role.MAINTENANCE_TECH.value},
         )
         return msg

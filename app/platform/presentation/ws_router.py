@@ -6,6 +6,7 @@ import json
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from app.platform.application.service import PlatformApplicationService
+from app.shared_kernel.domain.constants import Role
 from app.shared_kernel.domain.exceptions import AuthenticationError, AuthorizationError
 from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
 
@@ -26,7 +27,9 @@ def _extract_ws_token(websocket: WebSocket) -> str | None:
 async def platform_notifications_ws(websocket: WebSocket) -> None:
     token = _extract_ws_token(websocket)
     try:
-        await asyncio.to_thread(PlatformApplicationService().authenticate_ws_principal, token)
+        principal = await asyncio.to_thread(
+            PlatformApplicationService().authenticate_ws_principal, token
+        )
     except AuthenticationError:
         await websocket.close(code=4401, reason="Unauthorized")
         return
@@ -35,15 +38,21 @@ async def platform_notifications_ws(websocket: WebSocket) -> None:
         return
 
     channel = "platform"
+    user_id = str(principal.user_id)
+    role_str = Role.PLATFORM_ADMIN.value
     await websocket.accept()
-    await notification_hub.register(channel, websocket)
+    await notification_hub.register(channel, websocket, user_id=user_id, role=role_str)
     try:
         await websocket.send_json(
             {
                 "type": "connected",
                 "channel": channel,
-                "unread_count": notification_hub.unread_count(channel),
-                "notifications": notification_hub.list_notifications(channel, limit=30),
+                "unread_count": notification_hub.unread_count(
+                    channel, user_id=user_id, role=role_str
+                ),
+                "notifications": notification_hub.list_notifications(
+                    channel, limit=30, user_id=user_id, role=role_str
+                ),
             }
         )
         while True:

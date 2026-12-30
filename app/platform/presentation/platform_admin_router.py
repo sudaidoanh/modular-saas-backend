@@ -13,7 +13,7 @@ from app.platform.presentation.schemas import (
     PlanUpdateRequest,
     ProvisionCompanyRequest,
 )
-from app.shared_kernel.domain.constants import MAX_PAGE, MAX_PAGE_SIZE
+from app.shared_kernel.domain.constants import MAX_PAGE, MAX_PAGE_SIZE, Role
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal
 from app.shared_kernel.infrastructure.cloud.factory import CloudServices
@@ -178,9 +178,13 @@ def platform_outbox_queues(
 @router.get("/api/platform/notifications")
 def list_platform_notifications(
     limit: int = Query(default=30, ge=1, le=50),
-    _admin: AuthPrincipal = Depends(require_platform_admin),
+    admin: AuthPrincipal = Depends(require_platform_admin),
 ) -> dict[str, Any]:
-    return PlatformApplicationService().list_platform_notifications(limit=limit)
+    return PlatformApplicationService().list_platform_notifications(
+        limit=limit,
+        user_id=str(admin.user_id),
+        role=Role.PLATFORM_ADMIN.value,
+    )
 
 
 @router.post("/api/platform/notifications/read-all")

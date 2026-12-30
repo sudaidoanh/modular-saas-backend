@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
@@ -81,6 +82,20 @@ class MaintenanceApplicationService:
         ttl_days: int,
     ) -> dict[str, Any]:
         tech = self._repo.update_technician_expiry(ctx, target_user_id, ttl_days)
+        exp_raw = tech.get("expires_at")
+        if tech.get("is_expired") or tech.get("is_revoked"):
+            notification_hub.evict_user(str(target_user_id))
+        elif isinstance(exp_raw, str):
+            try:
+                exp_dt = datetime.fromisoformat(exp_raw)
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=UTC)
+                if exp_dt <= datetime.now(UTC):
+                    notification_hub.evict_user(str(target_user_id))
+                else:
+                    notification_hub.update_user_expiry(str(target_user_id), exp_dt)
+            except ValueError:
+                pass
         self._audit.record_event(
             ctx=ctx,
             actor_email=principal.email,
@@ -99,6 +114,7 @@ class MaintenanceApplicationService:
         target_user_id: UUID,
     ) -> dict[str, Any]:
         tech = self._repo.revoke_technician(ctx, target_user_id)
+        notification_hub.evict_user(str(target_user_id))
         self._audit.record_event(
             ctx=ctx,
             actor_email=principal.email,
