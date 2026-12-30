@@ -118,6 +118,8 @@ def test_organization_validators_enforce_scope_and_domain_invariants() -> None:
     assert validate_company_role("seller") == Role.SELLER
     with pytest.raises(ValidationError):
         validate_company_role("platform_admin")
+    with pytest.raises(ValidationError):
+        validate_company_role("maintenance_tech")
 
     actor_id = uuid4()
     with pytest.raises(ValidationError):

@@ -57,6 +57,10 @@ def _parse_company_role(role: str) -> Role:
         raise ValidationError(f"Unsupported company role '{role}'") from exc
     if parsed == Role.PLATFORM_ADMIN:
         raise ValidationError("Cannot assign platform_admin role via company team management")
+    if parsed == Role.MAINTENANCE_TECH:
+        raise ValidationError(
+            "Temporary maintenance accounts must be provisioned via Trace & Maintain"
+        )
     return parsed
 
 
@@ -494,7 +498,8 @@ class SqlAlchemyIdentityRepository:
             existing = (
                 conn.execute(
                     text(
-                        "SELECT m.user_id, u.email, u.full_name, m.role, m.branch_id "
+                        "SELECT m.user_id, u.email, u.full_name, m.role, m.branch_id, "
+                        "m.is_temp_maintenance "
                         "FROM public.company_memberships m "
                         "JOIN public.users u ON u.id = m.user_id "
                         "WHERE m.company_id = :cid AND m.user_id = :uid"
@@ -507,6 +512,13 @@ class SqlAlchemyIdentityRepository:
             if not existing:
                 raise NotFoundError(
                     f"Team member '{target_user_id}' not found in company '{ctx.slug}'"
+                )
+            if (
+                bool(existing["is_temp_maintenance"])
+                or str(existing["role"]) == Role.MAINTENANCE_TECH.value
+            ):
+                raise ValidationError(
+                    "Temporary maintenance accounts must be managed via Trace & Maintain"
                 )
 
             new_role = parsed_role.value if parsed_role is not None else str(existing["role"])
@@ -553,14 +565,32 @@ class SqlAlchemyIdentityRepository:
             raise ValidationError("Cannot revoke your own company membership")
 
         with control_session() as conn:
-            result = conn.execute(
+            existing = (
+                conn.execute(
+                    text(
+                        "SELECT role, is_temp_maintenance FROM public.company_memberships "
+                        "WHERE company_id = :cid AND user_id = :uid"
+                    ),
+                    {"cid": ctx.company_id, "uid": target_user_id},
+                )
+                .mappings()
+                .first()
+            )
+            if not existing:
+                raise NotFoundError(
+                    f"Team member '{target_user_id}' not found in company '{ctx.slug}'"
+                )
+            if (
+                bool(existing["is_temp_maintenance"])
+                or str(existing["role"]) == Role.MAINTENANCE_TECH.value
+            ):
+                raise ValidationError(
+                    "Temporary maintenance accounts must be managed via Trace & Maintain"
+                )
+            conn.execute(
                 text(
                     "DELETE FROM public.company_memberships "
                     "WHERE company_id = :cid AND user_id = :uid"
                 ),
                 {"cid": ctx.company_id, "uid": target_user_id},
             )
-            if result.rowcount == 0:
-                raise NotFoundError(
-                    f"Team member '{target_user_id}' not found in company '{ctx.slug}'"
-                )

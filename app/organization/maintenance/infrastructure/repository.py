@@ -198,6 +198,28 @@ def _serialize_request(row: Any) -> dict[str, Any]:
 
 class SqlAlchemyMaintenanceRepository:
     @staticmethod
+    def _clamp_active_grants(
+        ctx: CompanyContext, target_user_id: UUID, new_expires_at: datetime
+    ) -> None:
+        with company_session(ctx) as conn:
+            conn.execute(
+                text(
+                    "UPDATE maintenance_access_requests "
+                    "SET expires_at = LEAST(expires_at, :new_exp_set), "
+                    "version_lock = version_lock + 1 "
+                    "WHERE technician_user_id = :uid "
+                    "AND status = 'approved' "
+                    "AND revoked_at IS NULL "
+                    "AND expires_at > :new_exp_cmp"
+                ),
+                {
+                    "uid": target_user_id,
+                    "new_exp_set": new_expires_at,
+                    "new_exp_cmp": new_expires_at,
+                },
+            )
+
+    @staticmethod
     def _load_technician_row(
         conn: Connection, company_id: UUID, user_id: UUID
     ) -> dict[str, Any] | None:
@@ -332,33 +354,40 @@ class SqlAlchemyMaintenanceRepository:
                     },
                 )
 
-            conn.execute(
-                text(
-                    "INSERT INTO public.company_memberships "
-                    "(id, user_id, company_id, role, branch_id, is_temp_maintenance, "
-                    "expires_at, revoked_at, notes) "
-                    "VALUES (:mid, :uid, :cid, 'maintenance_tech', NULL, TRUE, "
-                    "NOW() + make_interval(days => :ttl_days), NULL, :notes) "
-                    "ON CONFLICT (user_id, company_id) DO UPDATE SET "
-                    "role = 'maintenance_tech', "
-                    "branch_id = NULL, "
-                    "is_temp_maintenance = TRUE, "
-                    "expires_at = EXCLUDED.expires_at, "
-                    "revoked_at = NULL, "
-                    "notes = EXCLUDED.notes"
-                ),
-                {
-                    "mid": uuid4(),
-                    "uid": user_id,
-                    "cid": ctx.company_id,
-                    "ttl_days": int(ttl_days),
-                    "notes": clean_notes,
-                },
+            upsert_row = (
+                conn.execute(
+                    text(
+                        "INSERT INTO public.company_memberships "
+                        "(id, user_id, company_id, role, branch_id, is_temp_maintenance, "
+                        "expires_at, revoked_at, notes) "
+                        "VALUES (:mid, :uid, :cid, 'maintenance_tech', NULL, TRUE, "
+                        "NOW() + make_interval(days => :ttl_days), NULL, :notes) "
+                        "ON CONFLICT (user_id, company_id) DO UPDATE SET "
+                        "role = 'maintenance_tech', "
+                        "branch_id = NULL, "
+                        "is_temp_maintenance = TRUE, "
+                        "expires_at = EXCLUDED.expires_at, "
+                        "revoked_at = NULL, "
+                        "notes = EXCLUDED.notes "
+                        "RETURNING expires_at"
+                    ),
+                    {
+                        "mid": uuid4(),
+                        "uid": user_id,
+                        "cid": ctx.company_id,
+                        "ttl_days": int(ttl_days),
+                        "notes": clean_notes,
+                    },
+                )
+                .mappings()
+                .one()
             )
+            new_expires_at: datetime = upsert_row["expires_at"]
             tech = self._load_technician_row(conn, ctx.company_id, user_id)
 
         if tech is None:
             raise NotFoundError(f"Failed to load created maintenance technician '{user_id}'")
+        self._clamp_active_grants(ctx, user_id, new_expires_at)
         return tech
 
     def update_technician_expiry(
@@ -368,27 +397,33 @@ class SqlAlchemyMaintenanceRepository:
             raise ValidationError(f"ttl_days must be between 1 and {MAX_TECH_TTL_DAYS}")
 
         with control_session() as conn:
-            updated = conn.execute(
-                text(
-                    "UPDATE public.company_memberships "
-                    "SET expires_at = NOW() + make_interval(days => :ttl_days), "
-                    "revoked_at = NULL "
-                    "WHERE company_id = :cid AND user_id = :uid "
-                    "AND (role = 'maintenance_tech' OR is_temp_maintenance = TRUE) "
-                    "RETURNING user_id"
-                ),
-                {"cid": ctx.company_id, "uid": target_user_id, "ttl_days": int(ttl_days)},
-            ).first()
+            updated = (
+                conn.execute(
+                    text(
+                        "UPDATE public.company_memberships "
+                        "SET expires_at = NOW() + make_interval(days => :ttl_days), "
+                        "revoked_at = NULL "
+                        "WHERE company_id = :cid AND user_id = :uid "
+                        "AND (role = 'maintenance_tech' OR is_temp_maintenance = TRUE) "
+                        "RETURNING user_id, expires_at"
+                    ),
+                    {"cid": ctx.company_id, "uid": target_user_id, "ttl_days": int(ttl_days)},
+                )
+                .mappings()
+                .first()
+            )
             if not updated:
                 raise NotFoundError(
                     f"Maintenance technician '{target_user_id}' not found in company '{ctx.slug}'"
                 )
+            new_expires_at: datetime = updated["expires_at"]
             tech = self._load_technician_row(conn, ctx.company_id, target_user_id)
 
         if tech is None:
             raise NotFoundError(
                 f"Maintenance technician '{target_user_id}' not found in company '{ctx.slug}'"
             )
+        self._clamp_active_grants(ctx, target_user_id, new_expires_at)
         return tech
 
     def revoke_technician(self, ctx: CompanyContext, target_user_id: UUID) -> dict[str, Any]:

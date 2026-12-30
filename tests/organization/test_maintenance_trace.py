@@ -252,7 +252,8 @@ def test_technician_strict_read_only_and_jit_trace_workflow(client: TestClient) 
         assert products_resp.status_code == 200
         product_id = products_resp.json()[0]["id"]
 
-        # ALL write/delete business endpoints must return 403 for maintenance_tech
+        # ALL write/delete business & platform endpoints must return 403 for maintenance_tech
+        assert client.get("/api/platform/companies", headers=tech_headers).status_code == 403
         assert (
             client.post(
                 "/api/admin/products",
@@ -437,7 +438,7 @@ def test_technician_strict_read_only_and_jit_trace_workflow(client: TestClient) 
             == 403
         )
 
-        # 6a. Expiring tech account blocks existing JWT (403) AND fresh login (401)
+        # 6a. Expiring tech account blocks existing JWT on ALL routes (401) AND fresh login (401)
         with control_session() as conn:
             conn.execute(
                 text(
@@ -447,9 +448,18 @@ def test_technician_strict_read_only_and_jit_trace_workflow(client: TestClient) 
                 ),
                 {"uid": tech_info["user_id"]},
             )
-        assert client.get("/api/admin/dashboard", headers=tech_headers).status_code == 403
+        assert client.get("/api/auth/me", headers=tech_headers).status_code == 401
         assert (
-            client.get("/api/admin/maintenance/requests", headers=tech_headers).status_code == 403
+            client.post(
+                "/api/auth/change-password",
+                headers=tech_headers,
+                json={"current_password": tech_pw, "new_password": "NewPassword123!"},
+            ).status_code
+            == 401
+        )
+        assert client.get("/api/admin/dashboard", headers=tech_headers).status_code == 401
+        assert (
+            client.get("/api/admin/maintenance/requests", headers=tech_headers).status_code == 401
         )
         expired_login = client.post(
             "/api/auth/login",
@@ -480,7 +490,7 @@ def test_technician_strict_read_only_and_jit_trace_workflow(client: TestClient) 
             "X-Company-Slug": "kuro-group",
         }
 
-        # 6b. Revoking tech account blocks existing JWT (403) AND fresh login (401)
+        # 6b. Revoking tech account blocks existing JWT on ALL routes (401) AND fresh login (401)
         rev_tech = client.post(
             f"/api/admin/maintenance/technicians/{tech_info['user_id']}/revoke",
             headers=owner_headers,
@@ -489,7 +499,16 @@ def test_technician_strict_read_only_and_jit_trace_workflow(client: TestClient) 
         assert rev_tech.json()["status"] == "revoked"
         assert rev_tech.json()["is_revoked"] is True
 
-        assert client.get("/api/admin/dashboard", headers=fresh_headers).status_code == 403
+        assert client.get("/api/auth/me", headers=fresh_headers).status_code == 401
+        assert (
+            client.post(
+                "/api/auth/change-password",
+                headers=fresh_headers,
+                json={"current_password": tech_pw, "new_password": "NewPassword123!"},
+            ).status_code
+            == 401
+        )
+        assert client.get("/api/admin/dashboard", headers=fresh_headers).status_code == 401
         revoked_login = client.post(
             "/api/auth/login",
             headers={"X-Auth-Realm": "tenant", "X-Company-Slug": "kuro-group"},
@@ -500,3 +519,119 @@ def test_technician_strict_read_only_and_jit_trace_workflow(client: TestClient) 
     finally:
         _cleanup_tech_user(tech_email)
         _cleanup_tech_user(other_tech_email)
+
+
+def test_team_api_blocks_maintenance_tech_and_shortening_expiry_clamps_grants(
+    client: TestClient,
+) -> None:
+    owner_headers = _owner_headers(client)
+    suffix = uuid4().hex[:8]
+    tech_email = f"tech-clamp-{suffix}@kuro.dev"
+    blocked_invite_email = f"tech-team-{suffix}@kuro.dev"
+    tech_pw = "MaintPass123!"
+
+    try:
+        # 1. /api/admin/team must reject provisioning maintenance_tech
+        team_invite = client.post(
+            "/api/admin/team",
+            headers=owner_headers,
+            json={
+                "email": blocked_invite_email,
+                "full_name": "Should Fail",
+                "password": tech_pw,
+                "role": "maintenance_tech",
+            },
+        )
+        assert team_invite.status_code == 422, team_invite.text
+
+        # 2. Provision technician via maintenance API with 10-day TTL
+        created = client.post(
+            "/api/admin/maintenance/technicians",
+            headers=owner_headers,
+            json={
+                "email": tech_email,
+                "full_name": "Clamp Tech",
+                "password": tech_pw,
+                "ttl_days": 10,
+            },
+        )
+        assert created.status_code == 201, created.text
+        tech_id = created.json()["user_id"]
+
+        # /api/admin/team must reject promoting or deleting a temp maintenance technician
+        promote = client.patch(
+            f"/api/admin/team/{tech_id}",
+            headers=owner_headers,
+            json={"role": "company_owner"},
+        )
+        assert promote.status_code == 422, promote.text
+
+        remove_via_team = client.delete(
+            f"/api/admin/team/{tech_id}",
+            headers=owner_headers,
+        )
+        assert remove_via_team.status_code == 422, remove_via_team.text
+
+        # 3. Tech requests 168h (7 days) grant; owner approves
+        tech_token = login_as(client, tech_email, tech_pw)
+        tech_headers = {"Authorization": f"Bearer {tech_token}", "X-Company-Slug": "kuro-group"}
+
+        req = client.post(
+            "/api/admin/maintenance/requests",
+            headers=tech_headers,
+            json={
+                "module_code": "commerce",
+                "reason": "Long trace window",
+                "requested_duration_hours": 168,
+            },
+        )
+        assert req.status_code == 201, req.text
+        req_id = req.json()["id"]
+
+        approved = client.post(
+            f"/api/admin/maintenance/requests/{req_id}/approve",
+            headers=owner_headers,
+            json={"duration_hours": 168},
+        )
+        assert approved.status_code == 200, approved.text
+        orig_grant_exp = datetime.fromisoformat(approved.json()["expires_at"])
+
+        # 4a. Shorten technician TTL to 2 days -> existing grant expires_at MUST be clamped
+        shortened = client.patch(
+            f"/api/admin/maintenance/technicians/{tech_id}/expiry",
+            headers=owner_headers,
+            json={"ttl_days": 2},
+        )
+        assert shortened.status_code == 200, shortened.text
+        short_tech_exp = datetime.fromisoformat(shortened.json()["expires_at"])
+
+        reqs_after_patch = client.get("/api/admin/maintenance/requests", headers=owner_headers)
+        assert reqs_after_patch.status_code == 200
+        clamped_row = next(r for r in reqs_after_patch.json() if r["id"] == req_id)
+        clamped_exp_1 = datetime.fromisoformat(clamped_row["expires_at"])
+        assert clamped_exp_1 < orig_grant_exp
+        assert clamped_exp_1 <= short_tech_exp + timedelta(seconds=1)
+
+        # 4b. Re-provisioning existing technician with 1-day TTL clamps grant even further
+        reprov = client.post(
+            "/api/admin/maintenance/technicians",
+            headers=owner_headers,
+            json={
+                "email": tech_email,
+                "full_name": "Clamp Tech Reprov",
+                "password": tech_pw,
+                "ttl_days": 1,
+            },
+        )
+        assert reprov.status_code == 201, reprov.text
+        reprov_tech_exp = datetime.fromisoformat(reprov.json()["expires_at"])
+
+        reqs_after_reprov = client.get("/api/admin/maintenance/requests", headers=owner_headers)
+        assert reqs_after_reprov.status_code == 200
+        clamped_row_2 = next(r for r in reqs_after_reprov.json() if r["id"] == req_id)
+        clamped_exp_2 = datetime.fromisoformat(clamped_row_2["expires_at"])
+        assert clamped_exp_2 < clamped_exp_1
+        assert clamped_exp_2 <= reprov_tech_exp + timedelta(seconds=1)
+    finally:
+        _cleanup_tech_user(tech_email)
+        _cleanup_tech_user(blocked_invite_email)

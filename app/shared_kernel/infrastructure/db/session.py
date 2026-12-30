@@ -123,10 +123,16 @@ def company_read_only_session(company_ctx: CompanyContext) -> Iterator[Connectio
         row = conn.execute(
             text(
                 "SELECT current_user, current_setting('search_path'), "
-                "current_setting('app.current_company_id', true)"
+                "current_setting('app.current_company_id', true), "
+                "current_setting('transaction_read_only')"
             )
         ).one()
-        db_user, active_path, active_cid = str(row[0]), str(row[1]), str(row[2])
+        db_user, active_path, active_cid, tx_ro = (
+            str(row[0]),
+            str(row[1]),
+            str(row[2]),
+            str(row[3]).lower(),
+        )
         first_schema = active_path.split(",")[0].strip().strip('"')
 
         if db_user != APP_RUNTIME_ROLE:
@@ -140,6 +146,10 @@ def company_read_only_session(company_ctx: CompanyContext) -> Iterator[Connectio
         if active_cid != str(company_ctx.company_id):
             raise TenantIsolationError(
                 f"Fail-closed: app.current_company_id mismatch ({active_cid})"
+            )
+        if tx_ro != "on":
+            raise TenantIsolationError(
+                f"Fail-closed: expected transaction_read_only='on', got {tx_ro!r}"
             )
 
         yield conn
