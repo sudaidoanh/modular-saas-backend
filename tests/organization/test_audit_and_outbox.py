@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
+from app.main import app
 from app.organization.audit.application.outbox_worker_cli import run_outbox_relay_cycle
 from app.organization.audit.infrastructure.repository import (
     SqlAlchemyAuditRepository,
@@ -15,6 +16,7 @@ from app.organization.audit.infrastructure.repository import (
 from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
 from app.shared_kernel.infrastructure.db.session import company_session, control_session
 from app.shared_kernel.infrastructure.payment.sandbox_gateway import SandboxPaymentGateway
+from app.shared_kernel.presentation.dependencies import get_mail_adapter
 from tests.conftest import login_as
 
 
@@ -81,6 +83,7 @@ def test_audit_logs_branch_scope_and_outbox_relay_flow(client: TestClient) -> No
     transfer_ab_id: str | None = None
     transfer_ba_id: str | None = None
     mgr_b_user_id: str | None = None
+    created_mgr_b_user_id: str | None = None
     layout_modified = False
 
     try:
@@ -215,6 +218,7 @@ def test_audit_logs_branch_scope_and_outbox_relay_flow(client: TestClient) -> No
         )
         assert invite_resp.status_code == 201, invite_resp.text
         mgr_b_user_id = invite_resp.json()["user_id"]
+        created_mgr_b_user_id = mgr_b_user_id
 
         # 6. Verify GET /api/admin/audit/logs for company owner
         logs_resp = client.get("/api/admin/audit/logs?page=1&page_size=100", headers=owner_headers)
@@ -341,12 +345,33 @@ def test_audit_logs_branch_scope_and_outbox_relay_flow(client: TestClient) -> No
         refund_event_id = refund_event["id"]
 
         # 9. Relay pending outbox events -> status transitions to 'sent'
-        relay_resp = client.post("/api/admin/audit/outbox/relay", headers=owner_headers)
+        # Use a deterministic delivering MailPort override so CI without Mailpit stays green
+        relayed_emails: list[dict[str, Any]] = []
+
+        class _DeliveringMailAdapter:
+            def send_email(
+                self,
+                to_email: str,
+                subject: str,
+                body_text: str,
+                html_body: str | None = None,
+            ) -> dict[str, Any]:
+                relayed_emails.append(
+                    {"to_email": to_email, "subject": subject, "body_text": body_text}
+                )
+                return {"delivered": True, "to": to_email, "subject": subject}
+
+        app.dependency_overrides[get_mail_adapter] = _DeliveringMailAdapter
+        try:
+            relay_resp = client.post("/api/admin/audit/outbox/relay", headers=owner_headers)
+        finally:
+            app.dependency_overrides.pop(get_mail_adapter, None)
         assert relay_resp.status_code == 200, relay_resp.text
         relay_body = relay_resp.json()
         assert relay_body["relayed_count"] >= 1
         assert relay_body["failed_count"] == 0
         assert relay_body["dead_lettered_count"] == 0
+        assert any(e["to_email"] == "audit-refund-buyer@example.test" for e in relayed_emails)
 
         outbox_sent_resp = client.get(
             "/api/admin/audit/outbox?status=sent&page=1&page_size=100",
@@ -442,6 +467,15 @@ def test_audit_logs_branch_scope_and_outbox_relay_flow(client: TestClient) -> No
                 text("DELETE FROM audit_logs WHERE resource_id = :pm"),
                 {"pm": period_month},
             )
+            if created_mgr_b_user_id:
+                conn.execute(
+                    text("DELETE FROM audit_logs WHERE resource_id = :uid"),
+                    {"uid": created_mgr_b_user_id},
+                )
+                conn.execute(
+                    text("DELETE FROM outbox_events WHERE aggregate_id = :uid"),
+                    {"uid": created_mgr_b_user_id},
+                )
         if order_id:
             with control_session() as conn:
                 conn.execute(
@@ -609,6 +643,7 @@ def test_outbox_relay_retries_and_dead_letters_after_max_attempts(client: TestCl
         cli_summary = run_outbox_relay_cycle(mail=_NoopMailPort())
         assert cli_summary["companies_processed"] >= 2
         assert "kuro-group" in cli_summary["companies"]
+        assert cli_summary["errors"] == {}
     finally:
         with company_session(ctx) as conn:
             if enqueued_id:
@@ -620,4 +655,89 @@ def test_outbox_relay_retries_and_dead_letters_after_max_attempts(client: TestCl
                 conn.execute(
                     text("DELETE FROM audit_logs WHERE id = :id"),
                     {"id": UUID(audit_id)},
+                )
+
+
+def test_outbox_relay_handles_non_raising_delivered_false_and_dead_letters(
+    client: TestClient,
+) -> None:
+    _ = client
+    ctx = SqlAlchemyCompanyRepository().get_active_company_by_slug("kuro-group")
+    outbox_repo = SqlAlchemyOutboxRepository()
+
+    class _NonRaisingFailedMailPort:
+        """Simulates SmtpMailAdapter returning delivered=False without raising."""
+
+        def send_email(
+            self,
+            to_email: str,
+            subject: str,
+            body_text: str,
+            html_body: str | None = None,
+        ) -> dict[str, Any]:
+            return {
+                "delivered": False,
+                "to": to_email,
+                "subject": subject,
+                "error": "SMTP connection refused",
+            }
+
+    class _NoopMailPort:
+        def send_email(
+            self,
+            to_email: str,
+            subject: str,
+            body_text: str,
+            html_body: str | None = None,
+        ) -> dict[str, Any]:
+            return {"delivered": True, "to": to_email, "subject": subject}
+
+    # Drain any pre-existing pending events for deterministic counts
+    outbox_repo.relay_pending_events(ctx, _NoopMailPort())
+
+    synthetic_agg_id = f"dlq-delivered-false-{uuid4().hex[:10]}"
+    enqueued_id: str | None = None
+    try:
+        ev = outbox_repo.enqueue_event(
+            ctx=ctx,
+            aggregate_type="synthetic_smtp_test",
+            aggregate_id=synthetic_agg_id,
+            event_type="email.smtp_down",
+            payload={
+                "to_email": "smtp-down@example.test",
+                "subject": "SMTP Down Test",
+                "body_text": "Should retry and dead-letter when delivered=False",
+            },
+            max_attempts=3,
+        )
+        enqueued_id = ev["id"]
+        failing_adapter = _NonRaisingFailedMailPort()
+
+        # Attempt 1 -> pending, attempts == 1, last_error populated
+        r1 = outbox_repo.relay_pending_events(ctx, failing_adapter)
+        assert r1 == {"relayed_count": 0, "failed_count": 1, "dead_lettered_count": 0}
+        pending_1, _ = outbox_repo.list_events_paginated(ctx, status="pending")
+        row_1 = next(e for e in pending_1 if e["id"] == enqueued_id)
+        assert row_1["attempts"] == 1
+        assert "SMTP connection refused" in row_1["last_error"]
+
+        # Attempt 2 -> pending, attempts == 2
+        r2 = outbox_repo.relay_pending_events(ctx, failing_adapter)
+        assert r2 == {"relayed_count": 0, "failed_count": 1, "dead_lettered_count": 0}
+
+        # Attempt 3 -> transitions to dead_lettered, attempts == 3
+        r3 = outbox_repo.relay_pending_events(ctx, failing_adapter)
+        assert r3 == {"relayed_count": 0, "failed_count": 0, "dead_lettered_count": 1}
+        dlq_rows, _ = outbox_repo.list_events_paginated(ctx, status="dead_lettered")
+        row_3 = next(e for e in dlq_rows if e["id"] == enqueued_id)
+        assert row_3["status"] == "dead_lettered"
+        assert row_3["attempts"] == 3
+        assert "SMTP connection refused" in row_3["last_error"]
+        assert row_3["processed_at"] is not None
+    finally:
+        if enqueued_id:
+            with company_session(ctx) as conn:
+                conn.execute(
+                    text("DELETE FROM outbox_events WHERE id = :id"),
+                    {"id": UUID(enqueued_id)},
                 )

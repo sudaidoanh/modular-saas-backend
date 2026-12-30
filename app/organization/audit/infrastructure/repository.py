@@ -361,11 +361,13 @@ class SqlAlchemyOutboxRepository:
 
                 try:
                     if event_type.startswith("email."):
-                        mail.send_email(
+                        res = mail.send_email(
                             to_email=str(payload["to_email"]),
                             subject=str(payload["subject"]),
                             body_text=str(payload["body_text"]),
                         )
+                        if isinstance(res, dict) and res.get("delivered") is False:
+                            raise RuntimeError(str(res.get("error") or "Email delivery failed"))
                     conn.execute(
                         text(
                             "UPDATE outbox_events "

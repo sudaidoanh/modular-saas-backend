@@ -18,24 +18,31 @@ def run_outbox_relay_cycle(
     outbox_repo = SqlAlchemyOutboxRepository()
     adapter: MailPort = mail or SmtpMailAdapter()
 
-    companies_summary: dict[str, dict[str, int]] = {}
+    companies_summary: dict[str, dict[str, Any]] = {}
     totals = {"relayed_count": 0, "failed_count": 0, "dead_lettered_count": 0}
+    errors: dict[str, str] = {}
 
     for company in company_repo.list_companies():
         if str(company.get("status", "")) != "active":
             continue
         slug = str(company["slug"])
-        ctx = company_repo.get_active_company_by_slug(slug)
-        res = outbox_repo.relay_pending_events(ctx, adapter, max_batch=max_batch)
-        companies_summary[slug] = res
-        totals["relayed_count"] += res["relayed_count"]
-        totals["failed_count"] += res["failed_count"]
-        totals["dead_lettered_count"] += res["dead_lettered_count"]
+        try:
+            ctx = company_repo.get_active_company_by_slug(slug)
+            res = outbox_repo.relay_pending_events(ctx, adapter, max_batch=max_batch)
+            companies_summary[slug] = res
+            totals["relayed_count"] += res["relayed_count"]
+            totals["failed_count"] += res["failed_count"]
+            totals["dead_lettered_count"] += res["dead_lettered_count"]
+        except Exception as exc:
+            err_msg = str(exc)[:400]
+            companies_summary[slug] = {"error": err_msg}
+            errors[slug] = err_msg
 
     return {
         "companies_processed": len(companies_summary),
         "totals": totals,
         "companies": companies_summary,
+        "errors": errors,
     }
 
 
