@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0](https://github.com/sudaidoanh/modular-saas-backend/compare/v0.7.0...v0.8.0) (2026-12-30)
+
+
+### Features
+
+* add composite indexes, max-200 pagination, bilingual i18n & secure logo upload ([#13](https://github.com/sudaidoanh/modular-saas-backend/issues/13)) ([dbf7c80](https://github.com/sudaidoanh/modular-saas-backend/commit/dbf7c8096e74fe4919901dd2c0c05d1474ac81e7))
+
 ## [0.7.0](https://github.com/sudaidoanh/modular-saas-backend/compare/v0.6.0...v0.7.0) (2026-12-30)
 
 
