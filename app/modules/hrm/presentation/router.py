@@ -5,7 +5,7 @@ from datetime import date
 from typing import Any
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Query, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import Connection, text
 from sqlalchemy.exc import IntegrityError
@@ -115,6 +115,63 @@ class SqlAlchemyHrmRepository:
                 }
                 for r in rows
             ]
+
+    def list_employees_paginated(
+        self,
+        ctx: CompanyContext,
+        branch_id: str | None = None,
+        q: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        from_clause = "FROM employees e JOIN branches b ON b.id = e.branch_id "
+        where_clauses = ["1=1"]
+        params: dict[str, Any] = {}
+        if branch_id:
+            where_clauses.append("e.branch_id = :bid")
+            params["bid"] = _parse_uuid(branch_id, "branch_id")
+        clean_q = q.strip() if q else ""
+        if clean_q:
+            pattern = f"%{clean_q}%"
+            where_clauses.append(
+                "(e.full_name ILIKE :q_name OR e.email ILIKE :q_email "
+                "OR e.employee_code ILIKE :q_code OR e.department ILIKE :q_dept)"
+            )
+            params["q_name"] = pattern
+            params["q_email"] = pattern
+            params["q_code"] = pattern
+            params["q_dept"] = pattern
+
+        where_sql = "WHERE " + " AND ".join(where_clauses)
+        offset = (page - 1) * page_size
+        with company_session(ctx) as conn:
+            total_count = int(
+                conn.execute(text(f"SELECT COUNT(*) {from_clause}{where_sql}"), params).scalar_one()
+            )
+            rows = (
+                conn.execute(
+                    text(
+                        "SELECT e.id, e.branch_id, b.name AS branch_name, e.employee_code, "
+                        "e.full_name, e.email, e.department, e.job_title, "
+                        f"e.monthly_salary_cents, e.status, e.hired_at {from_clause}{where_sql} "
+                        "ORDER BY e.hired_at DESC, e.employee_code ASC "
+                        "LIMIT :limit_val OFFSET :offset_val"
+                    ),
+                    {**params, "limit_val": page_size, "offset_val": offset},
+                )
+                .mappings()
+                .all()
+            )
+            items = [
+                {
+                    **dict(r),
+                    "id": str(r["id"]),
+                    "branch_id": str(r["branch_id"]),
+                    "hired_at": r["hired_at"].isoformat(),
+                }
+                for r in rows
+            ]
+            return items, total_count
 
     def get_employee_branch_id(self, ctx: CompanyContext, employee_id: UUID) -> str:
         with company_session(ctx) as conn:
@@ -400,15 +457,27 @@ class SqlAlchemyHrmRepository:
 
 @router.get("/employees")
 def list_employees(
+    response: Response,
     branch_id: str | None = None,
+    q: str | None = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.HRM)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.HRM_READ)),
 ) -> list[dict[str, Any]]:
     effective_branch = enforce_branch_scope(principal, ctx.slug, branch_id)
     try:
-        return SqlAlchemyHrmRepository().list_employees(ctx, branch_id=effective_branch)
+        items, total_count = SqlAlchemyHrmRepository().list_employees_paginated(
+            ctx,
+            branch_id=effective_branch,
+            q=q,
+            page=page,
+            page_size=page_size,
+        )
     except DomainError as exc:
         raise_http_from_domain(exc)
+    response.headers["X-Total-Count"] = str(total_count)
+    return items
 
 
 @router.post("/employees", status_code=201)

@@ -62,6 +62,29 @@ class SqlAlchemyBlogRepository:
                 for r in rows
             ]
 
+    def get_published_post_by_slug(self, ctx: CompanyContext, slug: str) -> dict[str, Any]:
+        with company_session(ctx) as conn:
+            row = (
+                conn.execute(
+                    text(
+                        "SELECT id, slug, title, excerpt, content_md, seo_title, seo_description, "
+                        "author_name, is_published, published_at "
+                        "FROM blog_posts "
+                        "WHERE lower(slug) = lower(:slug) AND is_published = TRUE"
+                    ),
+                    {"slug": slug.strip()},
+                )
+                .mappings()
+                .first()
+            )
+            if not row:
+                raise NotFoundError(f"Blog post '{slug}' not found")
+            return {
+                **dict(row),
+                "id": str(row["id"]),
+                "published_at": row["published_at"].isoformat(),
+            }
+
     def create_post(self, ctx: CompanyContext, data: dict[str, Any]) -> dict[str, Any]:
         pid = uuid4()
         try:
@@ -185,6 +208,33 @@ def list_public_blog(
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.BLOG)),
 ) -> list[dict[str, Any]]:
     return SqlAlchemyBlogRepository().list_posts(ctx, published_only=True)
+
+
+@router.get("/api/public/blog/{slug}")
+def get_public_blog_post(
+    slug: str,
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.BLOG)),
+) -> dict[str, Any]:
+    from app.organization.workspace.presentation.router import SqlAlchemyWorkspaceRepository
+
+    try:
+        post = SqlAlchemyBlogRepository().get_published_post_by_slug(ctx, slug)
+        ui_config = SqlAlchemyWorkspaceRepository().get_ui_config(ctx)
+    except DomainError as exc:
+        raise_http_from_domain(exc)
+    return {
+        "company": {
+            "id": str(ctx.company_id),
+            "slug": ctx.slug,
+            "name": ctx.name,
+            "industry": ctx.industry,
+            "schema_name": ctx.schema_name,
+            "plan_code": ctx.plan_code,
+            "enabled_modules": sorted(m.value for m in ctx.enabled_modules),
+        },
+        "ui_config": ui_config,
+        "post": post,
+    }
 
 
 @router.get("/api/admin/blog")

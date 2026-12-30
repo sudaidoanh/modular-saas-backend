@@ -17,7 +17,7 @@ from app.shared_kernel.domain.constants import (
     ModuleKey,
     Permission,
 )
-from app.shared_kernel.domain.exceptions import NotFoundError
+from app.shared_kernel.domain.exceptions import DomainError, NotFoundError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.cloud.factory import CloudServices
 from app.shared_kernel.infrastructure.db.session import company_session
@@ -26,6 +26,7 @@ from app.shared_kernel.presentation.dependencies import (
     get_company_context,
     require_company_permission,
 )
+from app.shared_kernel.presentation.exception_handlers import raise_http_from_domain
 
 router = APIRouter(tags=["workspace"])
 
@@ -75,6 +76,52 @@ class SqlAlchemyWorkspaceRepository:
                 "dashboard_panels": row["dashboard_panels_json"],
                 "updated_at": row["updated_at"].isoformat(),
             }
+
+    def get_ui_config(self, ctx: CompanyContext) -> dict[str, Any]:
+        return self.get_config(ctx)
+
+    def get_sitemap_data(self, ctx: CompanyContext) -> dict[str, Any]:
+        ui = self.get_ui_config(ctx)
+        product_skus: list[dict[str, Any]] = []
+        blog_slugs: list[dict[str, Any]] = []
+        with company_session(ctx) as conn:
+            if ctx.has_module(ModuleKey.COMMERCE):
+                prod_rows = (
+                    conn.execute(
+                        text(
+                            "SELECT sku, created_at FROM products "
+                            "WHERE is_active = TRUE ORDER BY created_at DESC"
+                        )
+                    )
+                    .mappings()
+                    .all()
+                )
+                product_skus = [
+                    {"sku": str(r["sku"]), "created_at": r["created_at"].isoformat()}
+                    for r in prod_rows
+                ]
+            if ctx.has_module(ModuleKey.BLOG):
+                blog_rows = (
+                    conn.execute(
+                        text(
+                            "SELECT slug, published_at FROM blog_posts "
+                            "WHERE is_published = TRUE ORDER BY published_at DESC"
+                        )
+                    )
+                    .mappings()
+                    .all()
+                )
+                blog_slugs = [
+                    {"slug": str(r["slug"]), "published_at": r["published_at"].isoformat()}
+                    for r in blog_rows
+                ]
+        return {
+            "company_slug": ctx.slug,
+            "brand_name": ui["brand_name"],
+            "updated_at": ui["updated_at"],
+            "product_skus": product_skus,
+            "blog_slugs": blog_slugs,
+        }
 
     def update_config(self, ctx: CompanyContext, payload: dict[str, Any]) -> dict[str, Any]:
         with company_session(ctx) as conn:
@@ -146,6 +193,16 @@ def public_company_portal(
             else []
         ),
     }
+
+
+@router.get("/api/public/sitemap-data")
+def get_public_sitemap_data(
+    ctx: CompanyContext = Depends(get_company_context),
+) -> dict[str, Any]:
+    try:
+        return SqlAlchemyWorkspaceRepository().get_sitemap_data(ctx)
+    except DomainError as exc:
+        raise_http_from_domain(exc)
 
 
 @router.get("/api/admin/layout")
