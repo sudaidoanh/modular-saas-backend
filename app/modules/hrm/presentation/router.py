@@ -11,6 +11,7 @@ from sqlalchemy import Connection, text
 from sqlalchemy.exc import IntegrityError
 
 from app.modules.accounting.infrastructure.repository import SqlAlchemyAccountingRepository
+from app.organization.audit.infrastructure.repository import SqlAlchemyAuditRepository
 from app.organization.branches.presentation.router import SqlAlchemyBranchRepository
 from app.shared_kernel.domain.constants import ModuleKey, Permission
 from app.shared_kernel.domain.exceptions import (
@@ -342,6 +343,7 @@ class SqlAlchemyHrmRepository:
         pay_month: str,
         branch_id: str | None,
         run_by_email: str,
+        actor_role: str = "",
     ) -> dict[str, Any]:
         if not PAY_MONTH_RE.match(pay_month):
             raise ValidationError(f"Invalid pay_month '{pay_month}': expected YYYY-MM")
@@ -434,6 +436,24 @@ class SqlAlchemyHrmRepository:
                     )
                     .mappings()
                     .one()
+                )
+                SqlAlchemyAuditRepository().record_event(
+                    ctx=ctx,
+                    actor_email=run_by_email,
+                    actor_role=actor_role,
+                    action="hrm.payroll_run",
+                    resource_type="payroll_run",
+                    resource_id=str(run_id),
+                    metadata={
+                        "pay_month": pay_month,
+                        "branch_name": branch_name,
+                        "employee_count": cnt,
+                        "total_salary_cents": total,
+                        "journal_entry_id": str(journal_entry_id),
+                        "entry_number": entry_number,
+                    },
+                    branch_id=bid,
+                    conn=conn,
                 )
         except IntegrityError as exc:
             raise ConflictError(
@@ -555,12 +575,14 @@ def run_monthly_payroll(
     principal: AuthPrincipal = Depends(require_company_permission(Permission.HRM_WRITE)),
 ) -> dict[str, Any]:
     effective_branch = enforce_branch_scope(principal, ctx.slug, body.branch_id)
+    role = principal.role_for_company(ctx.slug)
     try:
         return SqlAlchemyHrmRepository().run_monthly_payroll(
             ctx,
             pay_month=body.pay_month,
             branch_id=effective_branch,
             run_by_email=principal.email,
+            actor_role=role.value if role else "",
         )
     except DomainError as exc:
         raise_http_from_domain(exc)

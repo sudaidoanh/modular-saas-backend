@@ -8,6 +8,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
+from app.organization.audit.infrastructure.repository import (
+    SqlAlchemyAuditRepository,
+    SqlAlchemyOutboxRepository,
+)
 from app.shared_kernel.domain.constants import Permission, Role
 from app.shared_kernel.domain.exceptions import (
     AuthenticationError,
@@ -18,7 +22,6 @@ from app.shared_kernel.domain.exceptions import (
 )
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext, MembershipClaim
 from app.shared_kernel.infrastructure.db.session import company_session, control_session
-from app.shared_kernel.infrastructure.mail.smtp_mail import SmtpMailAdapter
 from app.shared_kernel.infrastructure.security.jwt_service import (
     create_access_token,
     hash_password,
@@ -27,7 +30,6 @@ from app.shared_kernel.infrastructure.security.jwt_service import (
 from app.shared_kernel.presentation.dependencies import (
     get_company_context,
     get_current_principal,
-    get_mail_adapter,
     require_company_permission,
 )
 from app.shared_kernel.presentation.exception_handlers import raise_http_from_domain
@@ -477,8 +479,7 @@ def list_team(
 def invite_team_member(
     body: TeamInviteRequest,
     ctx: CompanyContext = Depends(get_company_context),
-    _principal: AuthPrincipal = Depends(require_company_permission(Permission.TEAM_MANAGE)),
-    mail: SmtpMailAdapter = Depends(get_mail_adapter),
+    principal: AuthPrincipal = Depends(require_company_permission(Permission.TEAM_MANAGE)),
 ) -> dict[str, Any]:
     try:
         member = SqlAlchemyIdentityRepository().invite_member(
@@ -493,14 +494,42 @@ def invite_team_member(
         raise_http_from_domain(exc)
 
     scope_text = f" for branch {member['branch_name']}" if member["branch_name"] else ""
-    mail.send_email(
-        to_email=str(member["email"]),
-        subject=f"Welcome to {ctx.name}",
-        body_text=(
-            f"Hello {member['full_name']},\n\n"
-            f"You have been added to {ctx.name} ({ctx.slug}) as {member['role']}{scope_text}."
-        ),
+    subject = f"Welcome to {ctx.name}"
+    body_text = (
+        f"Hello {member['full_name']},\n\n"
+        f"You have been added to {ctx.name} ({ctx.slug}) as {member['role']}{scope_text}."
     )
+    role = principal.role_for_company(ctx.slug)
+    member_branch_uuid = UUID(str(member["branch_id"])) if member["branch_id"] else None
+    with company_session(ctx) as conn:
+        SqlAlchemyAuditRepository().record_event(
+            ctx=ctx,
+            actor_email=principal.email,
+            actor_role=role.value if role else "",
+            action="team.invite",
+            resource_type="team_member",
+            resource_id=str(member["user_id"]),
+            metadata={
+                "email": str(member["email"]),
+                "role": str(member["role"]),
+                "branch_id": member["branch_id"],
+            },
+            branch_id=member_branch_uuid,
+            conn=conn,
+        )
+        SqlAlchemyOutboxRepository().enqueue_event(
+            ctx=ctx,
+            aggregate_type="team_member",
+            aggregate_id=str(member["user_id"]),
+            event_type="email.team_invite",
+            payload={
+                "to_email": str(member["email"]),
+                "subject": subject,
+                "body_text": body_text,
+            },
+            conn=conn,
+        )
+
     return member
 
 
@@ -512,7 +541,7 @@ def update_team_member(
     principal: AuthPrincipal = Depends(require_company_permission(Permission.TEAM_MANAGE)),
 ) -> dict[str, Any]:
     try:
-        return SqlAlchemyIdentityRepository().update_member(
+        member = SqlAlchemyIdentityRepository().update_member(
             ctx,
             principal.user_id,
             user_id,
@@ -522,6 +551,24 @@ def update_team_member(
         )
     except DomainError as exc:
         raise_http_from_domain(exc)
+    role = principal.role_for_company(ctx.slug)
+    member_branch_uuid = UUID(str(member["branch_id"])) if member["branch_id"] else None
+    SqlAlchemyAuditRepository().record_event(
+        ctx=ctx,
+        actor_email=principal.email,
+        actor_role=role.value if role else "",
+        action="team.update",
+        resource_type="team_member",
+        resource_id=str(user_id),
+        metadata={
+            "email": str(member["email"]),
+            "role": str(member["role"]),
+            "branch_id": member["branch_id"],
+            "clear_branch_scope": body.clear_branch_scope,
+        },
+        branch_id=member_branch_uuid,
+    )
+    return member
 
 
 @router.delete("/api/admin/team/{user_id}", status_code=204)
@@ -534,3 +581,14 @@ def remove_team_member(
         SqlAlchemyIdentityRepository().remove_member(ctx, principal.user_id, user_id)
     except DomainError as exc:
         raise_http_from_domain(exc)
+    role = principal.role_for_company(ctx.slug)
+    SqlAlchemyAuditRepository().record_event(
+        ctx=ctx,
+        actor_email=principal.email,
+        actor_role=role.value if role else "",
+        action="team.revoke",
+        resource_type="team_member",
+        resource_id=str(user_id),
+        metadata={"target_user_id": str(user_id)},
+        branch_id=None,
+    )

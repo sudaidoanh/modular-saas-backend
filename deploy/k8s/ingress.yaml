@@ -1,0 +1,39 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: msb-api-ingress
+  namespace: modular-saas
+  labels:
+    app.kubernetes.io/name: modular-saas-backend
+    app.kubernetes.io/component: ingress
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - api.saas.example.com
+        - "*.saas.example.com"
+      secretName: msb-api-tls
+  rules:
+    - host: api.saas.example.com
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: msb-api
+                port:
+                  number: 8000
+    - host: "*.saas.example.com"
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: msb-api
+                port:
+                  number: 8000

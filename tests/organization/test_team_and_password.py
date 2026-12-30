@@ -7,7 +7,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text
 
 from app.main import app
-from app.shared_kernel.infrastructure.db.session import control_session
+from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
+from app.shared_kernel.infrastructure.db.session import company_session, control_session
 from app.shared_kernel.presentation.dependencies import get_mail_adapter
 from tests.conftest import login_as
 
@@ -311,6 +312,7 @@ def test_team_welcome_email_branch_reassignment_and_edge_validations(client: Tes
     branch_a, branch_b = branches[0], branches[1]
 
     unique_email = f"team-mail-{uuid4().hex[:10]}@kuro.dev"
+    created_user_id: str | None = None
     app.dependency_overrides[get_mail_adapter] = _SpyMailAdapter
     try:
         invited = client.post(
@@ -326,11 +328,17 @@ def test_team_welcome_email_branch_reassignment_and_edge_validations(client: Tes
         )
         assert invited.status_code == 201, invited.text
         user_id = invited.json()["user_id"]
+        created_user_id = user_id
 
-        # Welcome email dispatched
-        assert len(sent_emails) == 1
-        assert sent_emails[0]["to_email"] == unique_email
-        assert "Kuro Retail Group" in sent_emails[0]["subject"]
+        # No duplicate synchronous SMTP send during HTTP invite request; queued via outbox
+        assert len(sent_emails) == 0
+
+        # Relay outbox delivers the single queued welcome email
+        relay_resp = client.post("/api/admin/audit/outbox/relay", headers=owner_headers)
+        assert relay_resp.status_code == 200, relay_resp.text
+        matching = [e for e in sent_emails if e["to_email"] == unique_email]
+        assert len(matching) == 1
+        assert "Kuro Retail Group" in matching[0]["subject"]
 
         # Reassign to branch_b -> 200 with updated branch_name
         reassigned = client.patch(
@@ -369,6 +377,17 @@ def test_team_welcome_email_branch_reassignment_and_edge_validations(client: Tes
         )
     finally:
         app.dependency_overrides.pop(get_mail_adapter, None)
+        if created_user_id:
+            ctx = SqlAlchemyCompanyRepository().get_active_company_by_slug("kuro-group")
+            with company_session(ctx) as conn:
+                conn.execute(
+                    text("DELETE FROM outbox_events WHERE aggregate_id = :uid"),
+                    {"uid": created_user_id},
+                )
+                conn.execute(
+                    text("DELETE FROM audit_logs WHERE resource_id = :uid"),
+                    {"uid": created_user_id},
+                )
         _cleanup_user_by_email(unique_email)
 
 

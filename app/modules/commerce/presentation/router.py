@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -11,6 +10,10 @@ from sqlalchemy import Connection, text
 from sqlalchemy.exc import IntegrityError
 
 from app.modules.accounting.infrastructure.repository import SqlAlchemyAccountingRepository
+from app.organization.audit.infrastructure.repository import (
+    SqlAlchemyAuditRepository,
+    SqlAlchemyOutboxRepository,
+)
 from app.organization.branches.presentation.router import SqlAlchemyBranchRepository
 from app.platform.billing.infrastructure.repository import (
     SqlAlchemyBillingRepository,
@@ -29,20 +32,16 @@ from app.shared_kernel.domain.exceptions import (
     NotFoundError,
     ValidationError,
 )
-from app.shared_kernel.domain.ports import MailPort
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.db.session import company_session
-from app.shared_kernel.infrastructure.mail.smtp_mail import SmtpMailAdapter
 from app.shared_kernel.presentation.dependencies import (
     enforce_branch_scope,
-    get_mail_adapter,
     require_company_permission,
     require_module_enabled,
 )
 from app.shared_kernel.presentation.exception_handlers import raise_http_from_domain
 
 router = APIRouter(tags=["commerce"])
-logger = logging.getLogger(__name__)
 
 
 def _parse_uuid(value: str, field_name: str) -> UUID:
@@ -929,7 +928,7 @@ class SqlAlchemyCommerceRepository:
         reason: str,
         restock_items: bool,
         refunded_by_email: str,
-        mail: MailPort | None = None,
+        actor_role: str = "",
     ) -> dict[str, Any]:
         if amount_cents <= 0:
             raise ValidationError("Refund amount must be greater than zero")
@@ -1088,6 +1087,51 @@ class SqlAlchemyCommerceRepository:
                 conn=conn,
             )
 
+            email_subject = f"[{ctx.name}] Refund Processed for Order {order_number}"
+            email_body = (
+                f"A refund of ${amount_cents / 100:.2f} {currency} has been processed for "
+                f"order {order_number} ({branch_name}).\n"
+                f"Payment status: {new_pst}\n"
+                f"Total refunded: ${new_refunded / 100:.2f} / "
+                f"${total_cents / 100:.2f} {currency}\n"
+                f"Reason: {clean_reason}\n"
+            )
+
+            SqlAlchemyAuditRepository().record_event(
+                ctx=ctx,
+                actor_email=refunded_by_email,
+                actor_role=actor_role,
+                action="order.refund",
+                resource_type="order",
+                resource_id=str(order_id),
+                metadata={
+                    "refund_id": str(refund_id),
+                    "order_number": order_number,
+                    "amount_cents": amount_cents,
+                    "commission_reversal_cents": comm_reversal,
+                    "restock_items": actual_restock,
+                    "payment_status": new_pst,
+                    "reason": clean_reason,
+                },
+                branch_id=order_branch_uuid,
+                conn=conn,
+            )
+            SqlAlchemyOutboxRepository().enqueue_event(
+                ctx=ctx,
+                aggregate_type="order",
+                aggregate_id=str(order_id),
+                event_type="email.order_refund",
+                payload={
+                    "to_email": customer_email,
+                    "subject": email_subject,
+                    "body_text": email_body,
+                    "order_id": str(order_id),
+                    "order_number": order_number,
+                    "refund_id": str(refund_id),
+                },
+                conn=conn,
+            )
+
             refund_dict = {
                 "id": str(refund_row["id"]),
                 "order_id": str(refund_row["order_id"]),
@@ -1110,27 +1154,6 @@ class SqlAlchemyCommerceRepository:
             gross_amount_cents=amount_cents,
             billing_month=period_month,
         )
-
-        mail_adapter = mail or SmtpMailAdapter()
-        try:
-            mail_adapter.send_email(
-                to_email=customer_email,
-                subject=f"[{ctx.name}] Refund Processed for Order {order_number}",
-                body_text=(
-                    f"A refund of ${amount_cents / 100:.2f} {currency} has been processed for "
-                    f"order {order_number} ({branch_name}).\n"
-                    f"Payment status: {new_pst}\n"
-                    f"Total refunded: ${new_refunded / 100:.2f} / "
-                    f"${total_cents / 100:.2f} {currency}\n"
-                    f"Reason: {clean_reason}\n"
-                ),
-            )
-        except Exception:
-            logger.warning(
-                "Failed to send refund notification email for order %s",
-                order_number,
-                exc_info=True,
-            )
 
         return {
             "refund": refund_dict,
@@ -1372,7 +1395,6 @@ def refund_order(
     body: OrderRefundRequest,
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ORDERS_MANAGE)),
-    mail: SmtpMailAdapter = Depends(get_mail_adapter),
 ) -> dict[str, Any]:
     repo = SqlAlchemyCommerceRepository()
     try:
@@ -1380,6 +1402,7 @@ def refund_order(
     except DomainError as exc:
         raise_http_from_domain(exc)
     enforce_branch_scope(principal, ctx.slug, order_branch_id)
+    role = principal.role_for_company(ctx.slug)
     try:
         return repo.refund_order(
             ctx=ctx,
@@ -1388,7 +1411,7 @@ def refund_order(
             reason=body.reason,
             restock_items=body.restock_items,
             refunded_by_email=principal.email,
-            mail=mail,
+            actor_role=role.value if role else "",
         )
     except DomainError as exc:
         raise_http_from_domain(exc)

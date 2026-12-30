@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import Connection, text
 from sqlalchemy.exc import IntegrityError
 
+from app.organization.audit.infrastructure.repository import SqlAlchemyAuditRepository
 from app.shared_kernel.domain.constants import ModuleKey, Permission
 from app.shared_kernel.domain.exceptions import (
     ConflictError,
@@ -430,7 +431,11 @@ class SqlAlchemyAccountingRepository:
             ]
 
     def create_period_lock(
-        self, ctx: CompanyContext, period_month: str, locked_by_email: str
+        self,
+        ctx: CompanyContext,
+        period_month: str,
+        locked_by_email: str,
+        actor_role: str = "",
     ) -> dict[str, Any]:
         if not PERIOD_MONTH_RE.match(period_month):
             raise ValidationError(f"Invalid period_month '{period_month}': expected YYYY-MM")
@@ -454,6 +459,20 @@ class SqlAlchemyAccountingRepository:
                     .mappings()
                     .one()
                 )
+                SqlAlchemyAuditRepository().record_event(
+                    ctx=ctx,
+                    actor_email=locked_by_email,
+                    actor_role=actor_role,
+                    action="accounting.period_lock",
+                    resource_type="accounting_period_lock",
+                    resource_id=period_month,
+                    metadata={
+                        "lock_id": str(row["id"]),
+                        "period_month": period_month,
+                    },
+                    branch_id=None,
+                    conn=conn,
+                )
         except IntegrityError as exc:
             raise ConflictError(f"Accounting period '{period_month}' is already locked") from exc
         return {
@@ -463,7 +482,13 @@ class SqlAlchemyAccountingRepository:
             "locked_at": row["locked_at"].isoformat(),
         }
 
-    def delete_period_lock(self, ctx: CompanyContext, period_month: str) -> None:
+    def delete_period_lock(
+        self,
+        ctx: CompanyContext,
+        period_month: str,
+        actor_email: str = "system",
+        actor_role: str = "",
+    ) -> None:
         if not PERIOD_MONTH_RE.match(period_month):
             raise ValidationError(f"Invalid period_month '{period_month}': expected YYYY-MM")
         with company_session(ctx) as conn:
@@ -473,6 +498,20 @@ class SqlAlchemyAccountingRepository:
             ).first()
             if not deleted:
                 raise NotFoundError(f"Accounting period lock '{period_month}' not found")
+            SqlAlchemyAuditRepository().record_event(
+                ctx=ctx,
+                actor_email=actor_email,
+                actor_role=actor_role,
+                action="accounting.period_unlock",
+                resource_type="accounting_period_lock",
+                resource_id=period_month,
+                metadata={
+                    "lock_id": str(deleted[0]),
+                    "period_month": period_month,
+                },
+                branch_id=None,
+                conn=conn,
+            )
 
     def get_ledger_and_trial_balance(
         self,
@@ -560,9 +599,13 @@ def create_period_lock(
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ACCOUNTING)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ACCOUNTING_WRITE)),
 ) -> dict[str, Any]:
+    role = principal.role_for_company(ctx.slug)
     try:
         return SqlAlchemyAccountingRepository().create_period_lock(
-            ctx, period_month=body.period_month, locked_by_email=principal.email
+            ctx,
+            period_month=body.period_month,
+            locked_by_email=principal.email,
+            actor_role=role.value if role else "",
         )
     except DomainError as exc:
         raise_http_from_domain(exc)
@@ -572,9 +615,15 @@ def create_period_lock(
 def delete_period_lock(
     period_month: str,
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ACCOUNTING)),
-    _principal: AuthPrincipal = Depends(require_company_permission(Permission.ACCOUNTING_WRITE)),
+    principal: AuthPrincipal = Depends(require_company_permission(Permission.ACCOUNTING_WRITE)),
 ) -> None:
+    role = principal.role_for_company(ctx.slug)
     try:
-        SqlAlchemyAccountingRepository().delete_period_lock(ctx, period_month=period_month)
+        SqlAlchemyAccountingRepository().delete_period_lock(
+            ctx,
+            period_month=period_month,
+            actor_email=principal.email,
+            actor_role=role.value if role else "",
+        )
     except DomainError as exc:
         raise_http_from_domain(exc)

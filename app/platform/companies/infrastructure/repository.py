@@ -11,6 +11,7 @@ from app.shared_kernel.domain.constants import ModuleKey, PlanCode
 from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError, ValidationError
 from app.shared_kernel.domain.value_objects import CompanyContext, schema_name_for_company
 from app.shared_kernel.infrastructure.db.company_ddl import provision_company_schema
+from app.shared_kernel.infrastructure.db.migrations import record_company_migrations
 from app.shared_kernel.infrastructure.db.session import admin_transaction, control_session
 
 
@@ -129,6 +130,7 @@ class SqlAlchemyCompanyRepository:
                 },
             )
             provision_company_schema(conn, schema_name)
+            record_company_migrations(conn, schema_name)
 
         return CompanyContext(
             company_id=company_id,
