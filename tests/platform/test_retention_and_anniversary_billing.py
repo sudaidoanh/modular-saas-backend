@@ -18,10 +18,12 @@ from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRe
 from app.shared_kernel.domain.constants import DB_OWNER_ROLE, Role
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.company_ddl import drop_company_schema
+from app.shared_kernel.infrastructure.db.migrations import get_migration_status
 from app.shared_kernel.infrastructure.db.session import (
     admin_transaction,
     company_session,
     control_session,
+    owner_advisory_lock,
     owner_transaction,
 )
 from app.shared_kernel.infrastructure.security.jwt_service import hash_password
@@ -404,6 +406,9 @@ def test_plan_cancel_warning_restore_and_full_schema_purge(client: TestClient) -
                 {"cid": ctx.company_id},
             ).scalar_one()
         assert str(comp_status) == "purged"
+        # Purged companies are excluded from list_companies() and get_migration_status()
+        assert all(c["slug"] != ctx.slug for c in SqlAlchemyCompanyRepository().list_companies())
+        assert all(s["company_slug"] != ctx.slug for s in get_migration_status()["schemas"])
 
 
 def test_retention_warning_retries_when_mail_delivery_fails_or_omitted(
@@ -498,3 +503,195 @@ def test_retention_warning_retries_when_mail_delivery_fails_or_omitted(
             for w in res_exp["warnings_sent"]
         )
         assert any(c["company_slug"] == ctx.slug for c in res_exp["companies_purged"])
+
+
+def test_paying_anniversary_invoice_settles_full_total_due_cents_and_renders_itemized_html(
+    client: TestClient,
+) -> None:
+    assert client.get("/api/health/live").status_code == 200
+    # Non-commerce Starter ($29.00 plan, $0 commission, total_due_cents=2900)
+    with _ephemeral_company(plan_code="starter") as (ctx, owner_email, password):
+        token = login_as(client, owner_email, password)
+        headers = {"Authorization": f"Bearer {token}", "X-Company-Slug": ctx.slug}
+
+        period_start = datetime(2026, 2, 10, 9, 0, tzinfo=UTC)
+        period_end = datetime(2026, 3, 10, 9, 0, tzinfo=UTC)
+        with control_session() as conn:
+            conn.execute(
+                text(
+                    "UPDATE public.company_subscriptions "
+                    "SET registered_at = :reg, billing_anchor_day = 10, next_billing_at = :nxt "
+                    "WHERE company_id = :cid"
+                ),
+                {"reg": period_start, "nxt": period_end, "cid": ctx.company_id},
+            )
+
+        invoices = run_anniversary_billing_cycle(as_of=period_end + timedelta(minutes=1))
+        inv = next((i for i in invoices if i["company_id"] == str(ctx.company_id)), None)
+        assert inv is not None
+        assert inv["invoice_number"].startswith("INV-ANV-")
+        assert inv["plan_fee_cents"] == 2900
+        assert inv["modules_fee_cents"] == 0
+        assert inv["commission_due_cents"] == 0
+        assert inv["total_due_cents"] == 2900
+
+        # Printable HTML renders itemized Plan Fee + Module Add-On lines from module_breakdown
+        printable = client.get(
+            f"/api/admin/billing/invoices/{inv['id']}/printable",
+            headers=headers,
+        )
+        assert printable.status_code == 200, printable.text
+        assert "Base Plan Subscription Fee" in printable.text
+        assert "Blog &amp; Editorial CMS" in printable.text
+        assert "$29.00" in printable.text
+
+        # Owner pays anniversary invoice -> settles full 2900 cents in payment_ledger (NOT 0!)
+        pay_resp = client.post(
+            f"/api/admin/billing/invoices/{inv['id']}/pay",
+            headers=headers,
+        )
+        assert pay_resp.status_code == 200, pay_resp.text
+        pay_body = pay_resp.json()
+        assert pay_body["status"] == "processed"
+        assert pay_body["invoice"]["status"] == "paid"
+
+        with company_session(ctx) as conn:
+            ledger_amount = conn.execute(
+                text("SELECT amount_cents FROM payment_ledger WHERE reference_id = :rid"),
+                {"rid": inv["id"]},
+            ).scalar_one()
+        assert int(ledger_amount) == 2900
+
+        # Advisory lock contention prevents overlapping billing/retention workers from racing
+        with owner_advisory_lock("msb_anniversary_billing") as acquired_bill:
+            assert acquired_bill is True
+            assert run_anniversary_billing_cycle(as_of=period_end + timedelta(days=40)) == []
+
+        with owner_advisory_lock("msb_retention_sweep") as acquired_ret:
+            assert acquired_ret is True
+            skipped = run_retention_sweep_cycle(as_of=period_end + timedelta(days=40))
+            assert skipped.get("skipped_locked") is True
+            assert skipped["warnings_sent_count"] == 0
+
+
+def test_subscribe_module_rejected_while_workspace_plan_pending_deletion(
+    client: TestClient,
+) -> None:
+    assert client.get("/api/health/live").status_code == 200
+    with _ephemeral_company(plan_code="starter") as (ctx, owner_email, password):
+        token = login_as(client, owner_email, password)
+        headers = {"Authorization": f"Bearer {token}", "X-Company-Slug": ctx.slug}
+
+        cancel_plan = client.post("/api/admin/billing/plan/cancel", headers=headers)
+        assert cancel_plan.status_code == 200, cancel_plan.text
+
+        blocked_sub = client.post("/api/admin/billing/modules/hrm/subscribe", headers=headers)
+        assert blocked_sub.status_code == 409, blocked_sub.text
+        assert "pending deletion" in blocked_sub.text.lower()
+
+        restore_plan = client.post("/api/admin/billing/plan/restore", headers=headers)
+        assert restore_plan.status_code == 200, restore_plan.text
+
+        allowed_sub = client.post("/api/admin/billing/modules/hrm/subscribe", headers=headers)
+        assert allowed_sub.status_code == 200, allowed_sub.text
+
+
+def test_anniversary_and_legacy_close_month_coexist_and_webhook_refund_delta_netting(
+    client: TestClient,
+) -> None:
+    assert client.get("/api/health/live").status_code == 200
+    with _ephemeral_company(plan_code="growth") as (ctx, owner_email, password):
+        token = login_as(client, owner_email, password)
+        headers = {"Authorization": f"Bearer {token}", "X-Company-Slug": ctx.slug}
+
+        assert (
+            client.post(
+                "/api/admin/billing/modules/commerce/subscribe", headers=headers
+            ).status_code
+            == 200
+        )
+        refreshed_ctx = SqlAlchemyCompanyRepository().get_active_company_by_slug(ctx.slug)
+
+        period_start = datetime(2026, 4, 15, 8, 0, tzinfo=UTC)
+        period_end = datetime(2026, 5, 15, 8, 0, tzinfo=UTC)
+        order_time = datetime(2026, 5, 1, 12, 0, tzinfo=UTC)
+        webhook_refund_time = datetime(2026, 5, 10, 12, 0, tzinfo=UTC)
+
+        with control_session() as conn:
+            conn.execute(
+                text(
+                    "UPDATE public.company_subscriptions "
+                    "SET registered_at = :reg, billing_anchor_day = 15, next_billing_at = :nxt "
+                    "WHERE company_id = :cid"
+                ),
+                {"reg": period_start, "nxt": period_end, "cid": ctx.company_id},
+            )
+
+        # Order ($500) with $100 manual partial refund in order_refunds + $400 subsequent webhook
+        # refund reflected in orders.refunded_cents (total refunded = $500, net = $0)
+        with company_session(refreshed_ctx) as conn:
+            branch_id = conn.execute(
+                text("SELECT id FROM branches ORDER BY is_headquarters DESC LIMIT 1")
+            ).scalar_one()
+            oid = uuid4()
+            conn.execute(
+                text(
+                    "INSERT INTO orders (id, company_id, branch_id, order_number, "
+                    "customer_email, customer_name, status, payment_status, total_cents, "
+                    "commission_cents, refunded_cents, created_at, updated_at) "
+                    "VALUES (:id, :cid, :bid, :num, 'buyer@test.dev', 'Buyer', "
+                    "'refunded', 'refunded', 50000, 500, 50000, :cts, :uts)"
+                ),
+                {
+                    "id": oid,
+                    "cid": ctx.company_id,
+                    "bid": branch_id,
+                    "num": f"ORD-MIX-{uuid4().hex[:6]}",
+                    "cts": order_time,
+                    "uts": webhook_refund_time,
+                },
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO order_refunds (id, company_id, order_id, branch_id, "
+                    "amount_cents, commission_reversal_cents, reason, created_at) "
+                    "VALUES (:id, :cid, :oid, :bid, 10000, 100, 'Partial manual refund', :ts)"
+                ),
+                {
+                    "id": uuid4(),
+                    "cid": ctx.company_id,
+                    "oid": oid,
+                    "bid": branch_id,
+                    "ts": order_time + timedelta(hours=2),
+                },
+            )
+
+        invoices = run_anniversary_billing_cycle(as_of=period_end + timedelta(minutes=1))
+        anv_inv = next((i for i in invoices if i["company_id"] == str(ctx.company_id)), None)
+        assert anv_inv is not None
+        assert anv_inv["invoice_number"].startswith("INV-ANV-")
+        assert anv_inv["invoice_type"] == "anniversary"
+        assert anv_inv["billing_month"] == "2026-05"
+        assert anv_inv["gross_sales_cents"] == 50000
+        assert anv_inv["refunds_cents"] == 50000  # 10000 manual + 40000 webhook delta, no double
+        assert anv_inv["net_sales_cents"] == 0
+        assert anv_inv["commission_due_cents"] == 0
+
+        # Legacy close-month for the exact same YYYY-MM ("2026-05") MUST coexist without collision!
+        legacy_resp = client.post(
+            "/api/admin/billing/close-month",
+            headers=headers,
+            json={"billing_month": "2026-05"},
+        )
+        assert legacy_resp.status_code == 200, legacy_resp.text
+        legacy_inv = legacy_resp.json()
+        assert legacy_inv["id"] != anv_inv["id"]
+        assert legacy_inv["invoice_number"].startswith("INV-1PCT-")
+        assert legacy_inv["invoice_type"] == "commission"
+        assert legacy_inv["billing_month"] == "2026-05"
+
+        # Both invoices appear together in company billing overview
+        bill = client.get("/api/admin/billing", headers=headers).json()
+        may_invoices = [i for i in bill["invoices"] if i["billing_month"] == "2026-05"]
+        assert len(may_invoices) == 2
+        assert {i["invoice_type"] for i in may_invoices} == {"anniversary", "commission"}

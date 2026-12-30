@@ -368,7 +368,8 @@ def get_migration_status() -> dict[str, Any]:
         companies = (
             conn.execute(
                 text(
-                    "SELECT slug, schema_name, status FROM public.companies ORDER BY created_at ASC"
+                    "SELECT slug, schema_name, status FROM public.companies "
+                    "WHERE status <> 'purged' ORDER BY created_at ASC"
                 )
             )
             .mappings()

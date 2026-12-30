@@ -110,6 +110,7 @@ CREATE TABLE IF NOT EXISTS public.monthly_commission_invoices (
     invoice_number VARCHAR(48) NOT NULL UNIQUE,
     company_id UUID NOT NULL REFERENCES public.companies(id) ON DELETE CASCADE,
     billing_month VARCHAR(7) NOT NULL,
+    invoice_type VARCHAR(24) NOT NULL DEFAULT 'commission',
     due_date DATE NOT NULL,
     gross_sales_cents BIGINT NOT NULL DEFAULT 0,
     refunds_cents BIGINT NOT NULL DEFAULT 0,
@@ -128,9 +129,12 @@ CREATE TABLE IF NOT EXISTS public.monthly_commission_invoices (
     payment_idempotency_key VARCHAR(128),
     paid_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE (company_id, billing_month)
+    CONSTRAINT monthly_commission_invoices_company_month_type_key
+        UNIQUE (company_id, billing_month, invoice_type)
 );
 
+ALTER TABLE public.monthly_commission_invoices
+    ADD COLUMN IF NOT EXISTS invoice_type VARCHAR(24) NOT NULL DEFAULT 'commission';
 ALTER TABLE public.monthly_commission_invoices
     ADD COLUMN IF NOT EXISTS plan_fee_cents BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE public.monthly_commission_invoices
@@ -145,6 +149,34 @@ ALTER TABLE public.monthly_commission_invoices
     ADD COLUMN IF NOT EXISTS module_breakdown_json JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE public.monthly_commission_invoices
     ADD COLUMN IF NOT EXISTS calculated_by_role VARCHAR(40) NOT NULL DEFAULT 'app_runtime';
+
+UPDATE public.monthly_commission_invoices
+SET invoice_type = 'anniversary'
+WHERE (invoice_number LIKE 'INV-ANN-%' OR invoice_number LIKE 'INV-ANV-%')
+  AND invoice_type = 'commission';
+
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM pg_constraint
+        WHERE conname = 'monthly_commission_invoices_company_id_billing_month_key'
+          AND conrelid = 'public.monthly_commission_invoices'::regclass
+    ) THEN
+        ALTER TABLE public.monthly_commission_invoices
+            DROP CONSTRAINT monthly_commission_invoices_company_id_billing_month_key;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint
+        WHERE conname = 'monthly_commission_invoices_company_month_type_key'
+          AND conrelid = 'public.monthly_commission_invoices'::regclass
+    ) THEN
+        ALTER TABLE public.monthly_commission_invoices
+            ADD CONSTRAINT monthly_commission_invoices_company_month_type_key
+            UNIQUE (company_id, billing_month, invoice_type);
+    END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS public.commission_accruals (
     id UUID PRIMARY KEY,

@@ -16,7 +16,7 @@ from app.shared_kernel.infrastructure.db.company_ddl import (
     drop_company_module_tables,
     drop_company_schema,
 )
-from app.shared_kernel.infrastructure.db.session import owner_transaction
+from app.shared_kernel.infrastructure.db.session import owner_advisory_lock, owner_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +54,32 @@ class SqlAlchemyOwnerRetentionRepository:
         mail: MailPort | None = None,
     ) -> dict[str, Any]:
         ref = _ensure_utc(as_of) if as_of is not None else datetime.now(UTC)
+
+        with owner_advisory_lock("msb_retention_sweep") as acquired:
+            if not acquired:
+                logger.info(
+                    "Skipping retention sweep: advisory lock 'msb_retention_sweep' "
+                    "is already held by another worker."
+                )
+                return {
+                    "as_of": ref.isoformat(),
+                    "executed_by_role": DB_OWNER_ROLE,
+                    "skipped_locked": True,
+                    "warnings_sent_count": 0,
+                    "warnings_sent": [],
+                    "modules_purged_count": 0,
+                    "modules_purged": [],
+                    "companies_purged_count": 0,
+                    "companies_purged": [],
+                }
+            return self._run_retention_sweep_locked(ref=ref, mail=mail)
+
+    def _run_retention_sweep_locked(
+        self,
+        *,
+        ref: datetime,
+        mail: MailPort | None = None,
+    ) -> dict[str, Any]:
         warning_cutoff = ref + timedelta(days=RETENTION_WARNING_DAYS)
 
         warnings_sent: list[dict[str, Any]] = []
@@ -231,6 +257,38 @@ class SqlAlchemyOwnerRetentionRepository:
                 mcode = str(mod_row["module_code"])
                 schema_name = str(mod_row["schema_name"])
                 company_id = UUID(str(mod_row["company_id"]))
+                # Lock company subscription first (consistent lock ordering with company repo)
+                sub_lock = (
+                    conn.execute(
+                        text(
+                            "SELECT id, status FROM public.company_subscriptions "
+                            "WHERE company_id = :cid FOR UPDATE"
+                        ),
+                        {"cid": company_id},
+                    )
+                    .mappings()
+                    .first()
+                )
+                if not sub_lock or str(sub_lock["status"]) == "purged":
+                    continue
+                locked_mod = (
+                    conn.execute(
+                        text(
+                            "SELECT id, status, purge_after "
+                            "FROM public.company_module_subscriptions "
+                            "WHERE id = :id "
+                            "AND status = 'pending_deletion' "
+                            "AND purge_after IS NOT NULL "
+                            "AND purge_after <= :ref_t "
+                            "FOR UPDATE"
+                        ),
+                        {"id": mod_row["id"], "ref_t": ref},
+                    )
+                    .mappings()
+                    .first()
+                )
+                if not locked_mod:
+                    continue
                 dropped = drop_company_module_tables(conn, schema_name, ModuleKey(mcode))
                 conn.execute(
                     text(
@@ -301,6 +359,24 @@ class SqlAlchemyOwnerRetentionRepository:
             for plan_row in expired_plan_rows:
                 company_id = UUID(str(plan_row["company_id"]))
                 schema_name = str(plan_row["schema_name"])
+                locked_plan = (
+                    conn.execute(
+                        text(
+                            "SELECT id, status, purge_after "
+                            "FROM public.company_subscriptions "
+                            "WHERE id = :id "
+                            "AND status = 'pending_deletion' "
+                            "AND purge_after IS NOT NULL "
+                            "AND purge_after <= :ref_t "
+                            "FOR UPDATE"
+                        ),
+                        {"id": plan_row["id"], "ref_t": ref},
+                    )
+                    .mappings()
+                    .first()
+                )
+                if not locked_plan:
+                    continue
                 drop_company_schema(conn, schema_name)
                 conn.execute(
                     text(

@@ -24,7 +24,10 @@ from app.shared_kernel.infrastructure.db.session import (
     owner_transaction,
 )
 from app.shared_kernel.infrastructure.payment.sandbox_gateway import SandboxPaymentGateway
-from app.shared_kernel.infrastructure.security.jwt_service import hash_password
+from app.shared_kernel.infrastructure.security.jwt_service import (
+    create_customer_portal_token,
+    hash_password,
+)
 from tests.conftest import login_as
 
 
@@ -325,3 +328,76 @@ def test_platform_migrations_run_only_touches_control_public_schema(client: Test
     assert schemas[0]["target_schema"] == "public"
     assert body["tenant_migrations_managed_by"] == DB_OWNER_ROLE
     assert all(s["target_schema"] == "public" for s in schemas)
+
+
+def test_update_plan_discount_recalculates_active_module_effective_prices(
+    client: TestClient,
+) -> None:
+    assert client.get("/api/health/live").status_code == 200
+    platform_token = login_as(client, "platform@nexus.dev")
+    platform_headers = {"Authorization": f"Bearer {platform_token}"}
+
+    with _ephemeral_company(plan_code="growth") as (ctx, owner_email, password):
+        owner_token = login_as(client, owner_email, password)
+        owner_headers = {"Authorization": f"Bearer {owner_token}", "X-Company-Slug": ctx.slug}
+
+        sub_comm = client.post(
+            "/api/admin/billing/modules/commerce/subscribe", headers=owner_headers
+        )
+        assert sub_comm.status_code == 200, sub_comm.text
+        assert sub_comm.json()["effective_price_cents"] == 4165  # 15% off $49
+
+        try:
+            upd = client.patch(
+                "/api/platform/plans/growth",
+                headers=platform_headers,
+                json={"module_discount_pct": 25},
+            )
+            assert upd.status_code == 200, upd.text
+            assert upd.json()["module_discount_pct"] == 25
+
+            with control_session() as conn:
+                rows = (
+                    conn.execute(
+                        text(
+                            "SELECT module_code, effective_price_cents "
+                            "FROM public.company_module_subscriptions "
+                            "WHERE company_id = :cid AND status = 'active'"
+                        ),
+                        {"cid": ctx.company_id},
+                    )
+                    .mappings()
+                    .all()
+                )
+            prices = {str(r["module_code"]): int(r["effective_price_cents"]) for r in rows}
+            assert prices["commerce"] == 3675  # 25% off $49 (4900 * 0.75)
+            assert prices["blog"] == 0  # default free stays 0
+        finally:
+            restore = client.patch(
+                "/api/platform/plans/growth",
+                headers=platform_headers,
+                json={"module_discount_pct": 15},
+            )
+            assert restore.status_code == 200, restore.text
+
+
+def test_customer_portal_orders_and_lookups_on_core_blog_only_tenant(
+    client: TestClient,
+) -> None:
+    assert client.get("/api/health/live").status_code == 200
+    with _ephemeral_company(plan_code="starter") as (ctx, _owner_email, _password):
+        cust_token = create_customer_portal_token(ctx.slug, "buyer@core-only.test")
+        headers = {
+            "Authorization": f"Bearer {cust_token}",
+            "X-Company-Slug": ctx.slug,
+        }
+
+        orders_resp = client.get("/api/public/customer/orders", headers=headers)
+        assert orders_resp.status_code == 200, orders_resp.text
+        assert orders_resp.json() == []
+        assert orders_resp.headers.get("x-total-count") == "0"
+
+        lookups_resp = client.get("/api/public/customer/lookups", headers=headers)
+        assert lookups_resp.status_code == 200, lookups_resp.text
+        assert lookups_resp.json() == []
+        assert lookups_resp.headers.get("x-total-count") == "0"

@@ -34,6 +34,33 @@ def owner_transaction() -> Iterator[Connection]:
 
 
 @contextmanager
+def owner_advisory_lock(lock_name: str) -> Iterator[bool]:
+    """Acquire a session-level PostgreSQL advisory lock on a dedicated msb_owner connection.
+
+    Yields True when acquired, False if another worker currently holds the lock.
+    Always unlocks on the same connection in finally so pooled connections never leak locks.
+    """
+    with get_owner_engine().connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+        db_user = str(conn.execute(text("SELECT current_user")).scalar_one())
+        if db_user != DB_OWNER_ROLE:
+            raise TenantIsolationError(f"Fail-closed: expected role {DB_OWNER_ROLE}, got {db_user}")
+        acquired = bool(
+            conn.execute(
+                text("SELECT pg_try_advisory_lock(hashtext(:lock_name))"),
+                {"lock_name": lock_name},
+            ).scalar_one()
+        )
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                conn.execute(
+                    text("SELECT pg_advisory_unlock(hashtext(:lock_name))"),
+                    {"lock_name": lock_name},
+                )
+
+
+@contextmanager
 def owner_company_read_session(company_ctx: CompanyContext) -> Iterator[Connection]:
     """Fail-closed read-only company transaction executed by msb_owner."""
     safe_schema = assert_safe_schema_name(company_ctx.schema_name)

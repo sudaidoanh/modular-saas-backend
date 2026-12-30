@@ -7,6 +7,7 @@ from sqlalchemy import text
 
 from app.shared_kernel.domain.constants import ModuleKey, PlanCode
 from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError, ValidationError
+from app.shared_kernel.domain.rules import calculate_discounted_module_price
 from app.shared_kernel.infrastructure.db.session import control_session
 
 DEFAULT_PLANS: tuple[dict[str, Any], ...] = (
@@ -376,6 +377,43 @@ class SqlAlchemyPlanRepository:
                         f"current v{int(cur['version_lock'])} — reload and retry"
                     )
                 raise NotFoundError(f"Plan '{plan_code}' not found")
+
+            if "module_discount_pct" in params:
+                new_discount_pct = int(row["module_discount_pct"])
+                active_mod_rows = (
+                    conn.execute(
+                        text(
+                            "SELECT cms.id, mc.base_monthly_price_cents, mc.is_default_free "
+                            "FROM public.company_module_subscriptions cms "
+                            "JOIN public.company_subscriptions cs "
+                            "  ON cs.company_id = cms.company_id "
+                            "JOIN public.module_catalog mc "
+                            "  ON mc.code = cms.module_code "
+                            "WHERE cs.plan_code = :pcode AND cms.status = 'active'"
+                        ),
+                        {"pcode": plan_code},
+                    )
+                    .mappings()
+                    .all()
+                )
+                for mod in active_mod_rows:
+                    new_price = (
+                        0
+                        if bool(mod["is_default_free"])
+                        else calculate_discounted_module_price(
+                            int(mod["base_monthly_price_cents"]), new_discount_pct
+                        )
+                    )
+                    conn.execute(
+                        text(
+                            "UPDATE public.company_module_subscriptions "
+                            "SET effective_price_cents = :price, "
+                            "version_lock = version_lock + 1 "
+                            "WHERE id = :id"
+                        ),
+                        {"price": new_price, "id": mod["id"]},
+                    )
+
             return {
                 **dict(row),
                 "module_discount_pct": int(row["module_discount_pct"]),

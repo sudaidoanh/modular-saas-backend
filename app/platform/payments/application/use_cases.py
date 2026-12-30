@@ -196,18 +196,22 @@ class UnifiedPaymentWebhookUseCase:
         due_cents = int(settled["due_cents"])
         mail_res = self._safe_send_email(
             to_email=ctx.owner_email,
-            subject=f"[Platform Billing] Paid {paid_inv['invoice_number']} (1% GMV)",
+            subject=f"[Platform Billing] Paid {paid_inv['invoice_number']}",
             body_text=(
                 f"Company {ctx.name} has settled {paid_inv['invoice_number']} "
                 f"for {paid_inv['billing_month']}.\n"
+                f"Plan Fee: ${int(paid_inv.get('plan_fee_cents') or 0) / 100:.2f}\n"
+                f"Modules Fee: ${int(paid_inv.get('modules_fee_cents') or 0) / 100:.2f}\n"
                 f"Net Sales: ${paid_inv['net_sales_cents'] / 100:.2f}\n"
-                f"1% Commission Paid: ${due_cents / 100:.2f}\n"
+                f"1% Commission: ${paid_inv['commission_due_cents'] / 100:.2f}\n"
+                f"Total Paid: ${due_cents / 100:.2f}\n"
             ),
         )
         return {
             "status": "processed",
             "flow_type": PaymentFlowType.COMMISSION_INVOICE.value,
             "invoice": paid_inv,
+            "due_cents": due_cents,
             "mail": mail_res,
         }
 

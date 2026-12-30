@@ -14,6 +14,7 @@ from app.shared_kernel.domain.ports import MailPort
 from app.shared_kernel.domain.rules import add_calendar_months
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.session import (
+    owner_advisory_lock,
     owner_company_read_session,
     owner_transaction,
 )
@@ -108,19 +109,31 @@ class SqlAlchemyOwnerBillingRepository:
                     bkey = str(rr["branch_id"])
                     refund_by_branch[bkey] = (str(rr["branch_name"]), int(rr["refund_cents"]))
 
-                # Also include webhook-only refunds that updated orders.refunded_cents directly
+                # Also include unrecorded webhook refund deltas on orders updated in this period
                 webhook_ref_rows = (
                     conn.execute(
                         text(
                             "SELECT o.branch_id, b.name AS branch_name, "
-                            "COALESCE(SUM(o.refunded_cents), 0) AS refund_cents "
+                            "COALESCE("
+                            "    SUM("
+                            "        GREATEST("
+                            "            o.refunded_cents - COALESCE("
+                            "                ("
+                            "                    SELECT SUM(r.amount_cents) "
+                            "                    FROM order_refunds r "
+                            "                    WHERE r.order_id = o.id"
+                            "                ), "
+                            "                0"
+                            "            ), "
+                            "            0"
+                            "        )"
+                            "    ), "
+                            "    0"
+                            ") AS refund_cents "
                             "FROM orders o "
                             "JOIN branches b ON b.id = o.branch_id "
                             "WHERE o.refunded_cents > 0 "
-                            "AND o.created_at >= :wr_start AND o.created_at < :wr_end "
-                            "AND NOT EXISTS ("
-                            "    SELECT 1 FROM order_refunds r WHERE r.order_id = o.id"
-                            ") "
+                            "AND o.updated_at >= :wr_start AND o.updated_at < :wr_end "
                             "GROUP BY o.branch_id, b.name"
                         ),
                         {"wr_start": period_start, "wr_end": period_end},
@@ -132,6 +145,26 @@ class SqlAlchemyOwnerBillingRepository:
                     bkey = str(wr["branch_id"])
                     prev_name, prev_val = refund_by_branch.get(bkey, (str(wr["branch_name"]), 0))
                     refund_by_branch[bkey] = (prev_name, prev_val + int(wr["refund_cents"]))
+            else:
+                direct_ref_rows = (
+                    conn.execute(
+                        text(
+                            "SELECT o.branch_id, b.name AS branch_name, "
+                            "COALESCE(SUM(o.refunded_cents), 0) AS refund_cents "
+                            "FROM orders o "
+                            "JOIN branches b ON b.id = o.branch_id "
+                            "WHERE o.refunded_cents > 0 "
+                            "AND o.updated_at >= :wr_start AND o.updated_at < :wr_end "
+                            "GROUP BY o.branch_id, b.name"
+                        ),
+                        {"wr_start": period_start, "wr_end": period_end},
+                    )
+                    .mappings()
+                    .all()
+                )
+                for dr in direct_ref_rows:
+                    bkey = str(dr["branch_id"])
+                    refund_by_branch[bkey] = (str(dr["branch_name"]), int(dr["refund_cents"]))
 
         branch_map: dict[str, dict[str, Any]] = {}
         gross_total = 0
@@ -178,6 +211,22 @@ class SqlAlchemyOwnerBillingRepository:
         mail: MailPort | None = None,
     ) -> list[dict[str, Any]]:
         ref = _ensure_utc(as_of) if as_of is not None else datetime.now(UTC)
+
+        with owner_advisory_lock("msb_anniversary_billing") as acquired:
+            if not acquired:
+                logger.info(
+                    "Skipping anniversary billing run: advisory lock 'msb_anniversary_billing' "
+                    "is already held by another worker."
+                )
+                return []
+            return self._run_anniversary_billing_locked(ref=ref, mail=mail)
+
+    def _run_anniversary_billing_locked(
+        self,
+        *,
+        ref: datetime,
+        mail: MailPort | None = None,
+    ) -> list[dict[str, Any]]:
 
         with owner_transaction() as conn:
             due_rows = (
@@ -269,7 +318,8 @@ class SqlAlchemyOwnerBillingRepository:
                         text(
                             "SELECT id, invoice_number, status "
                             "FROM public.monthly_commission_invoices "
-                            "WHERE company_id = :cid AND billing_month = :bm"
+                            "WHERE company_id = :cid AND billing_month = :bm "
+                            "AND invoice_type = 'anniversary'"
                         ),
                         {"cid": company_id, "bm": billing_month},
                     )
@@ -316,19 +366,19 @@ class SqlAlchemyOwnerBillingRepository:
                 else:
                     inv_id = uuid4()
                     inv_number = (
-                        f"INV-ANN-{company_slug[:6].upper()}-{billing_month.replace('-', '')}"
+                        f"INV-ANV-{company_slug[:6].upper()}-{billing_month.replace('-', '')}"
                     )
                     conn.execute(
                         text(
                             "INSERT INTO public.monthly_commission_invoices "
-                            "(id, invoice_number, company_id, billing_month, due_date, "
-                            "gross_sales_cents, refunds_cents, net_sales_cents, "
+                            "(id, invoice_number, company_id, billing_month, invoice_type, "
+                            "due_date, gross_sales_cents, refunds_cents, net_sales_cents, "
                             "commission_rate_bps, commission_due_cents, plan_fee_cents, "
                             "modules_fee_cents, total_due_cents, period_start, period_end, "
                             "status, branch_breakdown_json, module_breakdown_json, "
                             "calculated_by_role) "
-                            "VALUES (:id, :num, :cid, :bm, :dd, :gross, :ref, :net, :bps, :comm, "
-                            ":pfee, :mfee, :tdue, :ps, :pe, 'issued', "
+                            "VALUES (:id, :num, :cid, :bm, 'anniversary', :dd, :gross, :ref, :net, "
+                            ":bps, :comm, :pfee, :mfee, :tdue, :ps, :pe, 'issued', "
                             "CAST(:bbrk AS jsonb), CAST(:mbrk AS jsonb), :role)"
                         ),
                         {
@@ -385,6 +435,7 @@ class SqlAlchemyOwnerBillingRepository:
                 "company_id": str(saved["company_id"]),
                 "company_slug": company_slug,
                 "billing_month": str(saved["billing_month"]),
+                "invoice_type": str(saved.get("invoice_type") or "anniversary"),
                 "due_date": saved["due_date"].isoformat(),
                 "gross_sales_cents": int(saved["gross_sales_cents"]),
                 "refunds_cents": int(saved["refunds_cents"]),

@@ -954,6 +954,7 @@ def bootstrap_and_seed() -> None:
 
     seeded_companies: dict[str, CompanyContext] = {}
     for slug, name, industry, owner_email, plan_code, target_modules in demo_company_specs:
+        created_fresh = False
         try:
             ctx = comp_repo.get_active_company_by_slug(slug)
         except Exception:
@@ -964,8 +965,20 @@ def bootstrap_and_seed() -> None:
                 owner_email=owner_email,
                 plan_code=plan_code,
             )
-        for mod_code in target_modules:
-            comp_repo.subscribe_module(ctx, mod_code)
+            created_fresh = True
+        with admin_transaction() as conn:
+            existing_mod_count = int(
+                conn.execute(
+                    text(
+                        "SELECT COUNT(*) FROM public.company_module_subscriptions "
+                        "WHERE company_id = :cid"
+                    ),
+                    {"cid": ctx.company_id},
+                ).scalar_one()
+            )
+        if created_fresh or existing_mod_count == 0:
+            for mod_code in target_modules:
+                comp_repo.subscribe_module(ctx, mod_code)
         ctx = comp_repo.get_active_company_by_slug(slug)
         initialize_company_workspace(ctx)
         seeded_companies[slug] = ctx

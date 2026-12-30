@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from sqlalchemy import bindparam, text
 
+from app.shared_kernel.domain.constants import ModuleKey
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.session import company_session, control_session
 
@@ -111,6 +112,8 @@ class SqlAlchemyCustomerPortalRepository:
         return False
 
     def list_orders(self, ctx: CompanyContext, customer_email: str) -> list[dict[str, Any]]:
+        if not ctx.has_module(ModuleKey.COMMERCE):
+            return []
         items, _total = self.list_orders_paginated(ctx, customer_email, page=1, page_size=50)
         return items
 
@@ -122,6 +125,8 @@ class SqlAlchemyCustomerPortalRepository:
         page: int = 1,
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
+        if not ctx.has_module(ModuleKey.COMMERCE):
+            return [], 0
         offset = (page - 1) * page_size
         with company_session(ctx) as conn:
             total_count = int(
@@ -226,6 +231,8 @@ class SqlAlchemyCustomerPortalRepository:
         return result, total_count
 
     def list_lookups(self, ctx: CompanyContext, customer_email: str) -> list[dict[str, Any]]:
+        if not ctx.has_module(ModuleKey.LOOKUP):
+            return []
         items, _total = self.list_lookups_paginated(ctx, customer_email, page=1, page_size=50)
         return items
 
@@ -237,6 +244,8 @@ class SqlAlchemyCustomerPortalRepository:
         page: int = 1,
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
+        if not ctx.has_module(ModuleKey.LOOKUP):
+            return [], 0
         offset = (page - 1) * page_size
         with company_session(ctx) as conn:
             total_count = int(

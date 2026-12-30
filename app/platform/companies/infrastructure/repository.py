@@ -99,6 +99,7 @@ class SqlAlchemyCompanyRepository:
                         "FROM public.companies c "
                         "JOIN public.company_subscriptions s ON s.company_id = c.id "
                         "JOIN public.plans p ON p.code = s.plan_code "
+                        "WHERE c.status <> 'purged' "
                         "ORDER BY c.created_at ASC"
                     )
                 )
@@ -136,6 +137,8 @@ class SqlAlchemyCompanyRepository:
         if clean_status:
             where_clauses.append("c.status = :st_val")
             params["st_val"] = clean_status
+        else:
+            where_clauses.append("c.status <> 'purged'")
         clean_plan = plan_code.strip().lower() if plan_code else ""
         if clean_plan:
             where_clauses.append("s.plan_code = :pc_val")
@@ -534,7 +537,7 @@ class SqlAlchemyCompanyRepository:
             plan_row = (
                 conn.execute(
                     text(
-                        "SELECT p.module_discount_pct "
+                        "SELECT s.status AS sub_status, p.module_discount_pct "
                         "FROM public.company_subscriptions s "
                         "JOIN public.plans p ON p.code = s.plan_code "
                         "WHERE s.company_id = :cid "
@@ -545,7 +548,13 @@ class SqlAlchemyCompanyRepository:
                 .mappings()
                 .first()
             )
-            discount_pct = int(plan_row["module_discount_pct"]) if plan_row else 0
+            if not plan_row:
+                raise NotFoundError(f"Subscription for company '{ctx.company_id}' not found")
+            if str(plan_row["sub_status"]) != "active":
+                raise ConflictError(
+                    "Cannot subscribe to modules while workspace plan is pending deletion"
+                )
+            discount_pct = int(plan_row["module_discount_pct"])
             active_set = {
                 str(code)
                 for code in conn.execute(
@@ -633,11 +642,19 @@ class SqlAlchemyCompanyRepository:
         purge_after = now + timedelta(days=retention_days)
 
         with control_session() as conn:
+            conn.execute(
+                text(
+                    "SELECT s.id FROM public.company_subscriptions s "
+                    "WHERE s.company_id = :cid FOR UPDATE OF s"
+                ),
+                {"cid": ctx.company_id},
+            ).first()
             current = (
                 conn.execute(
                     text(
                         "SELECT id, status FROM public.company_module_subscriptions "
-                        "WHERE company_id = :cid AND module_code = :mcode"
+                        "WHERE company_id = :cid AND module_code = :mcode "
+                        "FOR UPDATE"
                     ),
                     {"cid": ctx.company_id, "mcode": clean_code},
                 )
@@ -701,12 +718,27 @@ class SqlAlchemyCompanyRepository:
         now = datetime.now(UTC)
 
         with control_session() as conn:
+            plan_row = (
+                conn.execute(
+                    text(
+                        "SELECT p.module_discount_pct "
+                        "FROM public.company_subscriptions s "
+                        "JOIN public.plans p ON p.code = s.plan_code "
+                        "WHERE s.company_id = :cid "
+                        "FOR UPDATE OF s"
+                    ),
+                    {"cid": ctx.company_id},
+                )
+                .mappings()
+                .first()
+            )
             current = (
                 conn.execute(
                     text(
                         "SELECT id, status, purge_after "
                         "FROM public.company_module_subscriptions "
-                        "WHERE company_id = :cid AND module_code = :mcode"
+                        "WHERE company_id = :cid AND module_code = :mcode "
+                        "FOR UPDATE"
                     ),
                     {"cid": ctx.company_id, "mcode": clean_code},
                 )
@@ -737,19 +769,6 @@ class SqlAlchemyCompanyRepository:
                     f"Module '{clean_code}' requires active module(s): {', '.join(missing_deps)}"
                 )
 
-            plan_row = (
-                conn.execute(
-                    text(
-                        "SELECT p.module_discount_pct "
-                        "FROM public.company_subscriptions s "
-                        "JOIN public.plans p ON p.code = s.plan_code "
-                        "WHERE s.company_id = :cid"
-                    ),
-                    {"cid": ctx.company_id},
-                )
-                .mappings()
-                .first()
-            )
             discount_pct = int(plan_row["module_discount_pct"]) if plan_row else 0
             effective_price = (
                 0
@@ -792,7 +811,10 @@ class SqlAlchemyCompanyRepository:
         with control_session() as conn:
             current = (
                 conn.execute(
-                    text("SELECT status FROM public.company_subscriptions WHERE company_id = :cid"),
+                    text(
+                        "SELECT status FROM public.company_subscriptions "
+                        "WHERE company_id = :cid FOR UPDATE"
+                    ),
                     {"cid": ctx.company_id},
                 )
                 .mappings()
@@ -826,7 +848,7 @@ class SqlAlchemyCompanyRepository:
                 conn.execute(
                     text(
                         "SELECT status, purge_after FROM public.company_subscriptions "
-                        "WHERE company_id = :cid"
+                        "WHERE company_id = :cid FOR UPDATE"
                     ),
                     {"cid": ctx.company_id},
                 )
