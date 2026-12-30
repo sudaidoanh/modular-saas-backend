@@ -7,7 +7,7 @@ from sqlalchemy import text
 
 from app.shared_kernel.domain.constants import ModuleKey, PlanCode
 from app.shared_kernel.domain.exceptions import NotFoundError, ValidationError
-from app.shared_kernel.infrastructure.db.session import admin_transaction, control_session
+from app.shared_kernel.infrastructure.db.session import control_session
 
 DEFAULT_PLANS: tuple[dict[str, Any], ...] = (
     {
@@ -52,7 +52,7 @@ DEFAULT_PLANS: tuple[dict[str, Any], ...] = (
 
 class SqlAlchemyPlanRepository:
     def seed_default_plans(self) -> None:
-        with admin_transaction() as conn:
+        with control_session() as conn:
             for plan in DEFAULT_PLANS:
                 conn.execute(
                     text(
