@@ -76,10 +76,14 @@ def admin_dashboard(
                         (SELECT COUNT(*) FROM categories) AS category_count,
                         (SELECT COUNT(*) FROM products) AS product_count,
                         (SELECT COUNT(*) FROM orders) AS order_count,
-                        (SELECT COUNT(*) FROM orders WHERE payment_status = 'paid')
+                        (SELECT COUNT(*) FROM orders
+                            WHERE payment_status IN ('paid', 'partially_refunded'))
                             AS paid_order_count,
-                        (SELECT COALESCE(SUM(total_cents), 0) FROM orders
-                            WHERE payment_status = 'paid') AS revenue_cents,
+                        (SELECT COALESCE(
+                            SUM(GREATEST(total_cents - refunded_cents, 0))
+                                FILTER (WHERE payment_status IN ('paid', 'partially_refunded')),
+                            0
+                        ) FROM orders) AS revenue_cents,
                         (SELECT COUNT(*) FROM employees) AS employee_count,
                         (SELECT COUNT(*) FROM journal_entries) AS journal_count,
                         (SELECT COUNT(*) FROM blog_posts) AS blog_count,
@@ -112,7 +116,9 @@ def admin_dashboard(
             "current_billing_month": billing["current_billing_month"],
             "next_settlement_date": billing["next_settlement_date"],
             "estimated_1pct_fee_cents": billing["current_month_estimated_fee_cents"],
-            "unpaid_invoices": sum(1 for i in billing["invoices"] if i["status"] != "paid"),
+            "unpaid_invoices": sum(
+                1 for i in billing["invoices"] if i["status"] in ("issued", "overdue")
+            ),
         },
         "cloud": {"provider": cloud.provider, "secret_metadata": _safe_secret_info(cloud)},
         "ui_config": SqlAlchemyWorkspaceRepository().get_config(ctx),

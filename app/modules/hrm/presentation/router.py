@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+from datetime import date
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -8,6 +10,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import Connection, text
 from sqlalchemy.exc import IntegrityError
 
+from app.modules.accounting.infrastructure.repository import SqlAlchemyAccountingRepository
 from app.organization.branches.presentation.router import SqlAlchemyBranchRepository
 from app.shared_kernel.domain.constants import ModuleKey, Permission
 from app.shared_kernel.domain.exceptions import (
@@ -26,6 +29,8 @@ from app.shared_kernel.presentation.dependencies import (
 from app.shared_kernel.presentation.exception_handlers import raise_http_from_domain
 
 router = APIRouter(prefix="/api/admin/hrm", tags=["hrm"])
+
+PAY_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 
 
 def _parse_uuid(value: str, field_name: str) -> UUID:
@@ -53,6 +58,11 @@ class EmployeeUpdateRequest(BaseModel):
     job_title: str | None = None
     monthly_salary_cents: int | None = Field(default=None, ge=0)
     status: str | None = None
+
+
+class PayrollRunRequest(BaseModel):
+    pay_month: str = Field(..., pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
+    branch_id: str | None = None
 
 
 class SqlAlchemyHrmRepository:
@@ -234,6 +244,159 @@ class SqlAlchemyHrmRepository:
             if res.rowcount == 0:
                 raise NotFoundError("Employee not found")
 
+    def list_payroll_runs(
+        self, ctx: CompanyContext, branch_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        query = (
+            "SELECT pr.id, pr.branch_id, b.name AS branch_name, pr.pay_month, "
+            "pr.employee_count, pr.total_salary_cents, pr.journal_entry_id, "
+            "je.entry_number, pr.status, pr.run_by_email, pr.created_at "
+            "FROM payroll_runs pr "
+            "JOIN branches b ON b.id = pr.branch_id "
+            "JOIN journal_entries je ON je.id = pr.journal_entry_id "
+        )
+        params: dict[str, Any] = {}
+        if branch_id:
+            query += "WHERE pr.branch_id = :bid "
+            params["bid"] = _parse_uuid(branch_id, "branch_id")
+        query += "ORDER BY pr.pay_month DESC, pr.created_at DESC"
+        with company_session(ctx) as conn:
+            rows = conn.execute(text(query), params).mappings().all()
+            return [
+                {
+                    "id": str(r["id"]),
+                    "branch_id": str(r["branch_id"]),
+                    "branch_name": str(r["branch_name"]),
+                    "pay_month": str(r["pay_month"]),
+                    "employee_count": int(r["employee_count"]),
+                    "total_salary_cents": int(r["total_salary_cents"]),
+                    "journal_entry_id": str(r["journal_entry_id"]),
+                    "entry_number": str(r["entry_number"]),
+                    "status": str(r["status"]),
+                    "run_by_email": str(r["run_by_email"]),
+                    "created_at": r["created_at"].isoformat(),
+                }
+                for r in rows
+            ]
+
+    def run_monthly_payroll(
+        self,
+        ctx: CompanyContext,
+        pay_month: str,
+        branch_id: str | None,
+        run_by_email: str,
+    ) -> dict[str, Any]:
+        if not PAY_MONTH_RE.match(pay_month):
+            raise ValidationError(f"Invalid pay_month '{pay_month}': expected YYYY-MM")
+
+        bid = (
+            _parse_uuid(branch_id, "branch_id")
+            if branch_id
+            else SqlAlchemyBranchRepository().get_default_branch_id(ctx)
+        )
+        entry_date = date(int(pay_month[:4]), int(pay_month[5:7]), 28)
+        run_id = uuid4()
+        branch_name = ""
+
+        try:
+            with company_session(ctx) as conn:
+                branch_row = (
+                    conn.execute(
+                        text("SELECT id, name FROM branches WHERE id = :bid"),
+                        {"bid": bid},
+                    )
+                    .mappings()
+                    .first()
+                )
+                if not branch_row:
+                    raise NotFoundError(f"Branch '{bid}' not found")
+                branch_name = str(branch_row["name"])
+
+                dup = conn.execute(
+                    text("SELECT 1 FROM payroll_runs WHERE pay_month = :pm AND branch_id = :bid"),
+                    {"pm": pay_month, "bid": bid},
+                ).first()
+                if dup:
+                    raise ConflictError(
+                        f"Payroll for {pay_month} on branch '{branch_name}' has already been posted"
+                    )
+
+                agg = (
+                    conn.execute(
+                        text(
+                            "SELECT COUNT(*) AS cnt, "
+                            "COALESCE(SUM(monthly_salary_cents), 0) AS total "
+                            "FROM employees WHERE branch_id = :bid AND status = 'active'"
+                        ),
+                        {"bid": bid},
+                    )
+                    .mappings()
+                    .one()
+                )
+                cnt = int(agg["cnt"])
+                total = int(agg["total"])
+                if cnt == 0 or total <= 0:
+                    raise ValidationError("No active salaried employees found in target branch")
+
+                journal = SqlAlchemyAccountingRepository().post_balanced_journal(
+                    ctx=ctx,
+                    branch_id=bid,
+                    reference_type="hrm_payroll_run",
+                    reference_id=run_id,
+                    description=f"Monthly Payroll {pay_month} — {branch_name} ({cnt} staff)",
+                    lines=[
+                        ("5300", total, 0, f"Payroll expense {pay_month}"),
+                        ("1120", 0, total, f"Payroll bank disbursement {pay_month}"),
+                    ],
+                    entry_date=entry_date,
+                    conn=conn,
+                )
+                journal_entry_id = UUID(str(journal["id"]))
+                entry_number = str(journal["entry_number"])
+
+                inserted = (
+                    conn.execute(
+                        text(
+                            "INSERT INTO payroll_runs "
+                            "(id, company_id, branch_id, pay_month, employee_count, "
+                            "total_salary_cents, journal_entry_id, status, run_by_email) "
+                            "VALUES (:id, :cid, :bid, :pm, :cnt, :total, :jeid, 'posted', :email) "
+                            "RETURNING id, branch_id, pay_month, employee_count, "
+                            "total_salary_cents, journal_entry_id, status, run_by_email, created_at"
+                        ),
+                        {
+                            "id": run_id,
+                            "cid": ctx.company_id,
+                            "bid": bid,
+                            "pm": pay_month,
+                            "cnt": cnt,
+                            "total": total,
+                            "jeid": journal_entry_id,
+                            "email": run_by_email,
+                        },
+                    )
+                    .mappings()
+                    .one()
+                )
+        except IntegrityError as exc:
+            raise ConflictError(
+                f"Payroll for {pay_month} on branch '{branch_name}' has already been posted"
+            ) from exc
+
+        return {
+            "id": str(inserted["id"]),
+            "branch_id": str(inserted["branch_id"]),
+            "branch_name": branch_name,
+            "pay_month": str(inserted["pay_month"]),
+            "employee_count": int(inserted["employee_count"]),
+            "total_salary_cents": int(inserted["total_salary_cents"]),
+            "journal_entry_id": str(inserted["journal_entry_id"]),
+            "entry_number": entry_number,
+            "status": str(inserted["status"]),
+            "run_by_email": str(inserted["run_by_email"]),
+            "created_at": inserted["created_at"].isoformat(),
+        }
+
 
 @router.get("/employees")
 def list_employees(
@@ -301,3 +464,34 @@ def delete_employee(
     except DomainError as exc:
         raise_http_from_domain(exc)
     return Response(status_code=204)
+
+
+@router.get("/payroll")
+def list_payroll_runs(
+    branch_id: str | None = None,
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.HRM)),
+    principal: AuthPrincipal = Depends(require_company_permission(Permission.HRM_READ)),
+) -> list[dict[str, Any]]:
+    effective_branch = enforce_branch_scope(principal, ctx.slug, branch_id)
+    try:
+        return SqlAlchemyHrmRepository().list_payroll_runs(ctx, branch_id=effective_branch)
+    except DomainError as exc:
+        raise_http_from_domain(exc)
+
+
+@router.post("/payroll/run", status_code=201)
+def run_monthly_payroll(
+    body: PayrollRunRequest,
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.HRM)),
+    principal: AuthPrincipal = Depends(require_company_permission(Permission.HRM_WRITE)),
+) -> dict[str, Any]:
+    effective_branch = enforce_branch_scope(principal, ctx.slug, body.branch_id)
+    try:
+        return SqlAlchemyHrmRepository().run_monthly_payroll(
+            ctx,
+            pay_month=body.pay_month,
+            branch_id=effective_branch,
+            run_by_email=principal.email,
+        )
+    except DomainError as exc:
+        raise_http_from_domain(exc)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -26,6 +27,8 @@ from app.shared_kernel.domain.exceptions import (
 from app.shared_kernel.domain.ports import MailPort, PaymentGatewayPort
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.session import company_session, control_session
+
+logger = logging.getLogger(__name__)
 
 
 class UnifiedPaymentWebhookUseCase:
@@ -106,6 +109,21 @@ class UnifiedPaymentWebhookUseCase:
 
         raise ValidationError(f"Unsupported payment flow_type '{flow_type}'")
 
+    def _safe_send_email(self, to_email: str, subject: str, body_text: str) -> dict[str, Any]:
+        try:
+            return self._mail.send_email(
+                to_email=to_email,
+                subject=subject,
+                body_text=body_text,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to send payment notification email to %s",
+                to_email,
+                exc_info=True,
+            )
+            return {"delivered": False, "to": to_email, "subject": subject, "error": str(exc)}
+
     def _settle_order(
         self,
         ctx: CompanyContext,
@@ -119,8 +137,10 @@ class UnifiedPaymentWebhookUseCase:
                 conn.execute(
                     text(
                         "SELECT o.id, o.branch_id, b.name AS branch_name, o.order_number, "
-                        "o.customer_email, o.customer_name, o.total_cents, o.currency "
-                        "FROM orders o JOIN branches b ON b.id = o.branch_id WHERE o.id = :oid"
+                        "o.customer_email, o.customer_name, o.total_cents, o.refunded_cents, "
+                        "o.currency "
+                        "FROM orders o JOIN branches b ON b.id = o.branch_id "
+                        "WHERE o.id = :oid FOR UPDATE OF o"
                     ),
                     {"oid": order_id},
                 )
@@ -131,26 +151,51 @@ class UnifiedPaymentWebhookUseCase:
                 raise NotFoundError("Order not found in company schema")
 
             total_cents = int(order["total_cents"])
+            already_refunded = int(order["refunded_cents"])
+            ledger_amount = total_cents
             comm_cents = calculate_commission_cents(total_cents)
 
             if event_type == PaymentEventType.SUCCEEDED.value:
                 ost, pst, lst = OrderStatus.PAID.value, PaymentStatus.PAID.value, "captured"
+                conn.execute(
+                    text(
+                        "UPDATE orders SET status = :ost, payment_status = :pst, "
+                        "commission_cents = :comm, updated_at = NOW() WHERE id = :oid"
+                    ),
+                    {"ost": ost, "pst": pst, "comm": comm_cents, "oid": order_id},
+                )
             elif event_type == PaymentEventType.REFUNDED.value:
-                ost, pst, lst = OrderStatus.REFUNDED.value, PaymentStatus.REFUNDED.value, "refunded"
+                refundable = max(total_cents - already_refunded, 0)
+                if refundable <= 0:
+                    raise ValidationError("Order is already fully refunded")
+                ledger_amount = refundable
+                comm_cents = calculate_commission_cents(refundable)
+                ost, pst, lst = (
+                    OrderStatus.REFUNDED.value,
+                    PaymentStatus.REFUNDED.value,
+                    "refunded",
+                )
+                conn.execute(
+                    text(
+                        "UPDATE orders SET status = :ost, payment_status = :pst, "
+                        "refunded_cents = :rc, updated_at = NOW() WHERE id = :oid"
+                    ),
+                    {"ost": ost, "pst": pst, "rc": total_cents, "oid": order_id},
+                )
             else:
                 ost, pst, lst = (
                     OrderStatus.PENDING_PAYMENT.value,
                     PaymentStatus.FAILED.value,
                     "failed",
                 )
+                conn.execute(
+                    text(
+                        "UPDATE orders SET status = :ost, payment_status = :pst, "
+                        "commission_cents = :comm, updated_at = NOW() WHERE id = :oid"
+                    ),
+                    {"ost": ost, "pst": pst, "comm": comm_cents, "oid": order_id},
+                )
 
-            conn.execute(
-                text(
-                    "UPDATE orders SET status = :ost, payment_status = :pst, "
-                    "commission_cents = :comm, updated_at = NOW() WHERE id = :oid"
-                ),
-                {"ost": ost, "pst": pst, "comm": comm_cents, "oid": order_id},
-            )
             conn.execute(
                 text(
                     "INSERT INTO payment_ledger (id, company_id, branch_id, flow_type, "
@@ -166,12 +211,55 @@ class UnifiedPaymentWebhookUseCase:
                     "rid": order_id,
                     "iid": intent_id,
                     "et": event_type,
-                    "amt": total_cents,
+                    "amt": ledger_amount,
                     "cur": str(order["currency"]),
                     "ikey": idempotency_key,
                     "st": lst,
                 },
             )
+
+            if event_type == PaymentEventType.SUCCEEDED.value:
+                sale_lines: list[tuple[str, int, int, str]] = [
+                    ("1120", total_cents, 0, f"Gateway settlement {order['order_number']}"),
+                    ("4000", 0, total_cents, f"Product sales revenue {order['order_number']}"),
+                ]
+                if comm_cents > 0:
+                    sale_lines.append(("5200", comm_cents, 0, "Platform 1% GMV commission expense"))
+                    sale_lines.append(
+                        ("2150", 0, comm_cents, "Platform 1% GMV commission payable (due 1st)")
+                    )
+                self._accounting.post_balanced_journal(
+                    ctx=ctx,
+                    branch_id=order["branch_id"],
+                    reference_type="commerce_order_paid",
+                    reference_id=order_id,
+                    description=(
+                        f"Order {order['order_number']} paid + 1% platform commission accrual"
+                    ),
+                    lines=sale_lines,
+                    conn=conn,
+                )
+            elif event_type == PaymentEventType.REFUNDED.value:
+                refund_lines: list[tuple[str, int, int, str]] = [
+                    ("4900", ledger_amount, 0, f"Customer refund {order['order_number']}"),
+                    ("1120", 0, ledger_amount, f"Cash refund payout {order['order_number']}"),
+                ]
+                if comm_cents > 0:
+                    refund_lines.append(
+                        ("2150", comm_cents, 0, "Reversal of 1% commission payable")
+                    )
+                    refund_lines.append(
+                        ("5200", 0, comm_cents, "Reversal of 1% commission expense")
+                    )
+                self._accounting.post_balanced_journal(
+                    ctx=ctx,
+                    branch_id=order["branch_id"],
+                    reference_type="commerce_order_refunded",
+                    reference_id=order_id,
+                    description=f"Order {order['order_number']} refunded + 1% commission reversal",
+                    lines=refund_lines,
+                    conn=conn,
+                )
 
         accrual = None
         if event_type == PaymentEventType.SUCCEEDED.value:
@@ -184,19 +272,6 @@ class UnifiedPaymentWebhookUseCase:
                 entry_type="sale",
                 gross_amount_cents=total_cents,
             )
-            self._accounting.post_balanced_journal(
-                ctx=ctx,
-                branch_id=order["branch_id"],
-                reference_type="commerce_order_paid",
-                reference_id=order_id,
-                description=f"Order {order['order_number']} paid + 1% platform commission accrual",
-                lines=[
-                    ("1120", total_cents, 0, f"Gateway settlement {order['order_number']}"),
-                    ("4000", 0, total_cents, f"Product sales revenue {order['order_number']}"),
-                    ("5200", comm_cents, 0, "Platform 1% GMV commission expense"),
-                    ("2150", 0, comm_cents, "Platform 1% GMV commission payable (due 1st)"),
-                ],
-            )
         elif event_type == PaymentEventType.REFUNDED.value:
             accrual = self._billing.record_commission_accrual(
                 company_id=ctx.company_id,
@@ -205,30 +280,17 @@ class UnifiedPaymentWebhookUseCase:
                 order_id=order_id,
                 order_number=str(order["order_number"]),
                 entry_type="refund_reversal",
-                gross_amount_cents=total_cents,
-            )
-            self._accounting.post_balanced_journal(
-                ctx=ctx,
-                branch_id=order["branch_id"],
-                reference_type="commerce_order_refunded",
-                reference_id=order_id,
-                description=f"Order {order['order_number']} refunded + 1% commission reversal",
-                lines=[
-                    ("4900", total_cents, 0, f"Customer refund {order['order_number']}"),
-                    ("1120", 0, total_cents, f"Cash refund payout {order['order_number']}"),
-                    ("2150", comm_cents, 0, "Reversal of 1% commission payable"),
-                    ("5200", 0, comm_cents, "Reversal of 1% commission expense"),
-                ],
+                gross_amount_cents=ledger_amount,
             )
 
         mail_res = None
         if event_type in (PaymentEventType.SUCCEEDED.value, PaymentEventType.REFUNDED.value):
-            mail_res = self._mail.send_email(
+            mail_res = self._safe_send_email(
                 to_email=str(order["customer_email"]),
                 subject=f"[{ctx.name}] Order {order['order_number']} — {pst.upper()}",
                 body_text=(
                     f"Order {order['order_number']} ({order['branch_name']}) status: {pst}.\n"
-                    f"Amount: ${total_cents / 100:.2f} {order['currency']}\n"
+                    f"Amount: ${ledger_amount / 100:.2f} {order['currency']}\n"
                 ),
             )
 
@@ -257,8 +319,7 @@ class UnifiedPaymentWebhookUseCase:
         if event_type != PaymentEventType.SUCCEEDED.value:
             return {"status": "failed", "invoice_id": str(invoice_id)}
 
-        paid_inv = self._billing.mark_invoice_paid(invoice_id, idempotency_key)
-        due_cents = int(paid_inv["commission_due_cents"])
+        due_cents = int(inv["commission_due_cents"])
 
         with company_session(ctx) as conn:
             conn.execute(
@@ -278,21 +339,23 @@ class UnifiedPaymentWebhookUseCase:
                     "ikey": idempotency_key,
                 },
             )
+            if due_cents > 0:
+                self._accounting.post_balanced_journal(
+                    ctx=ctx,
+                    branch_id=None,
+                    reference_type="platform_commission_paid",
+                    reference_id=invoice_id,
+                    description=f"Settled 1% Platform Commission Invoice {inv['invoice_number']}",
+                    lines=[
+                        ("2150", due_cents, 0, f"Clear payable {inv['invoice_number']}"),
+                        ("1120", 0, due_cents, f"Paid platform invoice {inv['invoice_number']}"),
+                    ],
+                    conn=conn,
+                )
 
-        if due_cents > 0:
-            self._accounting.post_balanced_journal(
-                ctx=ctx,
-                branch_id=None,
-                reference_type="platform_commission_paid",
-                reference_id=invoice_id,
-                description=f"Settled 1% Platform Commission Invoice {paid_inv['invoice_number']}",
-                lines=[
-                    ("2150", due_cents, 0, f"Clear payable {paid_inv['invoice_number']}"),
-                    ("1120", 0, due_cents, f"Paid platform invoice {paid_inv['invoice_number']}"),
-                ],
-            )
+        paid_inv = self._billing.mark_invoice_paid(invoice_id, idempotency_key)
 
-        mail_res = self._mail.send_email(
+        mail_res = self._safe_send_email(
             to_email=ctx.owner_email,
             subject=f"[Platform Billing] Paid {paid_inv['invoice_number']} (1% GMV)",
             body_text=(
@@ -341,19 +404,20 @@ class UnifiedPaymentWebhookUseCase:
                     "ikey": idempotency_key,
                 },
             )
-        if amount > 0:
-            self._accounting.post_balanced_journal(
-                ctx=ctx,
-                branch_id=None,
-                reference_type="platform_subscription",
-                reference_id=reference_id,
-                description=f"Platform subscription plan '{plan['name']}'",
-                lines=[
-                    ("5100", amount, 0, f"SaaS Subscription ({plan['name']})"),
-                    ("1120", 0, amount, f"Paid platform subscription ({plan['name']})"),
-                ],
-            )
-        mail_res = self._mail.send_email(
+            if amount > 0:
+                self._accounting.post_balanced_journal(
+                    ctx=ctx,
+                    branch_id=None,
+                    reference_type="platform_subscription",
+                    reference_id=reference_id,
+                    description=f"Platform subscription plan '{plan['name']}'",
+                    lines=[
+                        ("5100", amount, 0, f"SaaS Subscription ({plan['name']})"),
+                        ("1120", 0, amount, f"Paid platform subscription ({plan['name']})"),
+                    ],
+                    conn=conn,
+                )
+        mail_res = self._safe_send_email(
             to_email=ctx.owner_email,
             subject=f"[Platform Subscription] {ctx.name} upgraded to {plan['name']}",
             body_text=(
@@ -440,19 +504,20 @@ class UnifiedPaymentWebhookUseCase:
                 .mappings()
                 .first()
             )
+            if new_st == PaymentStatus.PAID.value and fee > 0:
+                self._accounting.post_balanced_journal(
+                    ctx=ctx,
+                    branch_id=None,
+                    reference_type="paid_lookup",
+                    reference_id=lookup_order_id,
+                    description=f"Paid lookup verification for {row['record_code']}",
+                    lines=[
+                        ("1120", fee, 0, f"Lookup fee {row['record_code']}"),
+                        ("4100", 0, fee, f"Paid lookup revenue {row['record_code']}"),
+                    ],
+                    conn=conn,
+                )
 
-        if new_st == PaymentStatus.PAID.value and fee > 0:
-            self._accounting.post_balanced_journal(
-                ctx=ctx,
-                branch_id=None,
-                reference_type="paid_lookup",
-                reference_id=lookup_order_id,
-                description=f"Paid lookup verification for {row['record_code']}",
-                lines=[
-                    ("1120", fee, 0, f"Lookup fee {row['record_code']}"),
-                    ("4100", 0, fee, f"Paid lookup revenue {row['record_code']}"),
-                ],
-            )
         return {
             "status": "processed",
             "flow_type": PaymentFlowType.LOOKUP.value,

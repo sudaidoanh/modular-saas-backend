@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -8,7 +10,12 @@ from pydantic import BaseModel, Field
 from sqlalchemy import Connection, text
 from sqlalchemy.exc import IntegrityError
 
+from app.modules.accounting.infrastructure.repository import SqlAlchemyAccountingRepository
 from app.organization.branches.presentation.router import SqlAlchemyBranchRepository
+from app.platform.billing.infrastructure.repository import (
+    SqlAlchemyBillingRepository,
+    calculate_commission_cents,
+)
 from app.shared_kernel.domain.constants import (
     DEFAULT_CURRENCY,
     ModuleKey,
@@ -22,16 +29,20 @@ from app.shared_kernel.domain.exceptions import (
     NotFoundError,
     ValidationError,
 )
+from app.shared_kernel.domain.ports import MailPort
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.db.session import company_session
+from app.shared_kernel.infrastructure.mail.smtp_mail import SmtpMailAdapter
 from app.shared_kernel.presentation.dependencies import (
     enforce_branch_scope,
+    get_mail_adapter,
     require_company_permission,
     require_module_enabled,
 )
 from app.shared_kernel.presentation.exception_handlers import raise_http_from_domain
 
 router = APIRouter(tags=["commerce"])
+logger = logging.getLogger(__name__)
 
 
 def _parse_uuid(value: str, field_name: str) -> UUID:
@@ -110,6 +121,12 @@ class OrderCreateRequest(BaseModel):
 class OrderStatusUpdateRequest(BaseModel):
     status: str
     notes: str | None = None
+
+
+class OrderRefundRequest(BaseModel):
+    amount_cents: int = Field(..., gt=0)
+    reason: str = Field(..., min_length=3, max_length=240)
+    restock_items: bool = False
 
 
 class SqlAlchemyCommerceRepository:
@@ -523,7 +540,7 @@ class SqlAlchemyCommerceRepository:
         query = (
             "SELECT o.id, o.branch_id, b.name AS branch_name, o.order_number, o.customer_email, "
             "o.customer_name, o.status, o.payment_status, o.total_cents, o.commission_cents, "
-            "o.currency, o.notes, o.created_at "
+            "o.refunded_cents, o.currency, o.notes, o.created_at "
             "FROM orders o JOIN branches b ON b.id = o.branch_id "
         )
         params: dict[str, Any] = {}
@@ -578,6 +595,243 @@ class SqlAlchemyCommerceRepository:
             if not row:
                 raise NotFoundError("Order not found")
             return {**dict(row), "id": str(row["id"])}
+
+    def list_order_refunds(self, ctx: CompanyContext, order_id: UUID) -> list[dict[str, Any]]:
+        with company_session(ctx) as conn:
+            rows = (
+                conn.execute(
+                    text(
+                        "SELECT id, order_id, branch_id, amount_cents, commission_reversal_cents, "
+                        "reason, restock_items, refunded_by_email, created_at "
+                        "FROM order_refunds "
+                        "WHERE order_id = :oid "
+                        "ORDER BY created_at DESC"
+                    ),
+                    {"oid": order_id},
+                )
+                .mappings()
+                .all()
+            )
+            return [
+                {
+                    "id": str(r["id"]),
+                    "order_id": str(r["order_id"]),
+                    "branch_id": str(r["branch_id"]),
+                    "amount_cents": int(r["amount_cents"]),
+                    "commission_reversal_cents": int(r["commission_reversal_cents"]),
+                    "reason": str(r["reason"]),
+                    "restock_items": bool(r["restock_items"]),
+                    "refunded_by_email": str(r["refunded_by_email"]),
+                    "created_at": r["created_at"].isoformat(),
+                }
+                for r in rows
+            ]
+
+    def refund_order(
+        self,
+        ctx: CompanyContext,
+        order_id: UUID,
+        amount_cents: int,
+        reason: str,
+        restock_items: bool,
+        refunded_by_email: str,
+        mail: MailPort | None = None,
+    ) -> dict[str, Any]:
+        if amount_cents <= 0:
+            raise ValidationError("Refund amount must be greater than zero")
+        clean_reason = reason.strip()
+        if len(clean_reason) < 3:
+            raise ValidationError("Refund reason must be at least 3 characters")
+
+        today_date = datetime.now(UTC).date()
+        period_month = today_date.strftime("%Y-%m")
+        refund_id = uuid4()
+
+        with company_session(ctx) as conn:
+            order = (
+                conn.execute(
+                    text(
+                        "SELECT o.id, o.branch_id, b.name AS branch_name, o.order_number, "
+                        "o.customer_email, o.status, o.payment_status, o.total_cents, "
+                        "o.refunded_cents, o.currency "
+                        "FROM orders o JOIN branches b ON b.id = o.branch_id "
+                        "WHERE o.id = :oid FOR UPDATE OF o"
+                    ),
+                    {"oid": order_id},
+                )
+                .mappings()
+                .first()
+            )
+            if not order:
+                raise NotFoundError("Order not found")
+
+            if order["status"] == OrderStatus.CANCELLED.value:
+                raise ValidationError("Cancelled orders cannot be refunded")
+
+            if order["payment_status"] not in (
+                PaymentStatus.PAID.value,
+                PaymentStatus.PARTIALLY_REFUNDED.value,
+            ):
+                raise ValidationError("Only paid or partially refunded orders can be refunded")
+
+            total_cents = int(order["total_cents"])
+            already_refunded = int(order["refunded_cents"])
+            remaining = total_cents - already_refunded
+            if amount_cents > remaining:
+                raise ValidationError(
+                    f"Refund amount ({amount_cents}) exceeds remaining refundable balance "
+                    f"({remaining})"
+                )
+
+            comm_reversal = calculate_commission_cents(amount_cents)
+            new_refunded = already_refunded + amount_cents
+            is_full = new_refunded == total_cents
+            actual_restock = bool(restock_items and is_full)
+            new_pst = (
+                PaymentStatus.REFUNDED.value if is_full else PaymentStatus.PARTIALLY_REFUNDED.value
+            )
+            new_ost = OrderStatus.REFUNDED.value if is_full else str(order["status"])
+
+            refund_row = (
+                conn.execute(
+                    text(
+                        "INSERT INTO order_refunds "
+                        "(id, company_id, order_id, branch_id, amount_cents, "
+                        "commission_reversal_cents, reason, restock_items, refunded_by_email) "
+                        "VALUES (:id, :cid, :oid, :bid, :amt, "
+                        ":comm_rev, :reason, :restock, :email) "
+                        "RETURNING id, order_id, branch_id, amount_cents, "
+                        "commission_reversal_cents, reason, restock_items, refunded_by_email, "
+                        "created_at"
+                    ),
+                    {
+                        "id": refund_id,
+                        "cid": ctx.company_id,
+                        "oid": order_id,
+                        "bid": order["branch_id"],
+                        "amt": amount_cents,
+                        "comm_rev": comm_reversal,
+                        "reason": clean_reason,
+                        "restock": actual_restock,
+                        "email": refunded_by_email,
+                    },
+                )
+                .mappings()
+                .one()
+            )
+
+            conn.execute(
+                text(
+                    "UPDATE orders SET refunded_cents = :rc, payment_status = :pst, "
+                    "status = :ost, updated_at = NOW() WHERE id = :oid"
+                ),
+                {"rc": new_refunded, "pst": new_pst, "ost": new_ost, "oid": order_id},
+            )
+
+            if actual_restock:
+                order_items = (
+                    conn.execute(
+                        text(
+                            "SELECT product_id, quantity FROM order_items "
+                            "WHERE order_id = :oid AND product_id IS NOT NULL"
+                        ),
+                        {"oid": order_id},
+                    )
+                    .mappings()
+                    .all()
+                )
+                for item in order_items:
+                    conn.execute(
+                        text("UPDATE products SET stock_qty = stock_qty + :qty WHERE id = :pid"),
+                        {"qty": int(item["quantity"]), "pid": item["product_id"]},
+                    )
+
+            order_branch_uuid = UUID(str(order["branch_id"]))
+            branch_name = str(order["branch_name"])
+            order_number = str(order["order_number"])
+            customer_email = str(order["customer_email"])
+            currency = str(order["currency"])
+
+            journal_lines: list[tuple[str, int, int, str]] = [
+                ("4900", amount_cents, 0, f"Customer refund {order_number}"),
+                ("1120", 0, amount_cents, f"Cash refund payout {order_number}"),
+            ]
+            if comm_reversal > 0:
+                journal_lines.append(
+                    ("2150", comm_reversal, 0, "Reversal of 1% commission payable")
+                )
+                journal_lines.append(
+                    ("5200", 0, comm_reversal, "Reversal of 1% commission expense")
+                )
+
+            journal_res = SqlAlchemyAccountingRepository().post_balanced_journal(
+                ctx=ctx,
+                branch_id=order_branch_uuid,
+                reference_type="commerce_order_refund",
+                reference_id=refund_id,
+                description=f"Order {order_number} refund ({new_pst}): {clean_reason}",
+                lines=journal_lines,
+                entry_date=today_date,
+                conn=conn,
+            )
+
+            refund_dict = {
+                "id": str(refund_row["id"]),
+                "order_id": str(refund_row["order_id"]),
+                "branch_id": str(refund_row["branch_id"]),
+                "amount_cents": int(refund_row["amount_cents"]),
+                "commission_reversal_cents": int(refund_row["commission_reversal_cents"]),
+                "reason": str(refund_row["reason"]),
+                "restock_items": bool(refund_row["restock_items"]),
+                "refunded_by_email": str(refund_row["refunded_by_email"]),
+                "created_at": refund_row["created_at"].isoformat(),
+            }
+
+        SqlAlchemyBillingRepository().record_commission_accrual(
+            company_id=ctx.company_id,
+            branch_id=order_branch_uuid,
+            branch_name=branch_name,
+            order_id=order_id,
+            order_number=order_number,
+            entry_type="refund_reversal",
+            gross_amount_cents=amount_cents,
+            billing_month=period_month,
+        )
+
+        mail_adapter = mail or SmtpMailAdapter()
+        try:
+            mail_adapter.send_email(
+                to_email=customer_email,
+                subject=f"[{ctx.name}] Refund Processed for Order {order_number}",
+                body_text=(
+                    f"A refund of ${amount_cents / 100:.2f} {currency} has been processed for "
+                    f"order {order_number} ({branch_name}).\n"
+                    f"Payment status: {new_pst}\n"
+                    f"Total refunded: ${new_refunded / 100:.2f} / "
+                    f"${total_cents / 100:.2f} {currency}\n"
+                    f"Reason: {clean_reason}\n"
+                ),
+            )
+        except Exception:
+            logger.warning(
+                "Failed to send refund notification email for order %s",
+                order_number,
+                exc_info=True,
+            )
+
+        return {
+            "refund": refund_dict,
+            "order": {
+                "id": str(order_id),
+                "order_number": order_number,
+                "status": new_ost,
+                "payment_status": new_pst,
+                "total_cents": total_cents,
+                "refunded_cents": new_refunded,
+            },
+            "commission_reversal_cents": comm_reversal,
+            "journal": journal_res,
+        }
 
 
 @router.post("/api/storefront/orders", status_code=201)
@@ -741,5 +995,51 @@ def update_order_status(
     enforce_branch_scope(principal, ctx.slug, existing_branch_id)
     try:
         return repo.update_order_status(ctx, order_id, body.status, body.notes)
+    except DomainError as exc:
+        raise_http_from_domain(exc)
+
+
+@router.post("/api/admin/orders/{order_id}/refund", status_code=201)
+def refund_order(
+    order_id: UUID,
+    body: OrderRefundRequest,
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
+    principal: AuthPrincipal = Depends(require_company_permission(Permission.ORDERS_MANAGE)),
+    mail: SmtpMailAdapter = Depends(get_mail_adapter),
+) -> dict[str, Any]:
+    repo = SqlAlchemyCommerceRepository()
+    try:
+        order_branch_id = repo.get_order_branch_id(ctx, order_id)
+    except DomainError as exc:
+        raise_http_from_domain(exc)
+    enforce_branch_scope(principal, ctx.slug, order_branch_id)
+    try:
+        return repo.refund_order(
+            ctx=ctx,
+            order_id=order_id,
+            amount_cents=body.amount_cents,
+            reason=body.reason,
+            restock_items=body.restock_items,
+            refunded_by_email=principal.email,
+            mail=mail,
+        )
+    except DomainError as exc:
+        raise_http_from_domain(exc)
+
+
+@router.get("/api/admin/orders/{order_id}/refunds")
+def list_order_refunds(
+    order_id: UUID,
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
+    principal: AuthPrincipal = Depends(require_company_permission(Permission.ORDERS_READ)),
+) -> list[dict[str, Any]]:
+    repo = SqlAlchemyCommerceRepository()
+    try:
+        order_branch_id = repo.get_order_branch_id(ctx, order_id)
+    except DomainError as exc:
+        raise_http_from_domain(exc)
+    enforce_branch_scope(principal, ctx.slug, order_branch_id)
+    try:
+        return repo.list_order_refunds(ctx, order_id)
     except DomainError as exc:
         raise_http_from_domain(exc)

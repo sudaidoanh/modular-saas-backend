@@ -92,11 +92,16 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 payment_status VARCHAR(32) NOT NULL DEFAULT 'unpaid',
                 total_cents INTEGER NOT NULL CHECK (total_cents >= 0),
                 commission_cents INTEGER NOT NULL DEFAULT 0 CHECK (commission_cents >= 0),
+                refunded_cents INTEGER NOT NULL DEFAULT 0 CHECK (refunded_cents >= 0),
                 currency VARCHAR(8) NOT NULL DEFAULT 'USD',
                 notes TEXT NOT NULL DEFAULT '',
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
+
+            ALTER TABLE {safe}.orders
+                ADD COLUMN IF NOT EXISTS refunded_cents INTEGER NOT NULL DEFAULT 0
+                CHECK (refunded_cents >= 0);
 
             CREATE TABLE IF NOT EXISTS {safe}.order_items (
                 id UUID PRIMARY KEY,
@@ -107,6 +112,20 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 sku VARCHAR(64) NOT NULL,
                 quantity INTEGER NOT NULL CHECK (quantity > 0),
                 unit_price_cents INTEGER NOT NULL CHECK (unit_price_cents >= 0)
+            );
+
+            CREATE TABLE IF NOT EXISTS {safe}.order_refunds (
+                id UUID PRIMARY KEY,
+                company_id UUID NOT NULL,
+                order_id UUID NOT NULL REFERENCES {safe}.orders(id) ON DELETE CASCADE,
+                branch_id UUID NOT NULL REFERENCES {safe}.branches(id) ON DELETE RESTRICT,
+                amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+                commission_reversal_cents INTEGER NOT NULL DEFAULT 0
+                    CHECK (commission_reversal_cents >= 0),
+                reason TEXT NOT NULL DEFAULT '',
+                restock_items BOOLEAN NOT NULL DEFAULT FALSE,
+                refunded_by_email VARCHAR(160) NOT NULL DEFAULT '',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
 
             CREATE TABLE IF NOT EXISTS {safe}.payment_ledger (
@@ -157,6 +176,14 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 memo VARCHAR(200) NOT NULL DEFAULT ''
             );
 
+            CREATE TABLE IF NOT EXISTS {safe}.accounting_period_locks (
+                id UUID PRIMARY KEY,
+                company_id UUID NOT NULL,
+                period_month VARCHAR(7) NOT NULL UNIQUE,
+                locked_by_email VARCHAR(160) NOT NULL DEFAULT '',
+                locked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+
             CREATE TABLE IF NOT EXISTS {safe}.employees (
                 id UUID PRIMARY KEY,
                 company_id UUID NOT NULL,
@@ -169,6 +196,21 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 monthly_salary_cents INTEGER NOT NULL CHECK (monthly_salary_cents >= 0),
                 status VARCHAR(24) NOT NULL DEFAULT 'active',
                 hired_at DATE NOT NULL DEFAULT CURRENT_DATE
+            );
+
+            CREATE TABLE IF NOT EXISTS {safe}.payroll_runs (
+                id UUID PRIMARY KEY,
+                company_id UUID NOT NULL,
+                branch_id UUID NOT NULL REFERENCES {safe}.branches(id) ON DELETE RESTRICT,
+                pay_month VARCHAR(7) NOT NULL,
+                employee_count INTEGER NOT NULL CHECK (employee_count > 0),
+                total_salary_cents BIGINT NOT NULL CHECK (total_salary_cents > 0),
+                journal_entry_id UUID NOT NULL REFERENCES {safe}.journal_entries(id)
+                    ON DELETE RESTRICT,
+                status VARCHAR(24) NOT NULL DEFAULT 'posted',
+                run_by_email VARCHAR(160) NOT NULL DEFAULT '',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                UNIQUE (pay_month, branch_id)
             );
 
             CREATE TABLE IF NOT EXISTS {safe}.lookup_records (
