@@ -21,7 +21,7 @@ from tests.conftest import login_as
 
 def test_team_manage_permission_and_enforce_branch_scope() -> None:
     assert Permission.TEAM_MANAGE == "team:manage"
-    assert has_permission(Role.PLATFORM_ADMIN, Permission.TEAM_MANAGE)
+    assert not has_permission(Role.PLATFORM_ADMIN, Permission.TEAM_MANAGE)
     assert has_permission(Role.COMPANY_OWNER, Permission.TEAM_MANAGE)
     assert not has_permission(Role.BRANCH_MANAGER, Permission.TEAM_MANAGE)
     assert not has_permission(Role.ACCOUNTANT, Permission.TEAM_MANAGE)

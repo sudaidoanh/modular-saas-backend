@@ -41,6 +41,14 @@ CONTROL_PLANE_ADMIN_TX_ALLOWLIST: frozenset[str] = frozenset(
     }
 )
 
+OWNER_TX_REPO_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "app/platform/companies/infrastructure/repository.py",
+        "app/platform/billing/infrastructure/owner_billing_repository.py",
+        "app/platform/billing/infrastructure/owner_retention_repository.py",
+    }
+)
+
 SHARED_INFRA_ADMIN_TX_ALLOWLIST_PREFIX: str = "app/shared_kernel/infrastructure/db/"
 
 BOOTSTRAP_DB_ALLOWLIST: frozenset[str] = frozenset(
@@ -55,6 +63,15 @@ ALL_DB_SESSION_CALLS: frozenset[str] = frozenset(
         "company_session",
         "control_session",
         "admin_transaction",
+        "owner_transaction",
+        "owner_company_read_session",
+    }
+)
+
+OWNER_TX_CALLS: frozenset[str] = frozenset(
+    {
+        "owner_transaction",
+        "owner_company_read_session",
     }
 )
 
@@ -338,7 +355,13 @@ def _match_forbidden_db_call(
         or any(c.startswith("sqlalchemy.") and c.endswith(".text") for c in candidates)
     ):
         return "text"
-    for name in ("company_session", "control_session", "admin_transaction"):
+    for name in (
+        "company_session",
+        "control_session",
+        "admin_transaction",
+        "owner_transaction",
+        "owner_company_read_session",
+    ):
         if name in forbidden_names and (
             parts[-1] == name or any(c == name or c.endswith(f".{name}") for c in candidates)
         ):
@@ -555,6 +578,27 @@ def _check_admin_transaction_calls(
                             "Call to 'admin_transaction()' is forbidden outside "
                             "control-plane allowlist"
                         ),
+                    )
+                )
+    return violations
+
+
+def _check_owner_transaction_calls(
+    tree: ast.AST,
+    symbol_map: dict[str, set[str]],
+    norm_rel: str,
+) -> list[Violation]:
+    violations: list[Violation] = []
+    for call_node in ast.walk(tree):
+        if isinstance(call_node, ast.Call):
+            matched = _match_forbidden_db_call(call_node, symbol_map, OWNER_TX_CALLS)
+            if matched is not None:
+                violations.append(
+                    Violation(
+                        file=norm_rel,
+                        line=call_node.lineno,
+                        rule="ARCH604",
+                        message=(f"Call to '{matched}()' is forbidden outside DB-owner allowlist"),
                     )
                 )
     return violations
@@ -826,6 +870,8 @@ def scan_file(path: Path, rel_path: str) -> list[Violation]:
         violations.extend(_check_router_decorators(tree, router_vars, norm_rel, "ARCH603", role))
         if norm_rel not in CONTROL_PLANE_ADMIN_TX_ALLOWLIST:
             violations.extend(_check_admin_transaction_calls(tree, symbol_map, norm_rel))
+        if norm_rel not in OWNER_TX_REPO_ALLOWLIST:
+            violations.extend(_check_owner_transaction_calls(tree, symbol_map, norm_rel))
 
     elif role == "shared_infrastructure":
         violations.extend(_check_fastapi_imports(imports, norm_rel, "ARCH605", role))
@@ -833,6 +879,7 @@ def scan_file(path: Path, rel_path: str) -> list[Violation]:
         violations.extend(_check_router_decorators(tree, router_vars, norm_rel, "ARCH605", role))
         if not norm_rel.startswith(SHARED_INFRA_ADMIN_TX_ALLOWLIST_PREFIX):
             violations.extend(_check_admin_transaction_calls(tree, symbol_map, norm_rel))
+            violations.extend(_check_owner_transaction_calls(tree, symbol_map, norm_rel))
 
     elif role == "domain":
         seen_framework_lines: set[int] = set()

@@ -12,7 +12,13 @@ from app.organization.identity.infrastructure.repository import (
     SqlAlchemyIdentityRepository,
     serialize_principal,
 )
-from app.shared_kernel.domain.exceptions import AuthenticationError, RateLimitError
+from app.shared_kernel.domain.constants import AuthRealm
+from app.shared_kernel.domain.exceptions import (
+    AuthenticationError,
+    AuthorizationError,
+    RateLimitError,
+    ValidationError,
+)
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.config import get_settings
 from app.shared_kernel.infrastructure.security.rate_limiter import security_rate_limiter
@@ -32,8 +38,26 @@ class IdentityApplicationService:
         self._audit = audit or SqlAlchemyAuditRepository()
         self._outbox = outbox or SqlAlchemyOutboxRepository()
 
-    def login(self, email: str, password: str, *, client_ip: str = "unknown") -> dict[str, Any]:
+    def login(
+        self,
+        email: str,
+        password: str,
+        *,
+        client_ip: str = "unknown",
+        auth_realm: str | None = None,
+        company_slug: str | None = None,
+    ) -> dict[str, Any]:
         norm_email = email.strip().lower()
+        norm_realm = auth_realm.strip().lower() if auth_realm and auth_realm.strip() else None
+        if norm_realm is not None and norm_realm not in {
+            AuthRealm.PLATFORM.value,
+            AuthRealm.TENANT.value,
+        }:
+            raise ValidationError(f"Unsupported auth realm '{auth_realm}'")
+        norm_company_slug = (
+            company_slug.strip().lower() if company_slug and company_slug.strip() else None
+        )
+
         settings = get_settings()
         if settings.rate_limit_enabled:
             allowed, retry_after = security_rate_limiter.check_and_record(
@@ -55,7 +79,7 @@ class IdentityApplicationService:
                 )
 
         try:
-            return self._identity.authenticate(email, password)
+            auth_result = self._identity.authenticate(email, password)
         except AuthenticationError:
             logger.warning(
                 "security.auth.login_failed email=%s client_ip=%s",
@@ -63,6 +87,19 @@ class IdentityApplicationService:
                 sanitize_log_value(client_ip),
             )
             raise
+
+        user_data = auth_result["user"]
+        is_platform = bool(user_data.get("is_platform_admin", False))
+        if norm_realm == AuthRealm.PLATFORM.value and not is_platform:
+            raise AuthorizationError("Tenant accounts cannot sign in to the Platform console")
+        if norm_realm == AuthRealm.TENANT.value:
+            if is_platform:
+                raise AuthorizationError("Platform accounts cannot sign in to tenant workspaces")
+            memberships = user_data.get("memberships") or {}
+            if norm_company_slug and norm_company_slug not in memberships:
+                raise AuthorizationError("Account does not belong to this tenant workspace")
+
+        return auth_result
 
     def get_me(self, principal: AuthPrincipal) -> dict[str, Any]:
         return serialize_principal(principal)

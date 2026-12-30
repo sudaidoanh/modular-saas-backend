@@ -32,10 +32,21 @@ router = APIRouter(tags=["identity"])
 
 
 @router.post("/api/auth/login")
-def login(body: LoginRequest, request: Request) -> dict[str, Any]:
+def login(
+    body: LoginRequest,
+    request: Request,
+    x_auth_realm: str | None = Header(default=None, alias="X-Auth-Realm"),
+    x_company_slug: str | None = Header(default=None, alias="X-Company-Slug"),
+) -> dict[str, Any]:
     client_ip = request.client.host if request.client and request.client.host else "unknown"
     try:
-        return IdentityApplicationService().login(body.email, body.password, client_ip=client_ip)
+        return IdentityApplicationService().login(
+            body.email,
+            body.password,
+            client_ip=client_ip,
+            auth_realm=x_auth_realm,
+            company_slug=x_company_slug,
+        )
     except DomainError as exc:
         raise_http_from_domain(exc)
 

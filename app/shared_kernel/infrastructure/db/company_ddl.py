@@ -4,7 +4,7 @@ import re
 
 from sqlalchemy import Connection, text
 
-from app.shared_kernel.domain.constants import APP_RUNTIME_ROLE, COMPANY_TABLES
+from app.shared_kernel.domain.constants import APP_RUNTIME_ROLE, COMPANY_TABLES, DB_OWNER_ROLE
 
 SAFE_SCHEMA_RE = re.compile(r"^company_[a-z0-9_]{2,64}$")
 
@@ -461,13 +461,14 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
         )
     )
 
-    conn.execute(text(f"GRANT USAGE ON SCHEMA {safe} TO {APP_RUNTIME_ROLE}"))
+    conn.execute(text(f"GRANT USAGE ON SCHEMA {safe} TO {APP_RUNTIME_ROLE}, {DB_OWNER_ROLE}"))
     conn.execute(
         text(
             f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {safe} "
             f"TO {APP_RUNTIME_ROLE}"
         )
     )
+    conn.execute(text(f"GRANT ALL ON ALL TABLES IN SCHEMA {safe} TO {DB_OWNER_ROLE}"))
 
     for table in COMPANY_TABLES:
         conn.execute(text(f"ALTER TABLE {safe}.{table} ENABLE ROW LEVEL SECURITY"))
@@ -482,6 +483,18 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                     company_id = NULLIF(current_setting('app.current_company_id', true), '')::uuid
                 )
                 WITH CHECK (
+                    company_id = NULLIF(current_setting('app.current_company_id', true), '')::uuid
+                )
+                """
+            )
+        )
+        conn.execute(text(f"DROP POLICY IF EXISTS owner_isolation_read_policy ON {safe}.{table}"))
+        conn.execute(
+            text(
+                f"""
+                CREATE POLICY owner_isolation_read_policy ON {safe}.{table}
+                FOR SELECT TO {DB_OWNER_ROLE}
+                USING (
                     company_id = NULLIF(current_setting('app.current_company_id', true), '')::uuid
                 )
                 """

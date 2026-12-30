@@ -297,14 +297,14 @@ def test_team_welcome_email_branch_reassignment_and_edge_validations(client: Tes
         == 422
     )
 
-    # Platform admin also has Permission.TEAM_MANAGE
+    # Platform admin is strictly isolated from tenant workspaces -> 403
     platform_token = login_as(client, "platform@nexus.dev")
     assert (
         client.get(
             "/api/admin/team",
             headers={"Authorization": f"Bearer {platform_token}", "X-Company-Slug": "kuro-group"},
         ).status_code
-        == 200
+        == 403
     )
 
     branches = client.get("/api/admin/branches", headers=owner_headers).json()
@@ -438,7 +438,8 @@ def test_invite_blocks_cross_tenant_and_platform_admin_linking(client: TestClien
         )
         assert platform_resp.status_code == 409, platform_resp.text
         assert (
-            platform_resp.json()["detail"] == "Email is already registered to an existing account"
+            platform_resp.json()["detail"]
+            == "Platform administrator accounts cannot be added to tenant workspaces"
         )
         assert "Doanh Su" not in platform_resp.text
 

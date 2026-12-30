@@ -5,17 +5,67 @@ from contextlib import contextmanager
 
 from sqlalchemy import Connection, text
 
-from app.shared_kernel.domain.constants import APP_RUNTIME_ROLE
+from app.shared_kernel.domain.constants import APP_RUNTIME_ROLE, DB_OWNER_ROLE
 from app.shared_kernel.domain.exceptions import TenantIsolationError
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.company_ddl import assert_safe_schema_name
-from app.shared_kernel.infrastructure.db.engine import get_admin_engine, get_app_engine
+from app.shared_kernel.infrastructure.db.engine import (
+    get_admin_engine,
+    get_app_engine,
+    get_owner_engine,
+)
 
 
 @contextmanager
 def admin_transaction() -> Iterator[Connection]:
     """Control-plane & DDL transaction (msb_admin). Never use for runtime company queries."""
     with get_admin_engine().begin() as conn:
+        yield conn
+
+
+@contextmanager
+def owner_transaction() -> Iterator[Connection]:
+    """Fail-closed DB-owner transaction (msb_owner) for tenant DDL, retention & billing workers."""
+    with get_owner_engine().begin() as conn:
+        db_user = str(conn.execute(text("SELECT current_user")).scalar_one())
+        if db_user != DB_OWNER_ROLE:
+            raise TenantIsolationError(f"Fail-closed: expected role {DB_OWNER_ROLE}, got {db_user}")
+        yield conn
+
+
+@contextmanager
+def owner_company_read_session(company_ctx: CompanyContext) -> Iterator[Connection]:
+    """Fail-closed read-only company transaction executed by msb_owner."""
+    safe_schema = assert_safe_schema_name(company_ctx.schema_name)
+
+    with get_owner_engine().begin() as conn:
+        conn.execute(text("SET TRANSACTION READ ONLY"))
+        conn.execute(text(f"SET LOCAL search_path TO {safe_schema}, public"))
+        conn.execute(
+            text("SELECT set_config('app.current_company_id', :cid, true)"),
+            {"cid": str(company_ctx.company_id)},
+        )
+
+        row = conn.execute(
+            text(
+                "SELECT current_user, current_setting('search_path'), "
+                "current_setting('app.current_company_id', true)"
+            )
+        ).one()
+        db_user, active_path, active_cid = str(row[0]), str(row[1]), str(row[2])
+        first_schema = active_path.split(",")[0].strip().strip('"')
+
+        if db_user != DB_OWNER_ROLE:
+            raise TenantIsolationError(f"Fail-closed: expected role {DB_OWNER_ROLE}, got {db_user}")
+        if first_schema != safe_schema:
+            raise TenantIsolationError(
+                f"Fail-closed: search_path mismatch ({active_path} != {safe_schema})"
+            )
+        if active_cid != str(company_ctx.company_id):
+            raise TenantIsolationError(
+                f"Fail-closed: app.current_company_id mismatch ({active_cid})"
+            )
+
         yield conn
 
 
