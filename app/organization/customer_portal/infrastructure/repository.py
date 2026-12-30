@@ -70,6 +70,7 @@ class SqlAlchemyCustomerPortalRepository:
                     ") "
                     "AND consumed_at IS NULL "
                     "AND expires_at > NOW() "
+                    "AND failed_attempts < :max_att_outer "
                     "RETURNING id"
                 ),
                 {
@@ -77,6 +78,7 @@ class SqlAlchemyCustomerPortalRepository:
                     "email": norm_email,
                     "chash": code_hash,
                     "max_att": max_failed_attempts,
+                    "max_att_outer": max_failed_attempts,
                 },
             ).first()
             if consumed is not None:
@@ -97,7 +99,8 @@ class SqlAlchemyCustomerPortalRepository:
                     "      AND consumed_at IS NULL "
                     "      AND expires_at > NOW() "
                     "    ORDER BY created_at DESC LIMIT 1"
-                    ")"
+                    ") "
+                    "AND consumed_at IS NULL"
                 ),
                 {
                     "cid_fail": ctx.company_id,

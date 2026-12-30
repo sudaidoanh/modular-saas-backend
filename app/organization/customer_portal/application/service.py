@@ -20,6 +20,7 @@ from app.shared_kernel.infrastructure.config import get_settings
 from app.shared_kernel.infrastructure.mail.smtp_mail import SmtpMailAdapter
 from app.shared_kernel.infrastructure.security.jwt_service import create_customer_portal_token
 from app.shared_kernel.infrastructure.security.rate_limiter import security_rate_limiter
+from app.shared_kernel.infrastructure.security.sanitizers import sanitize_log_value
 
 logger = logging.getLogger(__name__)
 
@@ -57,8 +58,8 @@ class CustomerPortalApplicationService:
             if not allowed:
                 logger.warning(
                     "security.auth.otp_request_rate_limited company=%s email=%s retry_after=%s",
-                    ctx.slug,
-                    norm_email,
+                    sanitize_log_value(ctx.slug),
+                    sanitize_log_value(norm_email),
                     retry_after,
                 )
                 raise RateLimitError(
@@ -85,8 +86,8 @@ class CustomerPortalApplicationService:
         except Exception:
             logger.warning(
                 "Failed to deliver customer OTP email to %s for company %s",
-                norm_email,
-                ctx.slug,
+                sanitize_log_value(norm_email),
+                sanitize_log_value(ctx.slug),
             )
 
         response: dict[str, Any] = {
@@ -111,8 +112,8 @@ class CustomerPortalApplicationService:
             if not allowed:
                 logger.warning(
                     "security.auth.otp_verify_rate_limited company=%s email=%s retry_after=%s",
-                    ctx.slug,
-                    norm_email,
+                    sanitize_log_value(ctx.slug),
+                    sanitize_log_value(norm_email),
                     retry_after,
                 )
                 raise RateLimitError(
@@ -130,8 +131,8 @@ class CustomerPortalApplicationService:
         ):
             logger.warning(
                 "security.auth.otp_verify_failed company=%s email=%s",
-                ctx.slug,
-                norm_email,
+                sanitize_log_value(ctx.slug),
+                sanitize_log_value(norm_email),
             )
             raise AuthenticationError("Invalid or expired verification code")
 

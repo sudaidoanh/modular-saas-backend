@@ -22,6 +22,10 @@ class ForbiddenRoleError(DomainError):
     """Raised when a principal lacks required RBAC permission."""
 
 
+class AuthorizationError(DomainError):
+    """Raised when an action is forbidden by security or environment policy."""
+
+
 class TenantIsolationError(DomainError):
     """Raised by the fail-closed PostgreSQL session guard."""
 

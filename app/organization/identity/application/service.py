@@ -16,6 +16,7 @@ from app.shared_kernel.domain.exceptions import AuthenticationError, RateLimitEr
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.config import get_settings
 from app.shared_kernel.infrastructure.security.rate_limiter import security_rate_limiter
+from app.shared_kernel.infrastructure.security.sanitizers import sanitize_log_value
 
 logger = logging.getLogger(__name__)
 
@@ -44,8 +45,8 @@ class IdentityApplicationService:
             if not allowed:
                 logger.warning(
                     "security.auth.login_rate_limited email=%s client_ip=%s retry_after=%s",
-                    norm_email,
-                    client_ip,
+                    sanitize_log_value(norm_email),
+                    sanitize_log_value(client_ip),
                     retry_after,
                 )
                 raise RateLimitError(
@@ -58,8 +59,8 @@ class IdentityApplicationService:
         except AuthenticationError:
             logger.warning(
                 "security.auth.login_failed email=%s client_ip=%s",
-                norm_email,
-                client_ip,
+                sanitize_log_value(norm_email),
+                sanitize_log_value(client_ip),
             )
             raise
 

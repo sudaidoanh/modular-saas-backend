@@ -61,8 +61,15 @@ def sanitize_csv_cell(value: Any) -> str:
     if text_val.startswith(_CSV_DANGEROUS_LEADING):
         return f"'{text_val}"
 
-    stripped_leading = text_val.lstrip(" \t\r\n")
+    stripped_leading = text_val.lstrip()
     if stripped_leading.startswith(_CSV_DANGEROUS_AFTER_SPACE):
         return f"'{text_val}"
 
     return text_val
+
+
+def sanitize_log_value(value: Any) -> str:
+    """Strip CR, LF, and NUL characters to prevent log-injection / forged entries (OWASP A09)."""
+    if value is None:
+        return ""
+    return str(value).replace("\r", "").replace("\n", "").replace("\x00", "")

@@ -10,9 +10,10 @@ from app.platform.billing.infrastructure.repository import SqlAlchemyBillingRepo
 from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
 from app.platform.payments.application.use_cases import UnifiedPaymentWebhookUseCase
 from app.platform.plans.infrastructure.repository import SqlAlchemyPlanRepository
-from app.shared_kernel.domain.exceptions import NotFoundError
+from app.shared_kernel.domain.exceptions import AuthorizationError, NotFoundError
 from app.shared_kernel.domain.ports import MailPort, PaymentGatewayPort
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.config import get_settings
 from app.shared_kernel.infrastructure.db.migrations import get_migration_status, run_all_migrations
 
 
@@ -135,6 +136,8 @@ class PlatformApplicationService:
         gateway: PaymentGatewayPort,
         mail: MailPort,
     ) -> dict[str, Any]:
+        if get_settings().environment.strip().lower() == "production":
+            raise AuthorizationError("Sandbox payment simulation is disabled in production")
         raw = json.dumps(payload).encode("utf-8")
         sig = gateway.sign_webhook_payload(raw)
         result = UnifiedPaymentWebhookUseCase(gateway, mail).execute(ctx, raw, sig)

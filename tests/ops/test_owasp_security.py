@@ -27,9 +27,13 @@ from app.shared_kernel.infrastructure.security.jwt_service import (
     hash_password,
     verify_password,
 )
-from app.shared_kernel.infrastructure.security.rate_limiter import security_rate_limiter
+from app.shared_kernel.infrastructure.security.rate_limiter import (
+    SlidingWindowRateLimiter,
+    security_rate_limiter,
+)
 from app.shared_kernel.infrastructure.security.sanitizers import (
     sanitize_csv_cell,
+    sanitize_log_value,
     validate_safe_url,
 )
 from tests.conftest import login_as
@@ -195,6 +199,27 @@ def test_a02_production_secret_fail_closed_and_pbkdf2_hashing() -> None:
             )
         )
 
+    # Production with whitespace-padded dev default secrets -> RuntimeError
+    with pytest.raises(RuntimeError, match="jwt_secret"):
+        validate_production_security(
+            Settings(
+                environment="production",
+                jwt_secret="  dev-modular-saas-jwt-secret-change-in-prod  ",
+                payment_webhook_secret=strong_wh,
+                allow_sandbox_otp_hint=False,
+            )
+        )
+
+    with pytest.raises(RuntimeError, match="payment_webhook_secret"):
+        validate_production_security(
+            Settings(
+                environment="production",
+                jwt_secret=strong_jwt,
+                payment_webhook_secret="  dev-sandbox-hmac-secret-2026  ",
+                allow_sandbox_otp_hint=False,
+            )
+        )
+
     # Production with strong secrets & sandbox OTP disabled -> passes
     validate_production_security(
         Settings(
@@ -238,9 +263,13 @@ def test_a03_csv_formula_injection_neutralized() -> None:
     assert sanitize_csv_cell("@SUM(1+1)") == "'@SUM(1+1)"
     assert sanitize_csv_cell("\t=1+1") == "'\t=1+1"
     assert sanitize_csv_cell("\r=1+1") == "'\r=1+1"
+    assert sanitize_csv_cell("\f=CMD|' /C calc'!A0") == "'\f=CMD|' /C calc'!A0"
+    assert sanitize_csv_cell("\v+1+1") == "'\v+1+1"
+    assert sanitize_csv_cell("\u00a0=CMD|' /C calc'!A0") == "'\u00a0=CMD|' /C calc'!A0"
     assert sanitize_csv_cell("Normal Customer") == "Normal Customer"
     assert sanitize_csv_cell(12500) == "12500"
     assert sanitize_csv_cell(None) == ""
+    assert sanitize_log_value("user@test.com\r\nFORGED=1\x00") == "user@test.comFORGED=1"
 
     csv_bytes = AsyncJobsApplicationService._render_orders_csv(
         [
@@ -480,6 +509,21 @@ def test_a04_a05_security_headers_body_size_limit_and_prod_openapi_disabled(
         prod_client = TestClient(prod_app)
         assert prod_client.get("/docs").status_code == 404
         assert prod_client.get("/openapi.json").status_code == 404
+
+        # Production disables POST /api/payments/sandbox/simulate -> 403
+        sim_blocked = prod_client.post(
+            "/api/payments/sandbox/simulate",
+            headers={"X-Company-Slug": "kuro-group"},
+            json={
+                "flow_type": "order",
+                "reference_id": str(uuid4()),
+                "intent_id": f"pi_{uuid4().hex[:10]}",
+                "event_type": "payment.succeeded",
+                "idempotency_key": f"prod-sim-{uuid4()}",
+            },
+        )
+        assert sim_blocked.status_code == 403, sim_blocked.text
+        assert "disabled in production" in sim_blocked.text.lower()
     finally:
         monkeypatch.delenv("ENVIRONMENT", raising=False)
         monkeypatch.delenv("JWT_SECRET", raising=False)
@@ -528,6 +572,32 @@ def test_a07_login_rate_limit_and_unknown_email_timing_guard(
     log_output = "\n".join(rec.getMessage() for rec in caplog.records)
     assert "security.auth.login_failed" in log_output
     assert secret_pw not in log_output
+
+    # Verify log-injection CR/LF characters in email are stripped from warning logs
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        injected_resp = client.post(
+            "/api/auth/login",
+            json={"email": "attacker@evil.test\r\nFAKE_AUDIT=admin", "password": "wrong"},
+        )
+        assert injected_resp.status_code == 401
+    for rec in caplog.records:
+        msg = rec.getMessage()
+        assert "\r" not in msg
+        assert "\n" not in msg
+
+
+def test_a04_rate_limiter_bounded_memory_under_key_flood() -> None:
+    limiter = SlidingWindowRateLimiter(max_keys=50)
+    for idx in range(250):
+        allowed, retry_after = limiter.check_and_record(
+            "auth_login", f"127.0.0.1:flood-{idx}@example.test", limit=5, window_seconds=60
+        )
+        assert allowed is True
+        assert retry_after == 0
+        assert limiter.tracked_key_count <= 50
+
+    assert limiter.tracked_key_count == 50
 
 
 def test_a07_otp_rate_limit_and_five_attempt_lockout(client: TestClient) -> None:

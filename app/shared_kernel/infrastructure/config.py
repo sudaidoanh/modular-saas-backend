@@ -76,18 +76,17 @@ def validate_production_security(settings: Settings) -> None:
     if settings.environment.strip().lower() != "production":
         return
 
-    if (
-        settings.jwt_secret == DEV_DEFAULT_JWT_SECRET
-        or len(settings.jwt_secret.strip()) < MIN_PRODUCTION_SECRET_LENGTH
-    ):
+    jwt_secret = settings.jwt_secret.strip()
+    if jwt_secret == DEV_DEFAULT_JWT_SECRET or len(jwt_secret) < MIN_PRODUCTION_SECRET_LENGTH:
         raise RuntimeError(
             "Production security error: jwt_secret must be a non-default secret "
             f"of at least {MIN_PRODUCTION_SECRET_LENGTH} characters"
         )
 
+    webhook_secret = settings.payment_webhook_secret.strip()
     if (
-        settings.payment_webhook_secret == DEV_DEFAULT_PAYMENT_WEBHOOK_SECRET
-        or len(settings.payment_webhook_secret.strip()) < MIN_PRODUCTION_SECRET_LENGTH
+        webhook_secret == DEV_DEFAULT_PAYMENT_WEBHOOK_SECRET
+        or len(webhook_secret) < MIN_PRODUCTION_SECRET_LENGTH
     ):
         raise RuntimeError(
             "Production security error: payment_webhook_secret must be a non-default secret "
