@@ -19,6 +19,7 @@ from app.shared_kernel.domain.exceptions import DomainError, NotFoundError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.cloud.factory import CloudServices
 from app.shared_kernel.infrastructure.config import get_settings
+from app.shared_kernel.infrastructure.db.migrations import get_migration_status, run_all_migrations
 from app.shared_kernel.infrastructure.mail.smtp_mail import SmtpMailAdapter
 from app.shared_kernel.infrastructure.payment.sandbox_gateway import SandboxPaymentGateway
 from app.shared_kernel.presentation.dependencies import (
@@ -166,6 +167,20 @@ def mark_overdue_billing_invoices(
     as_of = body.as_of_date if body else None
     rows = SqlAlchemyBillingRepository().mark_overdue_invoices(as_of)
     return {"overdue_count": len(rows), "invoices": rows}
+
+
+@router.get("/api/platform/migrations/status")
+def platform_migrations_status(
+    _admin: AuthPrincipal = Depends(require_platform_admin),
+) -> dict[str, Any]:
+    return get_migration_status()
+
+
+@router.post("/api/platform/migrations/run")
+def platform_migrations_run(
+    _admin: AuthPrincipal = Depends(require_platform_admin),
+) -> dict[str, Any]:
+    return run_all_migrations()
 
 
 @router.get("/api/admin/billing")

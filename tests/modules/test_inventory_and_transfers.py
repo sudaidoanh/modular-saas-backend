@@ -48,20 +48,20 @@ def test_20_forced_rls_tables_and_cors_exposes_total_count(client: TestClient) -
     assert layer3["passed"] is True
     assert layer3["all_tables_forced"] is True
     tables = {t["table_name"]: t for t in layer3["tables"]}
-    assert len(tables) == 20
+    assert len(tables) >= 22
     for new_table in ("branch_inventory", "stock_transfers"):
         assert new_table in tables
         assert tables[new_table]["rls_enabled"] is True
         assert tables[new_table]["rls_forced"] is True
 
-    # Verify volt-labs was also upgraded to 20 FORCE RLS tables and backfilled
+    # Verify volt-labs was also upgraded to >= 22 FORCE RLS tables and backfilled
     volt_token = login_as(client, "owner@volt.dev")
     volt_headers = {"Authorization": f"Bearer {volt_token}", "X-Company-Slug": "volt-labs"}
     volt_proof = client.get("/api/admin/isolation-proof", headers=volt_headers)
     assert volt_proof.status_code == 200, volt_proof.text
     volt_layer3 = volt_proof.json()["layer_3_force_rls"]
     assert volt_layer3["all_tables_forced"] is True
-    assert len(volt_layer3["tables"]) == 20
+    assert len(volt_layer3["tables"]) >= 22
 
     # Backfilled seeded products should appear in inventory matrix
     volt_inv = client.get("/api/admin/inventory", headers=volt_headers)

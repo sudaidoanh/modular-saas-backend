@@ -31,6 +31,8 @@ COMPANY_TABLES: tuple[str, ...] = (
     "lookup_orders",
     "blog_posts",
     "async_jobs",
+    "audit_logs",
+    "outbox_events",
 )
 
 

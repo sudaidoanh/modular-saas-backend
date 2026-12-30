@@ -291,6 +291,35 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
+
+            CREATE TABLE IF NOT EXISTS {safe}.audit_logs (
+                id UUID PRIMARY KEY,
+                company_id UUID NOT NULL,
+                branch_id UUID REFERENCES {safe}.branches(id) ON DELETE SET NULL,
+                actor_email VARCHAR(160) NOT NULL,
+                actor_role VARCHAR(40) NOT NULL DEFAULT '',
+                action VARCHAR(80) NOT NULL,
+                resource_type VARCHAR(64) NOT NULL,
+                resource_id VARCHAR(80) NOT NULL DEFAULT '',
+                metadata_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+
+            CREATE TABLE IF NOT EXISTS {safe}.outbox_events (
+                id UUID PRIMARY KEY,
+                company_id UUID NOT NULL,
+                aggregate_type VARCHAR(64) NOT NULL,
+                aggregate_id VARCHAR(80) NOT NULL,
+                event_type VARCHAR(80) NOT NULL,
+                payload_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+                status VARCHAR(24) NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+                max_attempts INTEGER NOT NULL DEFAULT 3 CHECK (max_attempts > 0),
+                last_error TEXT NOT NULL DEFAULT '',
+                available_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                processed_at TIMESTAMPTZ,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
             """
         )
     )

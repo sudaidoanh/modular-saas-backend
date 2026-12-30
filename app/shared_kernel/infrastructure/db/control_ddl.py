@@ -113,11 +113,26 @@ CREATE TABLE IF NOT EXISTS public.customer_otp_codes (
 CREATE INDEX IF NOT EXISTS idx_customer_otp_codes_lookup
     ON public.customer_otp_codes (company_id, lower(email), created_at DESC);
 
+CREATE TABLE IF NOT EXISTS public.schema_migration_history (
+    id UUID PRIMARY KEY,
+    target_schema VARCHAR(80) NOT NULL,
+    version VARCHAR(32) NOT NULL,
+    description VARCHAR(200) NOT NULL,
+    checksum VARCHAR(64) NOT NULL,
+    applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (target_schema, version)
+);
+
 GRANT USAGE ON SCHEMA public TO app_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.customer_otp_codes TO app_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.schema_migration_history TO app_runtime;
 """
 
 
-def init_control_plane(conn: Connection) -> None:
+def ensure_control_plane_tables(conn: Connection) -> None:
     conn.execute(text(CONTROL_PLANE_DDL))
+
+
+def init_control_plane(conn: Connection) -> None:
+    ensure_control_plane_tables(conn)

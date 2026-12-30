@@ -43,7 +43,7 @@ def test_k8s_probes_branches_and_three_layer_company_isolation(client: TestClien
     created_branch_id = created.json()["id"]
 
     try:
-        # Verify live 3-layer PostgreSQL isolation proof across all >= 20 company tables
+        # Verify live 3-layer PostgreSQL isolation proof across all >= 22 company tables
         proof = client.get("/api/admin/isolation-proof", headers=headers).json()
         assert proof["layer_1_schema"]["passed"] is True
         assert proof["layer_1_schema"]["schema_name"] == "company_kuro_group"
@@ -51,7 +51,7 @@ def test_k8s_probes_branches_and_three_layer_company_isolation(client: TestClien
         assert proof["layer_2_db_role"]["rolbypassrls"] is False
         assert proof["layer_3_force_rls"]["passed"] is True
         assert proof["layer_3_force_rls"]["all_tables_forced"] is True
-        assert len(proof["layer_3_force_rls"]["tables"]) >= 20
+        assert len(proof["layer_3_force_rls"]["tables"]) >= 22
         assert proof["layer_3_force_rls"]["spoofed_company_visible_branches"] == 0
         assert proof["layer_3_force_rls"]["cross_company_write_blocked"] is True
     finally:
