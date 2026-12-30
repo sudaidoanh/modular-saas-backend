@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.9.0](https://github.com/sudaidoanh/modular-saas-backend/compare/v0.8.0...v0.9.0) (2026-12-30)
+
+
+### Features
+
+* Phase 4A platform-tenant isolation, db_owner migrations, modular pricing & retention ([#15](https://github.com/sudaidoanh/modular-saas-backend/issues/15)) ([18f3f29](https://github.com/sudaidoanh/modular-saas-backend/commit/18f3f29f189ca2efc0d2f438fae2ca61b3d3c618))
+* Phase 4B dynamic auto-scaling outbox queue and realm-isolated WebSocket notifications ([#17](https://github.com/sudaidoanh/modular-saas-backend/issues/17)) ([fdb90b5](https://github.com/sudaidoanh/modular-saas-backend/commit/fdb90b5cdd728a7a3486d54d2c31c656e8d2b692))
+* Phase 4C Trace & Maintain (JIT read-only tech), realm-isolated messaging & Support Kanban ([#18](https://github.com/sudaidoanh/modular-saas-backend/issues/18)) ([e0877e9](https://github.com/sudaidoanh/modular-saas-backend/commit/e0877e9a60d2e51dc5b3810fff93cc7e13a2a5a3))
+
 ## [0.8.0](https://github.com/sudaidoanh/modular-saas-backend/compare/v0.7.0...v0.8.0) (2026-12-30)
 
 
