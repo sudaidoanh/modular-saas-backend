@@ -117,11 +117,25 @@ def test_validate_logo_upload_accepts_valid_and_rejects_xss_or_oversized() -> No
         b'<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><rect/></svg>',
         b'<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><div>x</div></foreignObject></svg>',
         b'<svg xmlns="http://www.w3.org/2000/svg"><a href="javascript:alert(1)">x</a></svg>',
+        b'<svg xmlns="http://www.w3.org/2000/svg"><a href="&#106;avascript:alert(1)">x</a></svg>',
+        b'<svg xmlns="http://www.w3.org/2000/svg"><a href="&#x6a;avascript:alert(1)">x</a></svg>',
+        b'<svg xmlns="http://www.w3.org/2000/svg"><a href="java&#x09;script:alert(1)">x</a></svg>',
         b'<svg xmlns="http://www.w3.org/2000/svg"><a href="vbscript:msgbox(1)">x</a></svg>',
         (
             b'<svg xmlns="http://www.w3.org/2000/svg">'
             b'<a href="data:text/html,<script>1</script>">x</a></svg>'
         ),
+        (
+            b'<svg xmlns="http://www.w3.org/2000/svg">'
+            b'<image href="data:image/svg+xml;base64,PHN2Zz4="/></svg>'
+        ),
+        b'<svg xmlns="http://www.w3.org/2000/svg"><iframe src="https://evil.example"/></svg>',
+        b'<svg xmlns="http://www.w3.org/2000/svg"><embed src="https://evil.example"/></svg>',
+        b'<svg xmlns="http://www.w3.org/2000/svg"><object data="https://evil.example"/></svg>',
+        b'<?xml version="1.0"?><!DOCTYPE svg [<!ENTITY xxe "boom">]><svg>&xxe;</svg>',
+        b'<svg xmlns="http://www.w3.org/2000/svg"><animate attributeName="href"/></svg>',
+        b'<svg xmlns="http://www.w3.org/2000/svg"><set attributeName="onbegin" to="1"/></svg>',
+        b'<svg xmlns="http://www.w3.org/2000/svg"><use href="https://evil.example/x.svg#a"/></svg>',
     ]
     for payload in bad_samples:
         with pytest.raises(ValidationError):
@@ -145,6 +159,33 @@ def test_workspace_logo_upload_and_public_serving_security(client: TestClient) -
             (
                 "evil-onload.svg",
                 b'<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><rect/></svg>',
+                "image/svg+xml",
+            ),
+            (
+                "evil-entity-js.svg",
+                b'<svg xmlns="http://www.w3.org/2000/svg">'
+                b'<a href="&#106;avascript:alert(1)">x</a></svg>',
+                "image/svg+xml",
+            ),
+            (
+                "evil-xxe-entity.svg",
+                b'<?xml version="1.0"?><!DOCTYPE svg [<!ENTITY x "1">]><svg>&x;</svg>',
+                "image/svg+xml",
+            ),
+            (
+                "evil-iframe.svg",
+                b'<svg xmlns="http://www.w3.org/2000/svg"><iframe src="x"/></svg>',
+                "image/svg+xml",
+            ),
+            (
+                "evil-animate.svg",
+                b'<svg xmlns="http://www.w3.org/2000/svg"><animate attributeName="href"/></svg>',
+                "image/svg+xml",
+            ),
+            (
+                "evil-data-svg.svg",
+                b'<svg xmlns="http://www.w3.org/2000/svg">'
+                b'<image href="data:image/svg+xml;base64,PHN2Zz4="/></svg>',
                 "image/svg+xml",
             ),
             (
@@ -231,7 +272,7 @@ def test_workspace_logo_upload_and_public_serving_security(client: TestClient) -
             == 404
         )
     finally:
-        client.put(
+        restore_resp = client.put(
             "/api/admin/workspace/ui",
             headers=headers,
             json={
@@ -255,6 +296,7 @@ def test_workspace_logo_upload_and_public_serving_security(client: TestClient) -
                 "translations": orig["translations"],
             },
         )
+        assert restore_resp.status_code == 200, restore_resp.text
 
 
 def test_workspace_logo_missing_in_storage_returns_404(
@@ -268,6 +310,99 @@ def test_workspace_logo_missing_in_storage_returns_404(
     monkeypatch.setattr(LocalObjectStorageAdapter, "get_object", _missing)
     resp = client.get("/api/public/workspace/logo", params={"company": "kuro-group"})
     assert resp.status_code == 404
+
+
+def test_workspace_logo_corrupt_or_tampered_metadata_returns_404(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.shared_kernel.infrastructure.cloud.local_adapters import LocalObjectStorageAdapter
+
+    tampered_payloads = [
+        b'["not-a-dict"]',
+        b'{"key": "kuro-group/branding/logo.html", "content_type": "text/html"}',
+        b'{"key": "kuro-group/branding/logo.svg", "content_type": "text/html"}',
+        b'{"key": "volt-labs/branding/logo.png", "content_type": "image/png"}',
+        b'{"key": "kuro-group/branding/../secrets.png", "content_type": "image/png"}',
+    ]
+    for raw_meta in tampered_payloads:
+        monkeypatch.setattr(
+            LocalObjectStorageAdapter,
+            "get_object",
+            lambda _self, _bucket, _key, payload=raw_meta: payload,
+        )
+        resp = client.get("/api/public/workspace/logo", params={"company": "kuro-group"})
+        assert resp.status_code == 404, (
+            f"Expected 404 for meta {raw_meta!r}, got {resp.status_code}"
+        )
+
+
+def test_seed_backfill_preserves_custom_admin_translations_and_logo(client: TestClient) -> None:
+    headers = _owner_headers(client, "kuro-group")
+    orig = client.get("/api/admin/workspace/ui", headers=headers).json()
+    custom_logo = "/images/custom-admin-logo.svg"
+    custom_translations = {
+        "en": {"brand_name": "Kuro Custom Brand", "tagline": "Custom EN Tagline"},
+        "vi": {"brand_name": "Kuro Tùy Chỉnh", "tagline": "Khẩu hiệu tùy chỉnh"},
+    }
+    try:
+        upd = client.put(
+            "/api/admin/workspace/ui",
+            headers=headers,
+            json={
+                "brand_name": orig["brand_name"],
+                "tagline": orig["tagline"],
+                "accent_color": orig["accent_color"],
+                "surface_theme": orig["surface_theme"],
+                "logo_url": custom_logo,
+                "seo_title": orig["seo_title"],
+                "seo_description": orig["seo_description"],
+                "seo_keywords": orig["seo_keywords"],
+                "header_menu": orig["header_menu"],
+                "homepage_blocks": orig["homepage_blocks"],
+                "sidebar_items": orig["sidebar_items"],
+                "dashboard_panels": orig["dashboard_panels"],
+                "show_storefront_sidebar": orig["show_storefront_sidebar"],
+                "storefront_sidebar": orig["storefront_sidebar"],
+                "home_featured_limit": orig["home_featured_limit"],
+                "home_blog_limit": orig["home_blog_limit"],
+                "home_lookup_limit": orig["home_lookup_limit"],
+                "translations": custom_translations,
+            },
+        )
+        assert upd.status_code == 200, upd.text
+
+        # Re-run startup seed/backfill -> custom admin values MUST NOT be overwritten
+        bootstrap_and_seed()
+
+        after = client.get("/api/admin/workspace/ui", headers=headers).json()
+        assert after["logo_url"] == custom_logo
+        assert after["translations"] == custom_translations
+    finally:
+        restore = client.put(
+            "/api/admin/workspace/ui",
+            headers=headers,
+            json={
+                "brand_name": orig["brand_name"],
+                "tagline": orig["tagline"],
+                "accent_color": orig["accent_color"],
+                "surface_theme": orig["surface_theme"],
+                "logo_url": orig["logo_url"],
+                "seo_title": orig["seo_title"],
+                "seo_description": orig["seo_description"],
+                "seo_keywords": orig["seo_keywords"],
+                "header_menu": orig["header_menu"],
+                "homepage_blocks": orig["homepage_blocks"],
+                "sidebar_items": orig["sidebar_items"],
+                "dashboard_panels": orig["dashboard_panels"],
+                "show_storefront_sidebar": orig["show_storefront_sidebar"],
+                "storefront_sidebar": orig["storefront_sidebar"],
+                "home_featured_limit": orig["home_featured_limit"],
+                "home_blog_limit": orig["home_blog_limit"],
+                "home_lookup_limit": orig["home_lookup_limit"],
+                "translations": orig["translations"],
+            },
+        )
+        assert restore.status_code == 200, restore.text
 
 
 def test_bilingual_translations_and_showcase_limits_end_to_end(client: TestClient) -> None:
@@ -699,7 +834,7 @@ def test_bilingual_translations_and_showcase_limits_end_to_end(client: TestClien
             client.delete(f"/api/admin/lookup/records/{lookup_id}", headers=headers)
         if branch_id:
             client.delete(f"/api/admin/branches/{branch_id}", headers=headers)
-        client.put(
+        restore_ui = client.put(
             "/api/admin/workspace/ui",
             headers=headers,
             json={
@@ -723,3 +858,4 @@ def test_bilingual_translations_and_showcase_limits_end_to_end(client: TestClien
                 "translations": orig_ui["translations"],
             },
         )
+        assert restore_ui.status_code == 200, restore_ui.text

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.error
 from typing import Any
@@ -37,6 +38,9 @@ _BRANCH_FIELDS: tuple[str, ...] = ("name", "description", "address")
 _CATEGORY_FIELDS: tuple[str, ...] = ("name", "description")
 _PRODUCT_FIELDS: tuple[str, ...] = ("name", "description", "seo_title", "seo_description")
 _LOOKUP_FIELDS: tuple[str, ...] = ("subject_name", "summary", "description")
+_ALLOWED_LOGO_CONTENT_TYPES: frozenset[str] = frozenset(
+    {"image/png", "image/jpeg", "image/webp", "image/svg+xml"}
+)
 
 
 def _sanitize_nav_list(raw_items: Any, field_prefix: str) -> Any:
@@ -261,12 +265,20 @@ class WorkspaceApplicationService:
 
     def get_logo(self, ctx: CompanyContext, cloud: CloudServices) -> tuple[bytes, str]:
         meta_key = f"{ctx.slug}/branding/logo.meta.json"
+        expected_key_re = rf"{re.escape(ctx.slug)}/branding/logo\.(png|jpg|webp|svg)"
         try:
             meta_raw = cloud.storage.get_object(StorageBucketKind.UPLOADS.value, meta_key)
             meta = json.loads(meta_raw.decode("utf-8"))
-            logo_key = str(meta["key"])
-            content_type = str(meta["content_type"])
-            if not logo_key.startswith(f"{ctx.slug}/branding/"):
+            if not isinstance(meta, dict):
+                raise NotFoundError("Workspace logo not found")
+            logo_key = meta.get("key")
+            content_type = meta.get("content_type")
+            if (
+                not isinstance(logo_key, str)
+                or not isinstance(content_type, str)
+                or re.fullmatch(expected_key_re, logo_key) is None
+                or content_type not in _ALLOWED_LOGO_CONTENT_TYPES
+            ):
                 raise NotFoundError("Workspace logo not found")
             raw_bytes = cloud.storage.get_object(StorageBucketKind.UPLOADS.value, logo_key)
         except NotFoundError:

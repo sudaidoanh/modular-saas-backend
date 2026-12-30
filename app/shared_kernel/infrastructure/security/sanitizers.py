@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import re
 from typing import Any
 from urllib.parse import urlsplit
@@ -15,11 +16,21 @@ _SVG_FORBIDDEN_SUBSTRINGS = (
     "<script",
     "</script",
     "<foreignobject",
+    "<iframe",
+    "<embed",
+    "<object",
+    "<!doctype",
+    "<!entity",
+    "<animate",
+    "<set",
+    "<use",
     "javascript:",
     "vbscript:",
     "data:text/html",
+    "data:image/svg+xml",
 )
 _SVG_EVENT_HANDLER_RE = re.compile(r"\bon[a-z]+\s*=", re.IGNORECASE)
+_ASCII_CONTROL_OR_SPACE_RE = re.compile(r"[\x00-\x20]+")
 
 
 def validate_safe_url(
@@ -115,13 +126,24 @@ def validate_logo_upload(
         trimmed = decoded.lstrip("\ufeff \t\r\n")
         lowered = trimmed.lower()
         if lowered.startswith("<svg") or (lowered.startswith("<?xml") and "<svg" in lowered):
-            for forbidden in _SVG_FORBIDDEN_SUBSTRINGS:
-                if forbidden in lowered:
-                    raise ValidationError(
-                        "Unsafe SVG logo rejected: scripts, foreignObject, and active URIs "
-                        "are forbidden"
-                    )
-            if _SVG_EVENT_HANDLER_RE.search(lowered):
+            unescaped = trimmed
+            for _ in range(3):
+                nxt = html.unescape(unescaped)
+                if nxt == unescaped:
+                    break
+                unescaped = nxt
+            unescaped_lower = unescaped.lower()
+            compact_lower = _ASCII_CONTROL_OR_SPACE_RE.sub("", unescaped_lower)
+            for candidate in (lowered, unescaped_lower, compact_lower):
+                for forbidden in _SVG_FORBIDDEN_SUBSTRINGS:
+                    if forbidden in candidate:
+                        raise ValidationError(
+                            "Unsafe SVG logo rejected: scripts, foreignObject, XXE, and "
+                            "active elements or URIs are forbidden"
+                        )
+            if _SVG_EVENT_HANDLER_RE.search(lowered) or _SVG_EVENT_HANDLER_RE.search(
+                unescaped_lower
+            ):
                 raise ValidationError(
                     "Unsafe SVG logo rejected: inline event handlers are forbidden"
                 )

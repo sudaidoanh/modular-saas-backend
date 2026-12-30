@@ -11,6 +11,7 @@ from app.shared_kernel.domain.constants import Permission
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.cloud.factory import CloudServices
+from app.shared_kernel.infrastructure.security.sanitizers import MAX_LOGO_BYTES
 from app.shared_kernel.presentation.dependencies import (
     get_cloud_services,
     get_company_context,
@@ -154,7 +155,7 @@ async def upload_workspace_logo(
     principal: AuthPrincipal = Depends(require_company_permission(Permission.LAYOUT_WRITE)),
     cloud: CloudServices = Depends(get_cloud_services),
 ) -> dict[str, Any]:
-    raw_bytes = await file.read()
+    raw_bytes = await file.read(MAX_LOGO_BYTES + 1)
     try:
         return WorkspaceApplicationService().upload_logo(
             ctx,
