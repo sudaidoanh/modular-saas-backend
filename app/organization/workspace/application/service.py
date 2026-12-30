@@ -65,6 +65,40 @@ def _sanitize_nav_list(raw_items: Any, field_prefix: str) -> Any:
     return clean_items
 
 
+def _pick_localized_str(data: dict[str, Any], field: str, resolved_lang: str) -> str:
+    if resolved_lang == "vi":
+        vi_val = data.get(f"{field}_vi")
+        if isinstance(vi_val, str) and vi_val.strip():
+            return vi_val.strip()
+    base = data.get(field)
+    return base.strip() if isinstance(base, str) else ""
+
+
+def _localize_custom_page(page: dict[str, Any], resolved_lang: str) -> dict[str, Any]:
+    localized = dict(page)
+    for key in ("title", "subtitle", "seo_title", "seo_description"):
+        localized[key] = _pick_localized_str(page, key, resolved_lang)
+    sections: list[dict[str, Any]] = []
+    for sec in page.get("sections") or []:
+        if not isinstance(sec, dict):
+            continue
+        sec_copy = dict(sec)
+        for key in ("heading", "body", "cta_label"):
+            sec_copy[key] = _pick_localized_str(sec, key, resolved_lang)
+        items: list[dict[str, Any]] = []
+        for item in sec.get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            item_copy = dict(item)
+            for key in ("title", "description"):
+                item_copy[key] = _pick_localized_str(item, key, resolved_lang)
+            items.append(item_copy)
+        sec_copy["items"] = items
+        sections.append(sec_copy)
+    localized["sections"] = sections
+    return localized
+
+
 class WorkspaceApplicationService:
     def __init__(
         self,
@@ -185,6 +219,48 @@ class WorkspaceApplicationService:
 
     def get_sitemap_data(self, ctx: CompanyContext) -> dict[str, Any]:
         return self._workspaces.get_sitemap_data(ctx)
+
+    def get_public_custom_page(
+        self,
+        ctx: CompanyContext,
+        slug: str,
+        *,
+        cloud_provider: str,
+        lang: str | None = None,
+        accept_language: str | None = None,
+    ) -> dict[str, Any]:
+        portal = self.get_public_portal(
+            ctx,
+            cloud_provider=cloud_provider,
+            lang=lang,
+            accept_language=accept_language,
+            apply_home_limits=False,
+        )
+        normalized_slug = slug.strip().lower()
+        custom_pages = portal["ui_config"].get("custom_pages") or []
+        matched = next(
+            (
+                p
+                for p in custom_pages
+                if isinstance(p, dict)
+                and str(p.get("slug", "")).strip().lower() == normalized_slug
+                and p.get("published", True) is True
+            ),
+            None,
+        )
+        if matched is None:
+            raise NotFoundError(f"Custom page '{slug}' not found")
+        resolved_lang = resolve_locale(lang, accept_language)
+        localized_page = _localize_custom_page(matched, resolved_lang)
+        return {
+            "company": portal["company"],
+            "cloud_provider": portal["cloud_provider"],
+            "ui_config": portal["ui_config"],
+            "page": localized_page,
+            "branches": portal["branches"],
+            "categories": portal["categories"],
+            "products": portal["products"],
+        }
 
     def get_layout(self, ctx: CompanyContext) -> dict[str, Any]:
         return self._workspaces.get_config(ctx)

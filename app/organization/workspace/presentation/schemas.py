@@ -26,6 +26,7 @@ class WorkspaceLayoutUpdateRequest(BaseModel):
     home_blog_limit: int = Field(default=3, ge=1, le=24)
     home_lookup_limit: int = Field(default=3, ge=1, le=24)
     translations: dict[str, dict[str, str]] = Field(default_factory=dict)
+    custom_pages: list[dict[str, Any]] = Field(default_factory=list)
     version_lock: int | None = Field(default=None, ge=1)
 
 

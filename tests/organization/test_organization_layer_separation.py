@@ -78,7 +78,7 @@ def test_organization_schemas_and_routers_exist_with_expected_routes() -> None:
         assert hasattr(maintenance_schemas, name)
 
     assert len(branches_router.router.routes) == 5
-    assert len(workspace_router.router.routes) == 9
+    assert len(workspace_router.router.routes) == 10
     assert len(isolation_router.router.routes) == 5
     assert len(identity_router.router.routes) == 8
     assert len(customer_portal_router.router.routes) == 4

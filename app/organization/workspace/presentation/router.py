@@ -31,6 +31,7 @@ _OPTIONAL_UI_FIELDS: frozenset[str] = frozenset(
         "home_blog_limit",
         "home_lookup_limit",
         "translations",
+        "custom_pages",
     }
 )
 
@@ -78,6 +79,27 @@ def public_homepage_portal(
             lang=lang,
             accept_language=accept_language,
             apply_home_limits=True,
+        )
+    except DomainError as exc:
+        raise_http_from_domain(exc)
+
+
+@router.get("/api/public/pages/{slug}")
+def get_public_custom_page(
+    slug: str,
+    lang: str | None = None,
+    accept_language: str | None = Header(default=None, alias="Accept-Language"),
+    ctx: CompanyContext = Depends(get_company_context),
+    cloud: CloudServices = Depends(get_cloud_services),
+) -> dict[str, Any]:
+    """Public SSR bundle for a tenant-isolated published custom storefront page."""
+    try:
+        return WorkspaceApplicationService().get_public_custom_page(
+            ctx,
+            slug,
+            cloud_provider=cloud.provider,
+            lang=lang,
+            accept_language=accept_language,
         )
     except DomainError as exc:
         raise_http_from_domain(exc)
