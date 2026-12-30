@@ -240,7 +240,10 @@ def company_printable_commission_invoice(
         inv = repo.get_invoice(invoice_id)
         if inv["company_id"] != str(ctx.company_id):
             raise NotFoundError("Monthly commission invoice not found")
-        return HTMLResponse(content=repo.render_printable_invoice_html(inv, ctx.name, ctx.slug))
+        return HTMLResponse(
+            content=repo.render_printable_invoice_html(inv, ctx.name, ctx.slug),
+            headers={"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"},
+        )
     except DomainError as exc:
         raise_http_from_domain(exc)
 

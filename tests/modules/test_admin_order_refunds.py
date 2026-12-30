@@ -272,6 +272,11 @@ def test_admin_order_full_and_partial_refunds_interlocking(client: TestClient) -
         assert order_mid["refunded_cents"] == half_cents
         assert order_mid["payment_status"] == "partially_refunded"
 
+        # Verify dashboard counts partially_refunded order with net revenue (total - refunded)
+        dash_mid = client.get("/api/admin/dashboard", headers=owner_headers).json()
+        assert dash_mid["metrics"]["paid_order_count"] >= 1
+        assert dash_mid["metrics"]["revenue_cents"] >= total_cents - half_cents
+
         # 5. Attempt over-refund (remaining + 1) -> 422
         remaining = total_cents - half_cents
         over_ref = client.post(
@@ -362,6 +367,66 @@ def test_admin_order_full_and_partial_refunds_interlocking(client: TestClient) -
             json={"amount_cents": 100, "reason": "Duplicate refund after full"},
         )
         assert extra_ref.status_code == 422, extra_ref.text
+
+        # Webhook payment.refunded on an already fully refunded order -> 422
+        dup_webhook_payload = {
+            "flow_type": "order",
+            "reference_id": order_id,
+            "intent_id": order_data["intent_id"],
+            "event_type": "payment.refunded",
+            "idempotency_key": f"refund-webhook-dup-{uuid4()}",
+        }
+        dup_raw = json.dumps(dup_webhook_payload).encode("utf-8")
+        dup_sig = SandboxPaymentGateway().sign_webhook_payload(dup_raw)
+        dup_webhook_resp = client.post(
+            "/api/payments/webhook",
+            headers={"X-Company-Slug": "kuro-group", "X-Sandbox-Signature": dup_sig},
+            content=dup_raw,
+        )
+        assert dup_webhook_resp.status_code == 422, dup_webhook_resp.text
+
+        # Cancelled order cannot be refunded even if previously paid -> 422
+        cancel_order_resp = client.post(
+            "/api/storefront/orders",
+            headers={"X-Company-Slug": "kuro-group"},
+            json={
+                "branch_id": branch_a_id,
+                "customer_name": "Cancelled Order Buyer",
+                "customer_email": "cancel-buyer@example.test",
+                "items": [{"product_id": created_product_id, "quantity": 1}],
+            },
+        )
+        assert cancel_order_resp.status_code == 201, cancel_order_resp.text
+        cancel_order = cancel_order_resp.json()
+        cancel_order_id = cancel_order["order_id"]
+        created_order_ids.append(cancel_order_id)
+        created_journal_ref_ids.append(cancel_order_id)
+
+        _send_signed_webhook(
+            client,
+            "kuro-group",
+            {
+                "flow_type": "order",
+                "reference_id": cancel_order_id,
+                "intent_id": cancel_order["intent_id"],
+                "event_type": "payment.succeeded",
+                "idempotency_key": f"cancel-settle-{uuid4()}",
+            },
+        )
+        cancel_patch = client.patch(
+            f"/api/admin/orders/{cancel_order_id}/status",
+            headers=owner_headers,
+            json={"status": "cancelled", "notes": "Cancelled before fulfillment"},
+        )
+        assert cancel_patch.status_code == 200, cancel_patch.text
+
+        cancel_ref = client.post(
+            f"/api/admin/orders/{cancel_order_id}/refund",
+            headers=owner_headers,
+            json={"amount_cents": 1000, "reason": "Should fail on cancelled order"},
+        )
+        assert cancel_ref.status_code == 422, cancel_ref.text
+        assert "cancelled" in cancel_ref.text.lower()
 
         # Trial balance stays strictly balanced
         tb = client.get("/api/admin/accounting/trial-balance", headers=owner_headers).json()

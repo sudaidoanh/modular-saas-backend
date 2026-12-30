@@ -142,6 +142,80 @@ class SqlAlchemyAccountingRepository:
         )
         return [dict(r) for r in rows]
 
+    def _post_balanced_journal_on_conn(
+        self,
+        conn: Connection,
+        ctx: CompanyContext,
+        branch_id: UUID | None,
+        reference_type: str,
+        reference_id: UUID,
+        description: str,
+        lines: list[tuple[str, int, int, str]],
+        effective_date: date,
+        total_debit: int,
+        total_credit: int,
+    ) -> dict[str, Any]:
+        period_month = effective_date.strftime("%Y-%m")
+        entry_id = uuid4()
+        entry_number = f"JE-{str(entry_id)[:8].upper()}"
+        try:
+            locked = conn.execute(
+                text("SELECT 1 FROM accounting_period_locks WHERE period_month = :pm"),
+                {"pm": period_month},
+            ).first()
+            if locked:
+                raise ValidationError(
+                    f"Accounting period '{period_month}' is locked; cannot post entries "
+                    f"dated {effective_date.isoformat()}"
+                )
+
+            conn.execute(
+                text(
+                    "INSERT INTO journal_entries "
+                    "(id, company_id, branch_id, entry_number, reference_type, reference_id, "
+                    "description, entry_date) "
+                    "VALUES (:id, :cid, :bid, :num, :rtype, :rid, :desc, :edate)"
+                ),
+                {
+                    "id": entry_id,
+                    "cid": ctx.company_id,
+                    "bid": branch_id,
+                    "num": entry_number,
+                    "rtype": reference_type,
+                    "rid": reference_id,
+                    "desc": description,
+                    "edate": effective_date,
+                },
+            )
+            for acc_code, dr, cr, memo in lines:
+                conn.execute(
+                    text(
+                        "INSERT INTO journal_lines "
+                        "(id, company_id, journal_entry_id, account_code, debit_cents, "
+                        "credit_cents, memo) VALUES (:id, :cid, :jeid, :code, :dr, :cr, :memo)"
+                    ),
+                    {
+                        "id": uuid4(),
+                        "cid": ctx.company_id,
+                        "jeid": entry_id,
+                        "code": acc_code,
+                        "dr": dr,
+                        "cr": cr,
+                        "memo": memo,
+                    },
+                )
+        except IntegrityError as exc:
+            raise ValidationError("Invalid branch_id or account_code in journal entry") from exc
+
+        return {
+            "id": str(entry_id),
+            "branch_id": str(branch_id) if branch_id else None,
+            "entry_number": entry_number,
+            "entry_date": effective_date.isoformat(),
+            "total_debit_cents": total_debit,
+            "total_credit_cents": total_credit,
+        }
+
     def post_balanced_journal(
         self,
         ctx: CompanyContext,
@@ -151,6 +225,7 @@ class SqlAlchemyAccountingRepository:
         description: str,
         lines: list[tuple[str, int, int, str]],
         entry_date: date | None = None,
+        conn: Connection | None = None,
     ) -> dict[str, Any]:
         """Enforces real double-entry invariant: SUM(debit_cents) == SUM(credit_cents) > 0."""
         total_debit = sum(dr for _, dr, _, _ in lines)
@@ -161,66 +236,33 @@ class SqlAlchemyAccountingRepository:
             )
 
         effective_date = entry_date or datetime.now(UTC).date()
-        period_month = effective_date.strftime("%Y-%m")
-        entry_id = uuid4()
-        entry_number = f"JE-{str(entry_id)[:8].upper()}"
-        try:
-            with company_session(ctx) as conn:
-                locked = conn.execute(
-                    text("SELECT 1 FROM accounting_period_locks WHERE period_month = :pm"),
-                    {"pm": period_month},
-                ).first()
-                if locked:
-                    raise ValidationError(
-                        f"Accounting period '{period_month}' is locked; cannot post entries "
-                        f"dated {effective_date.isoformat()}"
-                    )
+        if conn is not None:
+            return self._post_balanced_journal_on_conn(
+                conn=conn,
+                ctx=ctx,
+                branch_id=branch_id,
+                reference_type=reference_type,
+                reference_id=reference_id,
+                description=description,
+                lines=lines,
+                effective_date=effective_date,
+                total_debit=total_debit,
+                total_credit=total_credit,
+            )
 
-                conn.execute(
-                    text(
-                        "INSERT INTO journal_entries "
-                        "(id, company_id, branch_id, entry_number, reference_type, reference_id, "
-                        "description, entry_date) "
-                        "VALUES (:id, :cid, :bid, :num, :rtype, :rid, :desc, :edate)"
-                    ),
-                    {
-                        "id": entry_id,
-                        "cid": ctx.company_id,
-                        "bid": branch_id,
-                        "num": entry_number,
-                        "rtype": reference_type,
-                        "rid": reference_id,
-                        "desc": description,
-                        "edate": effective_date,
-                    },
-                )
-                for acc_code, dr, cr, memo in lines:
-                    conn.execute(
-                        text(
-                            "INSERT INTO journal_lines "
-                            "(id, company_id, journal_entry_id, account_code, debit_cents, "
-                            "credit_cents, memo) VALUES (:id, :cid, :jeid, :code, :dr, :cr, :memo)"
-                        ),
-                        {
-                            "id": uuid4(),
-                            "cid": ctx.company_id,
-                            "jeid": entry_id,
-                            "code": acc_code,
-                            "dr": dr,
-                            "cr": cr,
-                            "memo": memo,
-                        },
-                    )
-        except IntegrityError as exc:
-            raise ValidationError("Invalid branch_id or account_code in journal entry") from exc
-        return {
-            "id": str(entry_id),
-            "branch_id": str(branch_id) if branch_id else None,
-            "entry_number": entry_number,
-            "entry_date": effective_date.isoformat(),
-            "total_debit_cents": total_debit,
-            "total_credit_cents": total_credit,
-        }
+        with company_session(ctx) as session_conn:
+            return self._post_balanced_journal_on_conn(
+                conn=session_conn,
+                ctx=ctx,
+                branch_id=branch_id,
+                reference_type=reference_type,
+                reference_id=reference_id,
+                description=description,
+                lines=lines,
+                effective_date=effective_date,
+                total_debit=total_debit,
+                total_credit=total_credit,
+            )
 
     def get_trial_balance(
         self,
@@ -422,6 +464,8 @@ class SqlAlchemyAccountingRepository:
         }
 
     def delete_period_lock(self, ctx: CompanyContext, period_month: str) -> None:
+        if not PERIOD_MONTH_RE.match(period_month):
+            raise ValidationError(f"Invalid period_month '{period_month}': expected YYYY-MM")
         with company_session(ctx) as conn:
             deleted = conn.execute(
                 text("DELETE FROM accounting_period_locks WHERE period_month = :pm RETURNING id"),

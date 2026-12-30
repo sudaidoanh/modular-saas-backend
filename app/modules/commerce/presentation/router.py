@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -41,6 +42,7 @@ from app.shared_kernel.presentation.dependencies import (
 from app.shared_kernel.presentation.exception_handlers import raise_http_from_domain
 
 router = APIRouter(tags=["commerce"])
+logger = logging.getLogger(__name__)
 
 
 def _parse_uuid(value: str, field_name: str) -> UUID:
@@ -663,6 +665,9 @@ class SqlAlchemyCommerceRepository:
             if not order:
                 raise NotFoundError("Order not found")
 
+            if order["status"] == OrderStatus.CANCELLED.value:
+                raise ValidationError("Cancelled orders cannot be refunded")
+
             if order["payment_status"] not in (
                 PaymentStatus.PAID.value,
                 PaymentStatus.PARTIALLY_REFUNDED.value,
@@ -678,19 +683,10 @@ class SqlAlchemyCommerceRepository:
                     f"({remaining})"
                 )
 
-            locked = conn.execute(
-                text("SELECT 1 FROM accounting_period_locks WHERE period_month = :pm"),
-                {"pm": period_month},
-            ).first()
-            if locked:
-                raise ValidationError(
-                    f"Accounting period '{period_month}' is locked; cannot post refund entries "
-                    f"dated {today_date.isoformat()}"
-                )
-
             comm_reversal = calculate_commission_cents(amount_cents)
             new_refunded = already_refunded + amount_cents
             is_full = new_refunded == total_cents
+            actual_restock = bool(restock_items and is_full)
             new_pst = (
                 PaymentStatus.REFUNDED.value if is_full else PaymentStatus.PARTIALLY_REFUNDED.value
             )
@@ -716,7 +712,7 @@ class SqlAlchemyCommerceRepository:
                         "amt": amount_cents,
                         "comm_rev": comm_reversal,
                         "reason": clean_reason,
-                        "restock": bool(restock_items),
+                        "restock": actual_restock,
                         "email": refunded_by_email,
                     },
                 )
@@ -732,7 +728,7 @@ class SqlAlchemyCommerceRepository:
                 {"rc": new_refunded, "pst": new_pst, "ost": new_ost, "oid": order_id},
             )
 
-            if restock_items and is_full:
+            if actual_restock:
                 order_items = (
                     conn.execute(
                         text(
@@ -755,6 +751,30 @@ class SqlAlchemyCommerceRepository:
             order_number = str(order["order_number"])
             customer_email = str(order["customer_email"])
             currency = str(order["currency"])
+
+            journal_lines: list[tuple[str, int, int, str]] = [
+                ("4900", amount_cents, 0, f"Customer refund {order_number}"),
+                ("1120", 0, amount_cents, f"Cash refund payout {order_number}"),
+            ]
+            if comm_reversal > 0:
+                journal_lines.append(
+                    ("2150", comm_reversal, 0, "Reversal of 1% commission payable")
+                )
+                journal_lines.append(
+                    ("5200", 0, comm_reversal, "Reversal of 1% commission expense")
+                )
+
+            journal_res = SqlAlchemyAccountingRepository().post_balanced_journal(
+                ctx=ctx,
+                branch_id=order_branch_uuid,
+                reference_type="commerce_order_refund",
+                reference_id=refund_id,
+                description=f"Order {order_number} refund ({new_pst}): {clean_reason}",
+                lines=journal_lines,
+                entry_date=today_date,
+                conn=conn,
+            )
+
             refund_dict = {
                 "id": str(refund_row["id"]),
                 "order_id": str(refund_row["order_id"]),
@@ -775,38 +795,29 @@ class SqlAlchemyCommerceRepository:
             order_number=order_number,
             entry_type="refund_reversal",
             gross_amount_cents=amount_cents,
-        )
-
-        journal_lines: list[tuple[str, int, int, str]] = [
-            ("4900", amount_cents, 0, f"Customer refund {order_number}"),
-            ("1120", 0, amount_cents, f"Cash refund payout {order_number}"),
-        ]
-        if comm_reversal > 0:
-            journal_lines.append(("2150", comm_reversal, 0, "Reversal of 1% commission payable"))
-            journal_lines.append(("5200", 0, comm_reversal, "Reversal of 1% commission expense"))
-
-        journal_res = SqlAlchemyAccountingRepository().post_balanced_journal(
-            ctx=ctx,
-            branch_id=order_branch_uuid,
-            reference_type="commerce_order_refund",
-            reference_id=refund_id,
-            description=f"Order {order_number} refund ({new_pst}): {clean_reason}",
-            lines=journal_lines,
-            entry_date=today_date,
+            billing_month=period_month,
         )
 
         mail_adapter = mail or SmtpMailAdapter()
-        mail_adapter.send_email(
-            to_email=customer_email,
-            subject=f"[{ctx.name}] Refund Processed for Order {order_number}",
-            body_text=(
-                f"A refund of ${amount_cents / 100:.2f} {currency} has been processed for "
-                f"order {order_number} ({branch_name}).\n"
-                f"Payment status: {new_pst}\n"
-                f"Total refunded: ${new_refunded / 100:.2f} / ${total_cents / 100:.2f} {currency}\n"
-                f"Reason: {clean_reason}\n"
-            ),
-        )
+        try:
+            mail_adapter.send_email(
+                to_email=customer_email,
+                subject=f"[{ctx.name}] Refund Processed for Order {order_number}",
+                body_text=(
+                    f"A refund of ${amount_cents / 100:.2f} {currency} has been processed for "
+                    f"order {order_number} ({branch_name}).\n"
+                    f"Payment status: {new_pst}\n"
+                    f"Total refunded: ${new_refunded / 100:.2f} / "
+                    f"${total_cents / 100:.2f} {currency}\n"
+                    f"Reason: {clean_reason}\n"
+                ),
+            )
+        except Exception:
+            logger.warning(
+                "Failed to send refund notification email for order %s",
+                order_number,
+                exc_info=True,
+            )
 
         return {
             "refund": refund_dict,

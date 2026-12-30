@@ -294,65 +294,66 @@ class SqlAlchemyHrmRepository:
             if branch_id
             else SqlAlchemyBranchRepository().get_default_branch_id(ctx)
         )
-
-        with company_session(ctx) as conn:
-            branch_row = (
-                conn.execute(
-                    text("SELECT id, name FROM branches WHERE id = :bid"),
-                    {"bid": bid},
-                )
-                .mappings()
-                .first()
-            )
-            if not branch_row:
-                raise NotFoundError(f"Branch '{bid}' not found")
-            branch_name = str(branch_row["name"])
-
-            dup = conn.execute(
-                text("SELECT 1 FROM payroll_runs WHERE pay_month = :pm AND branch_id = :bid"),
-                {"pm": pay_month, "bid": bid},
-            ).first()
-            if dup:
-                raise ConflictError(
-                    f"Payroll for {pay_month} on branch '{branch_name}' has already been posted"
-                )
-
-            agg = (
-                conn.execute(
-                    text(
-                        "SELECT COUNT(*) AS cnt, "
-                        "COALESCE(SUM(monthly_salary_cents), 0) AS total "
-                        "FROM employees WHERE branch_id = :bid AND status = 'active'"
-                    ),
-                    {"bid": bid},
-                )
-                .mappings()
-                .one()
-            )
-            cnt = int(agg["cnt"])
-            total = int(agg["total"])
-            if cnt == 0 or total <= 0:
-                raise ValidationError("No active salaried employees found in target branch")
-
         entry_date = date(int(pay_month[:4]), int(pay_month[5:7]), 28)
         run_id = uuid4()
-        journal = SqlAlchemyAccountingRepository().post_balanced_journal(
-            ctx=ctx,
-            branch_id=bid,
-            reference_type="hrm_payroll_run",
-            reference_id=run_id,
-            description=f"Monthly Payroll {pay_month} — {branch_name} ({cnt} staff)",
-            lines=[
-                ("5300", total, 0, f"Payroll expense {pay_month}"),
-                ("1120", 0, total, f"Payroll bank disbursement {pay_month}"),
-            ],
-            entry_date=entry_date,
-        )
-        journal_entry_id = UUID(str(journal["id"]))
-        entry_number = str(journal["entry_number"])
+        branch_name = ""
 
         try:
             with company_session(ctx) as conn:
+                branch_row = (
+                    conn.execute(
+                        text("SELECT id, name FROM branches WHERE id = :bid"),
+                        {"bid": bid},
+                    )
+                    .mappings()
+                    .first()
+                )
+                if not branch_row:
+                    raise NotFoundError(f"Branch '{bid}' not found")
+                branch_name = str(branch_row["name"])
+
+                dup = conn.execute(
+                    text("SELECT 1 FROM payroll_runs WHERE pay_month = :pm AND branch_id = :bid"),
+                    {"pm": pay_month, "bid": bid},
+                ).first()
+                if dup:
+                    raise ConflictError(
+                        f"Payroll for {pay_month} on branch '{branch_name}' has already been posted"
+                    )
+
+                agg = (
+                    conn.execute(
+                        text(
+                            "SELECT COUNT(*) AS cnt, "
+                            "COALESCE(SUM(monthly_salary_cents), 0) AS total "
+                            "FROM employees WHERE branch_id = :bid AND status = 'active'"
+                        ),
+                        {"bid": bid},
+                    )
+                    .mappings()
+                    .one()
+                )
+                cnt = int(agg["cnt"])
+                total = int(agg["total"])
+                if cnt == 0 or total <= 0:
+                    raise ValidationError("No active salaried employees found in target branch")
+
+                journal = SqlAlchemyAccountingRepository().post_balanced_journal(
+                    ctx=ctx,
+                    branch_id=bid,
+                    reference_type="hrm_payroll_run",
+                    reference_id=run_id,
+                    description=f"Monthly Payroll {pay_month} — {branch_name} ({cnt} staff)",
+                    lines=[
+                        ("5300", total, 0, f"Payroll expense {pay_month}"),
+                        ("1120", 0, total, f"Payroll bank disbursement {pay_month}"),
+                    ],
+                    entry_date=entry_date,
+                    conn=conn,
+                )
+                journal_entry_id = UUID(str(journal["id"]))
+                entry_number = str(journal["entry_number"])
+
                 inserted = (
                     conn.execute(
                         text(
@@ -378,11 +379,6 @@ class SqlAlchemyHrmRepository:
                     .one()
                 )
         except IntegrityError as exc:
-            with company_session(ctx) as conn:
-                conn.execute(
-                    text("DELETE FROM journal_entries WHERE id = :jeid"),
-                    {"jeid": journal_entry_id},
-                )
             raise ConflictError(
                 f"Payroll for {pay_month} on branch '{branch_name}' has already been posted"
             ) from exc

@@ -8,7 +8,7 @@ from sqlalchemy import text
 from app.modules.accounting.infrastructure.repository import SqlAlchemyAccountingRepository
 from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
 from app.platform.plans.infrastructure.repository import SqlAlchemyPlanRepository
-from app.shared_kernel.domain.constants import PlanCode, Role
+from app.shared_kernel.domain.constants import ModuleKey, PlanCode, Role
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.company_ddl import provision_company_schema
 from app.shared_kernel.infrastructure.db.control_ddl import init_control_plane
@@ -347,14 +347,25 @@ def bootstrap_and_seed() -> None:
     comp_repo = SqlAlchemyCompanyRepository()
     acct_repo = SqlAlchemyAccountingRepository()
 
-    # Idempotently upgrade all existing active company schemas & Chart of Accounts on startup
-    active_companies = [c for c in comp_repo.list_companies() if c["status"] == "active"]
-    if active_companies:
+    # Idempotently upgrade ALL existing company schemas & Chart of Accounts on startup
+    # (including suspended companies so they have all 18 FORCE RLS tables when reactivated)
+    all_companies = comp_repo.list_companies()
+    if all_companies:
         with admin_transaction() as conn:
-            for comp in active_companies:
+            for comp in all_companies:
                 provision_company_schema(conn, str(comp["schema_name"]))
-        for comp in active_companies:
-            existing_ctx = comp_repo.get_active_company_by_slug(str(comp["slug"]))
+        for comp in all_companies:
+            existing_ctx = CompanyContext(
+                company_id=UUID(str(comp["id"])),
+                slug=str(comp["slug"]),
+                name=str(comp["name"]),
+                industry=str(comp["industry"]),
+                schema_name=str(comp["schema_name"]),
+                plan_code=str(comp["plan_code"]),
+                max_branches=int(comp["max_branches"]),
+                enabled_modules=frozenset(ModuleKey(m) for m in (comp["enabled_modules"] or [])),
+                owner_email=str(comp["owner_email"]),
+            )
             acct_repo.seed_chart_of_accounts(existing_ctx)
 
     seeded_companies: dict[str, CompanyContext] = {}

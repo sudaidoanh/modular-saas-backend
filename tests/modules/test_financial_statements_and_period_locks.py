@@ -212,12 +212,19 @@ def test_accounting_period_locks_block_journal_postings(client: TestClient) -> N
         == 403
     )
 
-    # Validation check on invalid period_month
+    # Validation check on invalid period_month (POST & DELETE)
     assert (
         client.post(
             "/api/admin/accounting/period-locks",
             headers=acct_headers,
             json={"period_month": "2024-13"},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.delete(
+            "/api/admin/accounting/period-locks/2024-13",
+            headers=acct_headers,
         ).status_code
         == 422
     )

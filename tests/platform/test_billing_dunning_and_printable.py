@@ -199,6 +199,10 @@ def test_platform_billing_overdue_dunning_printable_idor_and_payment(
         )
         assert printable.status_code == 200, printable.text
         assert "text/html" in printable.headers["content-type"]
+        assert (
+            printable.headers.get("content-security-policy")
+            == "default-src 'none'; style-src 'unsafe-inline'"
+        )
         html_body = printable.text
         assert "<!DOCTYPE html>" in html_body
         assert "@media print" in html_body
@@ -287,7 +291,13 @@ def test_render_printable_invoice_html_escapes_xss_payloads() -> None:
                 "branch_name": "<script>steal()</script> & Co",
                 "net_sales_cents": 100_00,
                 "commission_cents": 1_00,
-            }
+            },
+            {
+                "branch_id": str(uuid4()),
+                "branch_name": None,
+                "net_sales_cents": 0,
+                "commission_cents": 0,
+            },
         ],
         "paid_at": None,
     }
@@ -304,3 +314,5 @@ def test_render_printable_invoice_html_escapes_xss_payloads() -> None:
     assert "&lt;script&gt;alert(&quot;company&quot;)&lt;/script&gt;" in html_doc
     assert "&lt;script&gt;steal()&lt;/script&gt; &amp; Co" in html_doc
     assert "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;" in html_doc
+    assert "<td>Branch</td>" in html_doc
+    assert "<td>None</td>" not in html_doc

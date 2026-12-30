@@ -76,10 +76,14 @@ def admin_dashboard(
                         (SELECT COUNT(*) FROM categories) AS category_count,
                         (SELECT COUNT(*) FROM products) AS product_count,
                         (SELECT COUNT(*) FROM orders) AS order_count,
-                        (SELECT COUNT(*) FROM orders WHERE payment_status = 'paid')
+                        (SELECT COUNT(*) FROM orders
+                            WHERE payment_status IN ('paid', 'partially_refunded'))
                             AS paid_order_count,
-                        (SELECT COALESCE(SUM(total_cents), 0) FROM orders
-                            WHERE payment_status = 'paid') AS revenue_cents,
+                        (SELECT COALESCE(
+                            SUM(GREATEST(total_cents - refunded_cents, 0))
+                                FILTER (WHERE payment_status IN ('paid', 'partially_refunded')),
+                            0
+                        ) FROM orders) AS revenue_cents,
                         (SELECT COUNT(*) FROM employees) AS employee_count,
                         (SELECT COUNT(*) FROM journal_entries) AS journal_count,
                         (SELECT COUNT(*) FROM blog_posts) AS blog_count,

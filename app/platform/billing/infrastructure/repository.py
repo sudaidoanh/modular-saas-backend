@@ -334,7 +334,7 @@ class SqlAlchemyBillingRepository:
         breakdown = invoice.get("branch_breakdown") or []
         branch_rows_html: list[str] = []
         for entry in breakdown:
-            b_name = html.escape(str(entry.get("branch_name", "Branch")), quote=True)
+            b_name = html.escape(str(entry.get("branch_name") or "Branch"), quote=True)
             b_net = _format_usd(int(entry.get("net_sales_cents", 0)))
             b_comm = _format_usd(int(entry.get("commission_cents", 0)))
             branch_rows_html.append(
