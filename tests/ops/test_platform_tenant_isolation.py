@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import jwt
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from psycopg.errors import ReadOnlySqlTransaction
 from sqlalchemy import text
@@ -13,12 +14,23 @@ from sqlalchemy.exc import DBAPIError
 from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
 from app.shared_kernel.domain.constants import DB_OWNER_ROLE, AuthRealm
 from app.shared_kernel.domain.exceptions import AuthenticationError
+from app.shared_kernel.domain.value_objects import AuthPrincipal
 from app.shared_kernel.infrastructure.config import get_settings
 from app.shared_kernel.infrastructure.db.session import (
     owner_company_read_session,
     owner_transaction,
 )
-from app.shared_kernel.infrastructure.security.jwt_service import decode_access_token
+from app.shared_kernel.infrastructure.security.jwt_service import (
+    create_access_token,
+    decode_access_token,
+)
+from app.shared_kernel.infrastructure.security.principal_repository import (
+    SqlAlchemyPrincipalRepository,
+)
+from app.shared_kernel.presentation.dependencies import (
+    enforce_branch_scope,
+    get_current_principal,
+)
 from tests.conftest import login_as
 
 
@@ -211,3 +223,76 @@ def test_owner_transaction_and_owner_company_read_session_enforcement(client: Te
                 },
             )
         assert isinstance(exc_info.value.orig, ReadOnlySqlTransaction)
+
+
+def test_platform_admin_blocked_403_before_disabled_module_402(client: TestClient) -> None:
+    platform_token = login_as(client, "platform@nexus.dev")
+    resp = client.get(
+        "/api/admin/hrm/employees",
+        headers={
+            "Authorization": f"Bearer {platform_token}",
+            "X-Company-Slug": "volt-labs",
+        },
+    )
+    assert resp.status_code == 403, f"Expected 403 (not 402), got {resp.status_code}: {resp.text}"
+    assert "isolated" in resp.json()["detail"].lower()
+
+
+def test_cors_preflight_allows_x_auth_realm_header(client: TestClient) -> None:
+    for origin in ("http://platform.localhost:5173", "http://kuro-group.localhost:5173"):
+        resp = client.options(
+            "/api/auth/login",
+            headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type, x-auth-realm",
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        allow_headers = resp.headers.get("access-control-allow-headers", "")
+        assert "x-auth-realm" in allow_headers.lower(), f"Missing X-Auth-Realm in {allow_headers!r}"
+
+
+def test_get_current_principal_rejects_stale_token_realm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user_id = uuid4()
+    tenant_token = create_access_token(
+        AuthPrincipal(
+            user_id=user_id,
+            email="promoted@nexus.dev",
+            full_name="Promoted Account",
+            is_platform_admin=False,
+            memberships={},
+        )
+    )
+    db_platform_principal = AuthPrincipal(
+        user_id=user_id,
+        email="promoted@nexus.dev",
+        full_name="Promoted Account",
+        is_platform_admin=True,
+        memberships={},
+    )
+    monkeypatch.setattr(
+        SqlAlchemyPrincipalRepository,
+        "load_principal",
+        lambda _self, _uid: db_platform_principal,
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        get_current_principal(f"Bearer {tenant_token}")
+    assert exc_info.value.status_code == 401
+    assert exc_info.value.detail == "Token realm no longer matches account"
+
+
+def test_enforce_branch_scope_rejects_platform_admin() -> None:
+    platform_principal = AuthPrincipal(
+        user_id=uuid4(),
+        email="platform@nexus.dev",
+        full_name="Platform Operator",
+        is_platform_admin=True,
+        memberships={},
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        enforce_branch_scope(platform_principal, "kuro-group", None)
+    assert exc_info.value.status_code == 403
+    assert "Platform accounts are isolated from tenant workspaces" in str(exc_info.value.detail)

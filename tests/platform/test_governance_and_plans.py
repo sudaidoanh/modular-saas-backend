@@ -38,9 +38,10 @@ def test_team_manage_permission_and_enforce_branch_scope() -> None:
         is_platform_admin=True,
         memberships={},
     )
-    assert enforce_branch_scope(platform_admin, "kuro-group", None) is None
-    assert enforce_branch_scope(platform_admin, "kuro-group", branch_a) == branch_a
-    assert enforce_branch_scope(platform_admin, "kuro-group", branch_b) == branch_b
+    for target in (None, branch_a, branch_b):
+        with pytest.raises(HTTPException) as plat_exc:
+            enforce_branch_scope(platform_admin, "kuro-group", target)
+        assert plat_exc.value.status_code == 403
 
     company_wide_owner = AuthPrincipal(
         user_id=uuid4(),

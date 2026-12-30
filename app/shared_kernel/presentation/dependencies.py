@@ -98,6 +98,8 @@ def get_current_principal(authorization: str | None = Header(default=None)) -> A
     principal = SqlAlchemyPrincipalRepository().load_principal(decoded.user_id)
     if principal is None:
         raise HTTPException(status_code=401, detail="User account no longer exists")
+    if decoded.realm != principal.realm:
+        raise HTTPException(status_code=401, detail="Token realm no longer matches account")
     return principal
 
 
@@ -164,6 +166,11 @@ def enforce_branch_scope(
     company_slug: str,
     target_branch_id: str | None,
 ) -> str | None:
+    if principal.is_platform_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="Platform accounts are isolated from tenant workspaces",
+        )
     scope = principal.branch_scope_for(company_slug)
     if scope is None:
         return target_branch_id
