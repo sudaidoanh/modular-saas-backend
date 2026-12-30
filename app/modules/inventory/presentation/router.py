@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
+from app.organization.audit.infrastructure.repository import SqlAlchemyAuditRepository
 from app.shared_kernel.domain.constants import ModuleKey, Permission
 from app.shared_kernel.domain.exceptions import DomainError, NotFoundError, ValidationError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
@@ -226,6 +227,7 @@ class SqlAlchemyInventoryRepository:
         quantity: int,
         notes: str,
         transferred_by_email: str,
+        actor_role: str = "",
     ) -> dict[str, Any]:
         product_uuid = _parse_uuid(product_id, "product_id")
         from_uuid = _parse_uuid(from_branch_id, "from_branch_id")
@@ -359,6 +361,25 @@ class SqlAlchemyInventoryRepository:
                 {"pid_sum": product_uuid, "pid_upd": product_uuid},
             )
 
+            SqlAlchemyAuditRepository().record_event(
+                ctx=ctx,
+                actor_email=transferred_by_email,
+                actor_role=actor_role,
+                action="inventory.stock_transfer",
+                resource_type="stock_transfer",
+                resource_id=str(transfer_id),
+                metadata={
+                    "product_id": str(product_uuid),
+                    "sku": str(product["sku"]),
+                    "from_branch_id": str(from_uuid),
+                    "to_branch_id": str(to_uuid),
+                    "quantity": int(quantity),
+                    "notes": clean_notes,
+                },
+                branch_id=from_uuid,
+                conn=conn,
+            )
+
             return {
                 "id": str(tr_row["id"]),
                 "product_id": str(product_uuid),
@@ -433,6 +454,7 @@ def create_transfer(
     principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_WRITE)),
 ) -> dict[str, Any]:
     enforce_branch_scope(principal, ctx.slug, body.from_branch_id)
+    role = principal.role_for_company(ctx.slug)
     try:
         return SqlAlchemyInventoryRepository().transfer_stock(
             ctx,
@@ -442,6 +464,7 @@ def create_transfer(
             quantity=body.quantity,
             notes=body.notes,
             transferred_by_email=principal.email,
+            actor_role=role.value if role else "",
         )
     except DomainError as exc:
         raise_http_from_domain(exc)

@@ -14,6 +14,7 @@ from app.modules.commerce.presentation.router import router as commerce_router
 from app.modules.hrm.presentation.router import router as hrm_router
 from app.modules.inventory.presentation.router import router as inventory_router
 from app.modules.lookup.presentation.router import router as lookup_router
+from app.organization.audit.presentation.router import router as audit_router
 from app.organization.branches.presentation.router import router as branches_router
 from app.organization.customer_portal.presentation.router import router as customer_portal_router
 from app.organization.identity.presentation.router import router as identity_router
@@ -51,6 +52,7 @@ def create_app() -> FastAPI:
 
     for router in (
         isolation_router,
+        audit_router,
         identity_router,
         customer_portal_router,
         platform_router,

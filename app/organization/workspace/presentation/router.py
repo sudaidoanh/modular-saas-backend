@@ -10,6 +10,7 @@ from sqlalchemy import text
 from app.modules.blog.presentation.router import SqlAlchemyBlogRepository
 from app.modules.commerce.presentation.router import SqlAlchemyCommerceRepository
 from app.modules.lookup.presentation.router import SqlAlchemyLookupRepository
+from app.organization.audit.infrastructure.repository import SqlAlchemyAuditRepository
 from app.organization.branches.presentation.router import SqlAlchemyBranchRepository
 from app.shared_kernel.domain.constants import (
     DEFAULT_ACCENT_COLOR,
@@ -123,7 +124,13 @@ class SqlAlchemyWorkspaceRepository:
             "blog_slugs": blog_slugs,
         }
 
-    def update_config(self, ctx: CompanyContext, payload: dict[str, Any]) -> dict[str, Any]:
+    def update_config(
+        self,
+        ctx: CompanyContext,
+        payload: dict[str, Any],
+        actor_email: str = "system",
+        actor_role: str = "",
+    ) -> dict[str, Any]:
         with company_session(ctx) as conn:
             conn.execute(
                 text(
@@ -150,6 +157,21 @@ class SqlAlchemyWorkspaceRepository:
                     "side": json.dumps(payload.get("sidebar_items", [])),
                     "pan": json.dumps(payload.get("dashboard_panels", [])),
                 },
+            )
+            SqlAlchemyAuditRepository().record_event(
+                ctx=ctx,
+                actor_email=actor_email,
+                actor_role=actor_role,
+                action="workspace.layout_updated",
+                resource_type="workspace_ui_config",
+                resource_id=str(ctx.company_id),
+                metadata={
+                    "brand_name": payload["brand_name"],
+                    "accent_color": payload.get("accent_color", DEFAULT_ACCENT_COLOR),
+                    "surface_theme": payload.get("surface_theme", DEFAULT_SURFACE_THEME),
+                },
+                branch_id=None,
+                conn=conn,
             )
         return self.get_config(ctx)
 
@@ -217,6 +239,12 @@ def get_admin_layout(
 def update_admin_layout(
     body: WorkspaceLayoutUpdateRequest,
     ctx: CompanyContext = Depends(get_company_context),
-    _principal: AuthPrincipal = Depends(require_company_permission(Permission.LAYOUT_WRITE)),
+    principal: AuthPrincipal = Depends(require_company_permission(Permission.LAYOUT_WRITE)),
 ) -> dict[str, Any]:
-    return SqlAlchemyWorkspaceRepository().update_config(ctx, body.model_dump())
+    role = principal.role_for_company(ctx.slug)
+    return SqlAlchemyWorkspaceRepository().update_config(
+        ctx,
+        body.model_dump(),
+        actor_email=principal.email,
+        actor_role=role.value if role else "",
+    )

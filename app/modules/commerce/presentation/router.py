@@ -11,6 +11,10 @@ from sqlalchemy import Connection, text
 from sqlalchemy.exc import IntegrityError
 
 from app.modules.accounting.infrastructure.repository import SqlAlchemyAccountingRepository
+from app.organization.audit.infrastructure.repository import (
+    SqlAlchemyAuditRepository,
+    SqlAlchemyOutboxRepository,
+)
 from app.organization.branches.presentation.router import SqlAlchemyBranchRepository
 from app.platform.billing.infrastructure.repository import (
     SqlAlchemyBillingRepository,
@@ -930,6 +934,7 @@ class SqlAlchemyCommerceRepository:
         restock_items: bool,
         refunded_by_email: str,
         mail: MailPort | None = None,
+        actor_role: str = "",
     ) -> dict[str, Any]:
         if amount_cents <= 0:
             raise ValidationError("Refund amount must be greater than zero")
@@ -1088,6 +1093,51 @@ class SqlAlchemyCommerceRepository:
                 conn=conn,
             )
 
+            email_subject = f"[{ctx.name}] Refund Processed for Order {order_number}"
+            email_body = (
+                f"A refund of ${amount_cents / 100:.2f} {currency} has been processed for "
+                f"order {order_number} ({branch_name}).\n"
+                f"Payment status: {new_pst}\n"
+                f"Total refunded: ${new_refunded / 100:.2f} / "
+                f"${total_cents / 100:.2f} {currency}\n"
+                f"Reason: {clean_reason}\n"
+            )
+
+            SqlAlchemyAuditRepository().record_event(
+                ctx=ctx,
+                actor_email=refunded_by_email,
+                actor_role=actor_role,
+                action="order.refund",
+                resource_type="order",
+                resource_id=str(order_id),
+                metadata={
+                    "refund_id": str(refund_id),
+                    "order_number": order_number,
+                    "amount_cents": amount_cents,
+                    "commission_reversal_cents": comm_reversal,
+                    "restock_items": actual_restock,
+                    "payment_status": new_pst,
+                    "reason": clean_reason,
+                },
+                branch_id=order_branch_uuid,
+                conn=conn,
+            )
+            SqlAlchemyOutboxRepository().enqueue_event(
+                ctx=ctx,
+                aggregate_type="order",
+                aggregate_id=str(order_id),
+                event_type="email.order_refund",
+                payload={
+                    "to_email": customer_email,
+                    "subject": email_subject,
+                    "body_text": email_body,
+                    "order_id": str(order_id),
+                    "order_number": order_number,
+                    "refund_id": str(refund_id),
+                },
+                conn=conn,
+            )
+
             refund_dict = {
                 "id": str(refund_row["id"]),
                 "order_id": str(refund_row["order_id"]),
@@ -1115,15 +1165,8 @@ class SqlAlchemyCommerceRepository:
         try:
             mail_adapter.send_email(
                 to_email=customer_email,
-                subject=f"[{ctx.name}] Refund Processed for Order {order_number}",
-                body_text=(
-                    f"A refund of ${amount_cents / 100:.2f} {currency} has been processed for "
-                    f"order {order_number} ({branch_name}).\n"
-                    f"Payment status: {new_pst}\n"
-                    f"Total refunded: ${new_refunded / 100:.2f} / "
-                    f"${total_cents / 100:.2f} {currency}\n"
-                    f"Reason: {clean_reason}\n"
-                ),
+                subject=email_subject,
+                body_text=email_body,
             )
         except Exception:
             logger.warning(
@@ -1380,6 +1423,7 @@ def refund_order(
     except DomainError as exc:
         raise_http_from_domain(exc)
     enforce_branch_scope(principal, ctx.slug, order_branch_id)
+    role = principal.role_for_company(ctx.slug)
     try:
         return repo.refund_order(
             ctx=ctx,
@@ -1389,6 +1433,7 @@ def refund_order(
             restock_items=body.restock_items,
             refunded_by_email=principal.email,
             mail=mail,
+            actor_role=role.value if role else "",
         )
     except DomainError as exc:
         raise_http_from_domain(exc)
