@@ -32,6 +32,7 @@ spec:
             - /bin/sh
             - -c
             - >-
+              trap 'exit 0' TERM INT;
               while true; do
               python -m app.organization.audit.application.outbox_worker_cli;
               sleep "${WORKER_POLL_INTERVAL_SECONDS:-15}";

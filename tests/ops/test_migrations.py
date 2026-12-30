@@ -157,3 +157,57 @@ def test_migration_cli_prints_json_summary(
     assert payload["latest_company_version"] == "0004_audit_outbox_22_tables"
     assert isinstance(payload["schemas"], list)
     assert any(s["target_schema"] == "public" for s in payload["schemas"])
+
+
+def test_migration_checksum_drift_raises_runtime_error(client: TestClient) -> None:
+    from app.shared_kernel.infrastructure.db.migrations import run_all_migrations
+
+    assert client.get("/api/health/live").status_code == 200
+
+    target_schema = "public"
+    target_version = "0003_schema_migration_history"
+    with admin_transaction() as conn:
+        original_checksum = str(
+            conn.execute(
+                text(
+                    "SELECT checksum FROM public.schema_migration_history "
+                    "WHERE target_schema = :schema AND version = :ver"
+                ),
+                {"schema": target_schema, "ver": target_version},
+            ).scalar_one()
+        )
+
+    try:
+        with admin_transaction() as conn:
+            conn.execute(
+                text(
+                    "UPDATE public.schema_migration_history "
+                    "SET checksum = :tampered "
+                    "WHERE target_schema = :schema AND version = :ver"
+                ),
+                {
+                    "tampered": "0" * 64,
+                    "schema": target_schema,
+                    "ver": target_version,
+                },
+            )
+
+        with pytest.raises(RuntimeError, match="checksum drift"):
+            run_all_migrations()
+    finally:
+        with admin_transaction() as conn:
+            conn.execute(
+                text(
+                    "UPDATE public.schema_migration_history "
+                    "SET checksum = :orig "
+                    "WHERE target_schema = :schema AND version = :ver"
+                ),
+                {
+                    "orig": original_checksum,
+                    "schema": target_schema,
+                    "ver": target_version,
+                },
+            )
+
+    restored = run_all_migrations()
+    assert restored["applied_count"] == 0

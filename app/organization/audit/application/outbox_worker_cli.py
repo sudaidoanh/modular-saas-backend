@@ -12,6 +12,7 @@ from app.shared_kernel.infrastructure.mail.smtp_mail import SmtpMailAdapter
 def run_outbox_relay_cycle(
     mail: MailPort | None = None,
     max_batch: int = 50,
+    retry_backoff_seconds: int = 30,
 ) -> dict[str, Any]:
     """Relay pending outbox events across all active company schemas."""
     company_repo = SqlAlchemyCompanyRepository()
@@ -28,7 +29,12 @@ def run_outbox_relay_cycle(
         slug = str(company["slug"])
         try:
             ctx = company_repo.get_active_company_by_slug(slug)
-            res = outbox_repo.relay_pending_events(ctx, adapter, max_batch=max_batch)
+            res = outbox_repo.relay_pending_events(
+                ctx,
+                adapter,
+                max_batch=max_batch,
+                retry_backoff_seconds=retry_backoff_seconds,
+            )
             companies_summary[slug] = res
             totals["relayed_count"] += res["relayed_count"]
             totals["failed_count"] += res["failed_count"]

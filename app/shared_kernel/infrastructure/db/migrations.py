@@ -73,7 +73,30 @@ def _record_migrations(
 ) -> tuple[int, int]:
     applied = 0
     skipped = 0
+    existing_rows = (
+        conn.execute(
+            text(
+                "SELECT version, checksum FROM public.schema_migration_history "
+                "WHERE target_schema = :target_schema"
+            ),
+            {"target_schema": target_schema},
+        )
+        .mappings()
+        .all()
+    )
+    existing_by_version = {str(r["version"]): str(r["checksum"]) for r in existing_rows}
+
     for step in steps:
+        expected_checksum = _checksum(step.scope, step.version, step.description)
+        if step.version in existing_by_version:
+            stored_checksum = existing_by_version[step.version]
+            if stored_checksum != expected_checksum:
+                raise RuntimeError(
+                    f"Migration checksum drift detected for {target_schema}.{step.version}"
+                )
+            skipped += 1
+            continue
+
         inserted = conn.execute(
             text(
                 "INSERT INTO public.schema_migration_history "
@@ -87,12 +110,27 @@ def _record_migrations(
                 "target_schema": target_schema,
                 "version": step.version,
                 "description": step.description,
-                "checksum": _checksum(step.scope, step.version, step.description),
+                "checksum": expected_checksum,
             },
         ).first()
         if inserted is not None:
             applied += 1
         else:
+            stored_row = (
+                conn.execute(
+                    text(
+                        "SELECT checksum FROM public.schema_migration_history "
+                        "WHERE target_schema = :target_schema AND version = :version"
+                    ),
+                    {"target_schema": target_schema, "version": step.version},
+                )
+                .mappings()
+                .first()
+            )
+            if stored_row and str(stored_row["checksum"]) != expected_checksum:
+                raise RuntimeError(
+                    f"Migration checksum drift detected for {target_schema}.{step.version}"
+                )
             skipped += 1
     return applied, skipped
 

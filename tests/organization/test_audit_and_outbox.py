@@ -323,6 +323,15 @@ def test_audit_logs_branch_scope_and_outbox_relay_flow(client: TestClient) -> No
         )
         assert forbidden_branch_a.status_code == 403, forbidden_branch_a.text
 
+        # Branch-scoped actor cannot inspect or relay company-wide outbox -> 403
+        forbidden_outbox_get = client.get("/api/admin/audit/outbox", headers=mgr_b_headers)
+        assert forbidden_outbox_get.status_code == 403, forbidden_outbox_get.text
+        forbidden_outbox_relay = client.post(
+            "/api/admin/audit/outbox/relay",
+            headers=mgr_b_headers,
+        )
+        assert forbidden_outbox_relay.status_code == 403, forbidden_outbox_relay.text
+
         # 8. Outbox inspection: pending email.order_refund event exists
         outbox_pending_resp = client.get(
             "/api/admin/audit/outbox?status=pending&page=1&page_size=100",
@@ -734,6 +743,85 @@ def test_outbox_relay_handles_non_raising_delivered_false_and_dead_letters(
         assert row_3["attempts"] == 3
         assert "SMTP connection refused" in row_3["last_error"]
         assert row_3["processed_at"] is not None
+    finally:
+        if enqueued_id:
+            with company_session(ctx) as conn:
+                conn.execute(
+                    text("DELETE FROM outbox_events WHERE id = :id"),
+                    {"id": UUID(enqueued_id)},
+                )
+
+
+def test_outbox_relay_releases_db_transaction_during_smtp_io(client: TestClient) -> None:
+    _ = client
+    ctx = SqlAlchemyCompanyRepository().get_active_company_by_slug("kuro-group")
+    outbox_repo = SqlAlchemyOutboxRepository()
+
+    class _NoopMailPort:
+        def send_email(
+            self,
+            to_email: str,
+            subject: str,
+            body_text: str,
+            html_body: str | None = None,
+        ) -> dict[str, Any]:
+            return {"delivered": True, "to": to_email, "subject": subject}
+
+    # Drain pre-existing pending events for deterministic run
+    outbox_repo.relay_pending_events(ctx, _NoopMailPort())
+
+    synthetic_agg_id = f"short-tx-{uuid4().hex[:10]}"
+    enqueued_id: str | None = None
+    observed_statuses: list[str] = []
+
+    try:
+        ev = outbox_repo.enqueue_event(
+            ctx=ctx,
+            aggregate_type="synthetic_tx_test",
+            aggregate_id=synthetic_agg_id,
+            event_type="email.short_tx_probe",
+            payload={
+                "to_email": "short-tx@example.test",
+                "subject": "Short Transaction Probe",
+                "body_text": "Verify DB lock is released before SMTP I/O",
+            },
+            max_attempts=3,
+        )
+        enqueued_id = ev["id"]
+        target_uuid = UUID(enqueued_id)
+
+        class _InspectingMailPort:
+            def send_email(
+                self,
+                to_email: str,
+                subject: str,
+                body_text: str,
+                html_body: str | None = None,
+            ) -> dict[str, Any]:
+                # Must succeed without LockNotAvailable and observe 'processing'
+                with company_session(ctx) as probe_conn:
+                    row = (
+                        probe_conn.execute(
+                            text(
+                                "SELECT status FROM outbox_events WHERE id = :id FOR UPDATE NOWAIT"
+                            ),
+                            {"id": target_uuid},
+                        )
+                        .mappings()
+                        .one()
+                    )
+                    observed_statuses.append(str(row["status"]))
+                return {"delivered": True, "to": to_email, "subject": subject}
+
+        summary = outbox_repo.relay_pending_events(ctx, _InspectingMailPort())
+        assert summary == {"relayed_count": 1, "failed_count": 0, "dead_lettered_count": 0}
+        assert observed_statuses == ["processing"]
+
+        sent_rows, _ = outbox_repo.list_events_paginated(ctx, status="sent")
+        sent_row = next(e for e in sent_rows if e["id"] == enqueued_id)
+        assert sent_row["status"] == "sent"
+        assert sent_row["attempts"] == 1
+        assert sent_row["processed_at"] is not None
     finally:
         if enqueued_id:
             with company_session(ctx) as conn:

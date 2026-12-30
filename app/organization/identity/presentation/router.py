@@ -22,7 +22,6 @@ from app.shared_kernel.domain.exceptions import (
 )
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext, MembershipClaim
 from app.shared_kernel.infrastructure.db.session import company_session, control_session
-from app.shared_kernel.infrastructure.mail.smtp_mail import SmtpMailAdapter
 from app.shared_kernel.infrastructure.security.jwt_service import (
     create_access_token,
     hash_password,
@@ -31,7 +30,6 @@ from app.shared_kernel.infrastructure.security.jwt_service import (
 from app.shared_kernel.presentation.dependencies import (
     get_company_context,
     get_current_principal,
-    get_mail_adapter,
     require_company_permission,
 )
 from app.shared_kernel.presentation.exception_handlers import raise_http_from_domain
@@ -482,7 +480,6 @@ def invite_team_member(
     body: TeamInviteRequest,
     ctx: CompanyContext = Depends(get_company_context),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.TEAM_MANAGE)),
-    mail: SmtpMailAdapter = Depends(get_mail_adapter),
 ) -> dict[str, Any]:
     try:
         member = SqlAlchemyIdentityRepository().invite_member(
@@ -533,11 +530,6 @@ def invite_team_member(
             conn=conn,
         )
 
-    mail.send_email(
-        to_email=str(member["email"]),
-        subject=subject,
-        body_text=body_text,
-    )
     return member
 
 

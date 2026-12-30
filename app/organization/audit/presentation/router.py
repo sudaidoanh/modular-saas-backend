@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from app.organization.audit.infrastructure.repository import (
     SqlAlchemyAuditRepository,
@@ -57,8 +57,13 @@ def list_outbox_events(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
     ctx: CompanyContext = Depends(get_company_context),
-    _principal: AuthPrincipal = Depends(require_company_permission(Permission.ISOLATION_INSPECT)),
+    principal: AuthPrincipal = Depends(require_company_permission(Permission.ISOLATION_INSPECT)),
 ) -> list[dict[str, Any]]:
+    if principal.branch_scope_for(ctx.slug) is not None:
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: company-wide scope required for outbox inspection and relay",
+        )
     try:
         items, total = SqlAlchemyOutboxRepository().list_events_paginated(
             ctx,
@@ -75,9 +80,14 @@ def list_outbox_events(
 @router.post("/outbox/relay")
 def relay_outbox_events(
     ctx: CompanyContext = Depends(get_company_context),
-    _principal: AuthPrincipal = Depends(require_company_permission(Permission.ISOLATION_INSPECT)),
+    principal: AuthPrincipal = Depends(require_company_permission(Permission.ISOLATION_INSPECT)),
     mail: SmtpMailAdapter = Depends(get_mail_adapter),
 ) -> dict[str, int]:
+    if principal.branch_scope_for(ctx.slug) is not None:
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: company-wide scope required for outbox inspection and relay",
+        )
     try:
         return SqlAlchemyOutboxRepository().relay_pending_events(ctx, mail)
     except DomainError as exc:

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -33,20 +32,16 @@ from app.shared_kernel.domain.exceptions import (
     NotFoundError,
     ValidationError,
 )
-from app.shared_kernel.domain.ports import MailPort
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.db.session import company_session
-from app.shared_kernel.infrastructure.mail.smtp_mail import SmtpMailAdapter
 from app.shared_kernel.presentation.dependencies import (
     enforce_branch_scope,
-    get_mail_adapter,
     require_company_permission,
     require_module_enabled,
 )
 from app.shared_kernel.presentation.exception_handlers import raise_http_from_domain
 
 router = APIRouter(tags=["commerce"])
-logger = logging.getLogger(__name__)
 
 
 def _parse_uuid(value: str, field_name: str) -> UUID:
@@ -933,7 +928,6 @@ class SqlAlchemyCommerceRepository:
         reason: str,
         restock_items: bool,
         refunded_by_email: str,
-        mail: MailPort | None = None,
         actor_role: str = "",
     ) -> dict[str, Any]:
         if amount_cents <= 0:
@@ -1160,20 +1154,6 @@ class SqlAlchemyCommerceRepository:
             gross_amount_cents=amount_cents,
             billing_month=period_month,
         )
-
-        mail_adapter = mail or SmtpMailAdapter()
-        try:
-            mail_adapter.send_email(
-                to_email=customer_email,
-                subject=email_subject,
-                body_text=email_body,
-            )
-        except Exception:
-            logger.warning(
-                "Failed to send refund notification email for order %s",
-                order_number,
-                exc_info=True,
-            )
 
         return {
             "refund": refund_dict,
@@ -1415,7 +1395,6 @@ def refund_order(
     body: OrderRefundRequest,
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ORDERS_MANAGE)),
-    mail: SmtpMailAdapter = Depends(get_mail_adapter),
 ) -> dict[str, Any]:
     repo = SqlAlchemyCommerceRepository()
     try:
@@ -1432,7 +1411,6 @@ def refund_order(
             reason=body.reason,
             restock_items=body.restock_items,
             refunded_by_email=principal.email,
-            mail=mail,
             actor_role=role.value if role else "",
         )
     except DomainError as exc:

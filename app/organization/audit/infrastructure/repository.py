@@ -329,45 +329,84 @@ class SqlAlchemyOutboxRepository:
         ctx: CompanyContext,
         mail: MailPort,
         max_batch: int = 50,
+        retry_backoff_seconds: int = 0,
     ) -> dict[str, int]:
         relayed_count = 0
         failed_count = 0
         dead_lettered_count = 0
+        backoff_secs = max(0, int(retry_backoff_seconds))
+        attempted_ids: list[UUID] = []
 
-        with company_session(ctx) as conn:
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT id, aggregate_type, aggregate_id, event_type, payload_json, "
-                        "attempts, max_attempts "
-                        "FROM outbox_events "
-                        "WHERE status = 'pending' AND available_at <= NOW() "
-                        "ORDER BY created_at ASC "
-                        "LIMIT :lim "
-                        "FOR UPDATE SKIP LOCKED"
-                    ),
-                    {"lim": int(max_batch)},
-                )
-                .mappings()
-                .all()
-            )
+        for _ in range(max(0, int(max_batch))):
+            # 1. Short-lived claim transaction: lock 1 pending row and mark 'processing'
+            with company_session(ctx) as conn:
+                if attempted_ids:
+                    row = (
+                        conn.execute(
+                            text(
+                                "SELECT id, aggregate_type, aggregate_id, event_type, "
+                                "payload_json, attempts, max_attempts "
+                                "FROM outbox_events "
+                                "WHERE status = 'pending' AND available_at <= NOW() "
+                                "AND NOT (id = ANY(:seen_ids)) "
+                                "ORDER BY created_at ASC "
+                                "LIMIT 1 "
+                                "FOR UPDATE SKIP LOCKED"
+                            ),
+                            {"seen_ids": attempted_ids},
+                        )
+                        .mappings()
+                        .first()
+                    )
+                else:
+                    row = (
+                        conn.execute(
+                            text(
+                                "SELECT id, aggregate_type, aggregate_id, event_type, "
+                                "payload_json, attempts, max_attempts "
+                                "FROM outbox_events "
+                                "WHERE status = 'pending' AND available_at <= NOW() "
+                                "ORDER BY created_at ASC "
+                                "LIMIT 1 "
+                                "FOR UPDATE SKIP LOCKED"
+                            )
+                        )
+                        .mappings()
+                        .first()
+                    )
+                if not row:
+                    break
 
-            for row in rows:
                 row_id = row["id"]
                 event_type = str(row["event_type"])
                 payload = dict(row["payload_json"]) if row["payload_json"] else {}
                 attempts = int(row["attempts"])
                 max_attempts = int(row["max_attempts"])
 
-                try:
-                    if event_type.startswith("email."):
-                        res = mail.send_email(
-                            to_email=str(payload["to_email"]),
-                            subject=str(payload["subject"]),
-                            body_text=str(payload["body_text"]),
-                        )
-                        if isinstance(res, dict) and res.get("delivered") is False:
-                            raise RuntimeError(str(res.get("error") or "Email delivery failed"))
+                conn.execute(
+                    text("UPDATE outbox_events SET status = 'processing' WHERE id = :ev_id"),
+                    {"ev_id": row_id},
+                )
+
+            attempted_ids.append(row_id)
+
+            # 2. Perform SMTP network I/O completely OUTSIDE any database transaction
+            delivery_error: str | None = None
+            try:
+                if event_type.startswith("email."):
+                    res = mail.send_email(
+                        to_email=str(payload["to_email"]),
+                        subject=str(payload["subject"]),
+                        body_text=str(payload["body_text"]),
+                    )
+                    if isinstance(res, dict) and res.get("delivered") is False:
+                        raise RuntimeError(str(res.get("error") or "Email delivery failed"))
+            except Exception as exc:
+                delivery_error = str(exc)[:400]
+
+            # 3. Short-lived finalize tx: mark 'sent', 'pending' (retry), or 'dead_lettered'
+            with company_session(ctx) as conn:
+                if delivery_error is None:
                     conn.execute(
                         text(
                             "UPDATE outbox_events "
@@ -378,9 +417,8 @@ class SqlAlchemyOutboxRepository:
                         {"ev_id": row_id},
                     )
                     relayed_count += 1
-                except Exception as exc:
+                else:
                     next_attempts = attempts + 1
-                    err_text = str(exc)[:400]
                     if next_attempts >= max_attempts:
                         conn.execute(
                             text(
@@ -391,22 +429,39 @@ class SqlAlchemyOutboxRepository:
                             ),
                             {
                                 "next_att": next_attempts,
-                                "err_msg": err_text,
+                                "err_msg": delivery_error,
                                 "ev_id": row_id,
                             },
                         )
                         dead_lettered_count += 1
+                    elif backoff_secs > 0:
+                        conn.execute(
+                            text(
+                                "UPDATE outbox_events "
+                                "SET status = 'pending', attempts = :next_att, "
+                                "last_error = :err_msg, "
+                                "available_at = NOW() + make_interval(secs => :backoff_secs) "
+                                "WHERE id = :ev_id"
+                            ),
+                            {
+                                "next_att": next_attempts,
+                                "err_msg": delivery_error,
+                                "backoff_secs": backoff_secs,
+                                "ev_id": row_id,
+                            },
+                        )
+                        failed_count += 1
                     else:
                         conn.execute(
                             text(
                                 "UPDATE outbox_events "
                                 "SET status = 'pending', attempts = :next_att, "
-                                "last_error = :err_msg "
+                                "last_error = :err_msg, available_at = NOW() "
                                 "WHERE id = :ev_id"
                             ),
                             {
                                 "next_att": next_attempts,
-                                "err_msg": err_text,
+                                "err_msg": delivery_error,
                                 "ev_id": row_id,
                             },
                         )
