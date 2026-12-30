@@ -56,6 +56,13 @@ def decode_access_token(token: str) -> AuthPrincipal:
     settings = get_settings()
     try:
         payload = jwt.decode(token, settings.jwt_secret, algorithms=["HS256"])
+    except Exception as exc:
+        raise AuthenticationError(f"Invalid or expired token: {exc}") from exc
+
+    if payload.get("token_use") == "customer_portal":
+        raise AuthenticationError("Customer portal tokens cannot access admin APIs")
+
+    try:
         raw_memberships: dict[str, dict[str, Any]] = payload.get("memberships") or {}
         return AuthPrincipal(
             user_id=UUID(str(payload["sub"])),
@@ -72,3 +79,37 @@ def decode_access_token(token: str) -> AuthPrincipal:
         )
     except Exception as exc:
         raise AuthenticationError(f"Invalid or expired token: {exc}") from exc
+
+
+def create_customer_portal_token(
+    company_slug: str,
+    email: str,
+    expire_minutes: int = 60,
+) -> str:
+    settings = get_settings()
+    now = datetime.now(UTC)
+    payload: dict[str, Any] = {
+        "token_use": "customer_portal",
+        "company_slug": company_slug.strip().lower(),
+        "email": email.strip().lower(),
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(minutes=expire_minutes)).timestamp()),
+    }
+    return str(jwt.encode(payload, settings.jwt_secret, algorithm="HS256"))
+
+
+def decode_customer_portal_token(token: str) -> tuple[str, str]:
+    settings = get_settings()
+    try:
+        payload = jwt.decode(token, settings.jwt_secret, algorithms=["HS256"])
+    except Exception as exc:
+        raise AuthenticationError(f"Invalid or expired customer portal token: {exc}") from exc
+
+    if payload.get("token_use") != "customer_portal":
+        raise AuthenticationError("Invalid customer portal token type")
+
+    company_slug = str(payload.get("company_slug") or "").strip().lower()
+    email = str(payload.get("email") or "").strip().lower()
+    if not company_slug or not email:
+        raise AuthenticationError("Malformed customer portal token")
+    return company_slug, email

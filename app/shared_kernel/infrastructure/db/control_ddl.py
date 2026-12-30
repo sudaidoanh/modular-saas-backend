@@ -100,8 +100,22 @@ CREATE TABLE IF NOT EXISTS public.payment_webhook_events (
     received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS public.customer_otp_codes (
+    id UUID PRIMARY KEY,
+    company_id UUID NOT NULL REFERENCES public.companies(id) ON DELETE CASCADE,
+    email VARCHAR(160) NOT NULL,
+    code_hash VARCHAR(128) NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    consumed_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_customer_otp_codes_lookup
+    ON public.customer_otp_codes (company_id, lower(email), created_at DESC);
+
 GRANT USAGE ON SCHEMA public TO app_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.customer_otp_codes TO app_runtime;
 """
 
 
