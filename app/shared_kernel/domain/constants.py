@@ -15,6 +15,8 @@ COMPANY_TABLES: tuple[str, ...] = (
     "workspace_ui_configs",
     "categories",
     "products",
+    "branch_inventory",
+    "stock_transfers",
     "orders",
     "order_items",
     "order_refunds",

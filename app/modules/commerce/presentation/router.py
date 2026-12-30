@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import Connection, text
 from sqlalchemy.exc import IntegrityError
@@ -304,6 +304,122 @@ class SqlAlchemyCommerceRepository:
                 for r in rows
             ]
 
+    def list_products_paginated(
+        self,
+        ctx: CompanyContext,
+        category_slug: str | None = None,
+        branch_id: str | None = None,
+        q: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        from_clause = (
+            "FROM products p "
+            "LEFT JOIN categories c ON c.id = p.category_id "
+            "LEFT JOIN branches b ON b.id = p.branch_id "
+        )
+        where_clauses = ["1=1"]
+        params: dict[str, Any] = {}
+        if category_slug:
+            where_clauses.append("c.slug = :cslug")
+            params["cslug"] = category_slug
+        if branch_id:
+            where_clauses.append("(p.branch_id = :bid OR p.branch_id IS NULL)")
+            params["bid"] = _parse_uuid(branch_id, "branch_id")
+        clean_q = q.strip() if q else ""
+        if clean_q:
+            pattern = f"%{clean_q}%"
+            where_clauses.append("(p.name ILIKE :q_name OR p.sku ILIKE :q_sku)")
+            params["q_name"] = pattern
+            params["q_sku"] = pattern
+
+        where_sql = "WHERE " + " AND ".join(where_clauses)
+        offset = (page - 1) * page_size
+        with company_session(ctx) as conn:
+            total_count = int(
+                conn.execute(text(f"SELECT COUNT(*) {from_clause}{where_sql}"), params).scalar_one()
+            )
+            rows = (
+                conn.execute(
+                    text(
+                        "SELECT p.id, p.branch_id, b.name AS branch_name, p.category_id, "
+                        "c.name AS category_name, c.slug AS category_slug, p.sku, p.name, "
+                        "p.description, p.price_cents, p.currency, p.stock_qty, p.image_url, "
+                        f"p.is_active {from_clause}{where_sql} "
+                        "ORDER BY p.created_at DESC LIMIT :limit_val OFFSET :offset_val"
+                    ),
+                    {**params, "limit_val": page_size, "offset_val": offset},
+                )
+                .mappings()
+                .all()
+            )
+            items = [
+                {
+                    **dict(r),
+                    "id": str(r["id"]),
+                    "branch_id": str(r["branch_id"]) if r["branch_id"] else None,
+                    "category_id": str(r["category_id"]) if r["category_id"] else None,
+                }
+                for r in rows
+            ]
+            return items, total_count
+
+    def get_public_product_by_sku(
+        self, ctx: CompanyContext, sku: str
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        with company_session(ctx) as conn:
+            row = (
+                conn.execute(
+                    text(
+                        "SELECT p.id, p.branch_id, b.name AS branch_name, p.category_id, "
+                        "c.name AS category_name, c.slug AS category_slug, p.sku, p.name, "
+                        "p.description, p.price_cents, p.currency, p.stock_qty, p.image_url, "
+                        "p.is_active, p.created_at "
+                        "FROM products p "
+                        "LEFT JOIN categories c ON c.id = p.category_id "
+                        "LEFT JOIN branches b ON b.id = p.branch_id "
+                        "WHERE upper(p.sku) = upper(:sku) AND p.is_active = TRUE"
+                    ),
+                    {"sku": sku.strip()},
+                )
+                .mappings()
+                .first()
+            )
+            if not row:
+                raise NotFoundError(f"Product '{sku}' not found")
+
+            stock_rows = (
+                conn.execute(
+                    text(
+                        "SELECT bi.branch_id, b.name AS branch_name, b.city, bi.stock_qty "
+                        "FROM branch_inventory bi "
+                        "JOIN branches b ON b.id = bi.branch_id "
+                        "WHERE bi.product_id = :pid AND b.is_active = TRUE "
+                        "ORDER BY b.is_headquarters DESC, b.name ASC"
+                    ),
+                    {"pid": row["id"]},
+                )
+                .mappings()
+                .all()
+            )
+            product = {
+                **dict(row),
+                "id": str(row["id"]),
+                "branch_id": str(row["branch_id"]) if row["branch_id"] else None,
+                "category_id": str(row["category_id"]) if row["category_id"] else None,
+                "created_at": row["created_at"].isoformat(),
+            }
+            branch_stock = [
+                {
+                    "branch_id": str(sr["branch_id"]),
+                    "branch_name": str(sr["branch_name"]),
+                    "city": str(sr["city"]),
+                    "stock_qty": int(sr["stock_qty"]),
+                }
+                for sr in stock_rows
+            ]
+            return product, branch_stock
+
     def get_product_branch_id(self, ctx: CompanyContext, product_id: UUID) -> str | None:
         with company_session(ctx) as conn:
             row = (
@@ -328,6 +444,7 @@ class SqlAlchemyCommerceRepository:
         branch_id = (
             _parse_uuid(str(data["branch_id"]), "branch_id") if data.get("branch_id") else None
         )
+        stock_qty = int(data.get("stock_qty", 10))
         try:
             with company_session(ctx) as conn:
                 conn.execute(
@@ -345,9 +462,37 @@ class SqlAlchemyCommerceRepository:
                         "name": str(data["name"]).strip(),
                         "desc": str(data.get("description", "")),
                         "price": int(data["price_cents"]),
-                        "stock": int(data.get("stock_qty", 10)),
+                        "stock": stock_qty,
                     },
                 )
+                inv_branch_id = branch_id
+                if inv_branch_id is None:
+                    default_branch = conn.execute(
+                        text(
+                            "SELECT id FROM branches "
+                            "WHERE is_active = TRUE "
+                            "ORDER BY is_headquarters DESC, created_at ASC LIMIT 1"
+                        )
+                    ).first()
+                    if default_branch:
+                        inv_branch_id = UUID(str(default_branch[0]))
+                if inv_branch_id is not None:
+                    conn.execute(
+                        text(
+                            "INSERT INTO branch_inventory "
+                            "(id, company_id, branch_id, product_id, stock_qty) "
+                            "VALUES (:id, :cid, :bid, :pid, :qty) "
+                            "ON CONFLICT (branch_id, product_id) "
+                            "DO UPDATE SET stock_qty = EXCLUDED.stock_qty, updated_at = NOW()"
+                        ),
+                        {
+                            "id": uuid4(),
+                            "cid": ctx.company_id,
+                            "bid": inv_branch_id,
+                            "pid": pid,
+                            "qty": stock_qty,
+                        },
+                    )
         except IntegrityError as exc:
             raise ConflictError(f"SKU '{data['sku']}' already exists") from exc
         return {**data, "id": str(pid)}
@@ -357,15 +502,23 @@ class SqlAlchemyCommerceRepository:
     ) -> dict[str, Any]:
         try:
             with company_session(ctx) as conn:
-                exists = conn.execute(
-                    text("SELECT 1 FROM products WHERE id = :prod_id"),
-                    {"prod_id": product_id},
-                ).first()
-                if not exists:
+                existing = (
+                    conn.execute(
+                        text("SELECT id, branch_id FROM products WHERE id = :prod_id FOR UPDATE"),
+                        {"prod_id": product_id},
+                    )
+                    .mappings()
+                    .first()
+                )
+                if not existing:
                     raise NotFoundError("Product not found")
 
+                target_branch: UUID | None = (
+                    UUID(str(existing["branch_id"])) if existing["branch_id"] is not None else None
+                )
                 set_clauses: list[str] = []
                 params: dict[str, Any] = {"prod_id": product_id}
+                explicit_stock: int | None = None
 
                 if data.get("name") is not None:
                     clean_name = str(data["name"]).strip()
@@ -386,6 +539,7 @@ class SqlAlchemyCommerceRepository:
                     )
                     set_clauses.append("branch_id = :branch_id_val")
                     params["branch_id_val"] = branch_val
+                    target_branch = branch_val
 
                 if "category_id" in data:
                     cat_val = (
@@ -409,6 +563,7 @@ class SqlAlchemyCommerceRepository:
                         raise ValidationError("stock_qty must be >= 0")
                     set_clauses.append("stock_qty = :stock_val")
                     params["stock_val"] = stock
+                    explicit_stock = stock
 
                 if data.get("is_active") is not None:
                     set_clauses.append("is_active = :active_val")
@@ -419,6 +574,35 @@ class SqlAlchemyCommerceRepository:
                         text(f"UPDATE products SET {', '.join(set_clauses)} WHERE id = :prod_id"),
                         params,
                     )
+
+                if explicit_stock is not None and target_branch is not None:
+                    conn.execute(
+                        text(
+                            "INSERT INTO branch_inventory "
+                            "(id, company_id, branch_id, product_id, stock_qty, updated_at) "
+                            "VALUES (:id, :cid, :bid, :pid, :qty, NOW()) "
+                            "ON CONFLICT (branch_id, product_id) "
+                            "DO UPDATE SET stock_qty = EXCLUDED.stock_qty, updated_at = NOW()"
+                        ),
+                        {
+                            "id": uuid4(),
+                            "cid": ctx.company_id,
+                            "bid": target_branch,
+                            "pid": product_id,
+                            "qty": explicit_stock,
+                        },
+                    )
+                    conn.execute(
+                        text(
+                            "UPDATE products "
+                            "SET stock_qty = COALESCE("
+                            "(SELECT SUM(stock_qty) FROM branch_inventory "
+                            "WHERE product_id = :pid_sum), 0) "
+                            "WHERE id = :pid_upd"
+                        ),
+                        {"pid_sum": product_id, "pid_upd": product_id},
+                    )
+
                 return self._fetch_product_by_id(conn, product_id)
         except IntegrityError as exc:
             raise ValidationError("Invalid branch_id or category_id reference") from exc
@@ -440,34 +624,68 @@ class SqlAlchemyCommerceRepository:
         if not items:
             raise ValidationError("Order must contain at least one item")
         resolved_branch = (
-            UUID(branch_id)
+            _parse_uuid(branch_id, "branch_id")
             if branch_id
             else SqlAlchemyBranchRepository().get_default_branch_id(ctx)
         )
+        parsed_items: list[tuple[UUID, int]] = []
+        qty_by_product: dict[UUID, int] = {}
+        for item in items:
+            pid = _parse_uuid(str(item["product_id"]), "product_id")
+            qty = int(item["quantity"])
+            if qty < 1:
+                raise ValidationError("Order item quantity must be at least 1")
+            parsed_items.append((pid, qty))
+            qty_by_product[pid] = qty_by_product.get(pid, 0) + qty
+
         order_id = uuid4()
         order_number = f"ORD-{ctx.slug[:4].upper()}-{str(order_id)[:6].upper()}"
         intent_id = f"pi_order_{str(uuid4())[:12]}"
 
         with company_session(ctx) as conn:
-            total_cents = 0
-            resolved: list[dict[str, Any]] = []
-            for item in items:
-                qty = int(item["quantity"])
+            prod_by_id: dict[UUID, Any] = {}
+            has_branch_inv: dict[UUID, bool] = {}
+
+            # Lock products and branch_inventory in deterministic UUID order to prevent deadlocks
+            for pid in sorted(qty_by_product.keys()):
+                needed_qty = qty_by_product[pid]
                 prod = (
                     conn.execute(
                         text(
                             "SELECT id, name, sku, price_cents, stock_qty "
-                            "FROM products WHERE id = :pid"
+                            "FROM products WHERE id = :pid FOR UPDATE"
                         ),
-                        {"pid": UUID(str(item["product_id"]))},
+                        {"pid": pid},
                     )
                     .mappings()
                     .first()
                 )
                 if not prod:
-                    raise NotFoundError(f"Product {item['product_id']} not found")
-                if int(prod["stock_qty"]) < qty:
+                    raise NotFoundError(f"Product {pid} not found")
+
+                branch_inv = (
+                    conn.execute(
+                        text(
+                            "SELECT id, stock_qty FROM branch_inventory "
+                            "WHERE branch_id = :bid AND product_id = :pid FOR UPDATE"
+                        ),
+                        {"bid": resolved_branch, "pid": pid},
+                    )
+                    .mappings()
+                    .first()
+                )
+                if branch_inv is not None and int(branch_inv["stock_qty"]) < needed_qty:
+                    raise ValidationError(f"Insufficient branch stock for {prod['name']}")
+                if int(prod["stock_qty"]) < needed_qty:
                     raise ValidationError(f"Insufficient stock for {prod['name']}")
+
+                prod_by_id[pid] = prod
+                has_branch_inv[pid] = branch_inv is not None
+
+            total_cents = 0
+            resolved: list[dict[str, Any]] = []
+            for pid, qty in parsed_items:
+                prod = prod_by_id[pid]
                 total_cents += int(prod["price_cents"]) * qty
                 resolved.append(
                     {
@@ -516,10 +734,25 @@ class SqlAlchemyCommerceRepository:
                         "price": ri["unit_price_cents"],
                     },
                 )
+            for pid in sorted(qty_by_product.keys()):
+                total_qty = qty_by_product[pid]
                 conn.execute(
                     text("UPDATE products SET stock_qty = stock_qty - :qty WHERE id = :pid"),
-                    {"qty": ri["quantity"], "pid": ri["product_id"]},
+                    {"qty": total_qty, "pid": pid},
                 )
+                if has_branch_inv[pid]:
+                    conn.execute(
+                        text(
+                            "UPDATE branch_inventory "
+                            "SET stock_qty = stock_qty - :qty_dec, updated_at = NOW() "
+                            "WHERE branch_id = :bid AND product_id = :pid"
+                        ),
+                        {
+                            "qty_dec": total_qty,
+                            "bid": resolved_branch,
+                            "pid": pid,
+                        },
+                    )
 
         return {
             "order_id": str(order_id),
@@ -559,6 +792,67 @@ class SqlAlchemyCommerceRepository:
                 }
                 for r in rows
             ]
+
+    def list_orders_paginated(
+        self,
+        ctx: CompanyContext,
+        branch_id: str | None = None,
+        q: str | None = None,
+        status: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        from_clause = "FROM orders o JOIN branches b ON b.id = o.branch_id "
+        where_clauses = ["1=1"]
+        params: dict[str, Any] = {}
+        if branch_id:
+            where_clauses.append("o.branch_id = :bid")
+            params["bid"] = _parse_uuid(branch_id, "branch_id")
+        clean_q = q.strip() if q else ""
+        if clean_q:
+            pattern = f"%{clean_q}%"
+            where_clauses.append(
+                "(o.order_number ILIKE :q_num OR o.customer_name ILIKE :q_name "
+                "OR o.customer_email ILIKE :q_email)"
+            )
+            params["q_num"] = pattern
+            params["q_name"] = pattern
+            params["q_email"] = pattern
+        clean_status = status.strip() if status else ""
+        if clean_status:
+            where_clauses.append("o.status = :st")
+            params["st"] = clean_status
+
+        where_sql = "WHERE " + " AND ".join(where_clauses)
+        offset = (page - 1) * page_size
+        with company_session(ctx) as conn:
+            total_count = int(
+                conn.execute(text(f"SELECT COUNT(*) {from_clause}{where_sql}"), params).scalar_one()
+            )
+            rows = (
+                conn.execute(
+                    text(
+                        "SELECT o.id, o.branch_id, b.name AS branch_name, o.order_number, "
+                        "o.customer_email, o.customer_name, o.status, o.payment_status, "
+                        "o.total_cents, o.commission_cents, o.refunded_cents, o.currency, "
+                        f"o.notes, o.created_at {from_clause}{where_sql} "
+                        "ORDER BY o.created_at DESC LIMIT :limit_val OFFSET :offset_val"
+                    ),
+                    {**params, "limit_val": page_size, "offset_val": offset},
+                )
+                .mappings()
+                .all()
+            )
+            items = [
+                {
+                    **dict(r),
+                    "id": str(r["id"]),
+                    "branch_id": str(r["branch_id"]),
+                    "created_at": r["created_at"].isoformat(),
+                }
+                for r in rows
+            ]
+            return items, total_count
 
     def get_order_branch_id(self, ctx: CompanyContext, order_id: UUID) -> str:
         with company_session(ctx) as conn:
@@ -741,9 +1035,28 @@ class SqlAlchemyCommerceRepository:
                     .all()
                 )
                 for item in order_items:
+                    restock_qty = int(item["quantity"])
                     conn.execute(
                         text("UPDATE products SET stock_qty = stock_qty + :qty WHERE id = :pid"),
-                        {"qty": int(item["quantity"]), "pid": item["product_id"]},
+                        {"qty": restock_qty, "pid": item["product_id"]},
+                    )
+                    conn.execute(
+                        text(
+                            "INSERT INTO branch_inventory "
+                            "(id, company_id, branch_id, product_id, stock_qty, updated_at) "
+                            "VALUES (:id, :cid, :bid, :pid, :qty, NOW()) "
+                            "ON CONFLICT (branch_id, product_id) "
+                            "DO UPDATE SET "
+                            "stock_qty = branch_inventory.stock_qty + EXCLUDED.stock_qty, "
+                            "updated_at = NOW()"
+                        ),
+                        {
+                            "id": uuid4(),
+                            "cid": ctx.company_id,
+                            "bid": order["branch_id"],
+                            "pid": item["product_id"],
+                            "qty": restock_qty,
+                        },
                     )
 
             order_branch_uuid = UUID(str(order["branch_id"]))
@@ -834,6 +1147,34 @@ class SqlAlchemyCommerceRepository:
         }
 
 
+@router.get("/api/public/products/{sku}")
+def get_public_product_detail(
+    sku: str,
+    ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
+) -> dict[str, Any]:
+    from app.organization.workspace.presentation.router import SqlAlchemyWorkspaceRepository
+
+    try:
+        product, branch_stock = SqlAlchemyCommerceRepository().get_public_product_by_sku(ctx, sku)
+        ui_config = SqlAlchemyWorkspaceRepository().get_ui_config(ctx)
+    except DomainError as exc:
+        raise_http_from_domain(exc)
+    return {
+        "company": {
+            "id": str(ctx.company_id),
+            "slug": ctx.slug,
+            "name": ctx.name,
+            "industry": ctx.industry,
+            "schema_name": ctx.schema_name,
+            "plan_code": ctx.plan_code,
+            "enabled_modules": sorted(m.value for m in ctx.enabled_modules),
+        },
+        "ui_config": ui_config,
+        "product": product,
+        "branch_stock": branch_stock,
+    }
+
+
 @router.post("/api/storefront/orders", status_code=201)
 def create_storefront_order(
     body: OrderCreateRequest,
@@ -901,15 +1242,27 @@ def delete_category(
 
 @router.get("/api/admin/products")
 def list_products(
+    response: Response,
     branch_id: str | None = None,
+    q: str | None = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_READ)),
 ) -> list[dict[str, Any]]:
     effective_branch = enforce_branch_scope(principal, ctx.slug, branch_id)
     try:
-        return SqlAlchemyCommerceRepository().list_products(ctx, branch_id=effective_branch)
+        items, total_count = SqlAlchemyCommerceRepository().list_products_paginated(
+            ctx,
+            branch_id=effective_branch,
+            q=q,
+            page=page,
+            page_size=page_size,
+        )
     except DomainError as exc:
         raise_http_from_domain(exc)
+    response.headers["X-Total-Count"] = str(total_count)
+    return items
 
 
 @router.post("/api/admin/products", status_code=201)
@@ -969,15 +1322,29 @@ def delete_product(
 
 @router.get("/api/admin/orders")
 def list_orders(
+    response: Response,
     branch_id: str | None = None,
+    q: str | None = None,
+    status: str | None = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ORDERS_READ)),
 ) -> list[dict[str, Any]]:
     effective_branch = enforce_branch_scope(principal, ctx.slug, branch_id)
     try:
-        return SqlAlchemyCommerceRepository().list_orders(ctx, branch_id=effective_branch)
+        items, total_count = SqlAlchemyCommerceRepository().list_orders_paginated(
+            ctx,
+            branch_id=effective_branch,
+            q=q,
+            status=status,
+            page=page,
+            page_size=page_size,
+        )
     except DomainError as exc:
         raise_http_from_domain(exc)
+    response.headers["X-Total-Count"] = str(total_count)
+    return items
 
 
 @router.patch("/api/admin/orders/{order_id}/status")

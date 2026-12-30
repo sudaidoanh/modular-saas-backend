@@ -338,6 +338,52 @@ def initialize_company_workspace(ctx: CompanyContext) -> None:
                 },
             )
 
+    backfill_branch_inventory(ctx)
+
+
+def backfill_branch_inventory(ctx: CompanyContext) -> None:
+    """Idempotently backfill branch_inventory for products without any branch stock rows."""
+    with company_session(ctx) as conn:
+        default_branch_row = conn.execute(
+            text(
+                "SELECT id FROM branches "
+                "ORDER BY is_active DESC, is_headquarters DESC, created_at ASC LIMIT 1"
+            )
+        ).first()
+        if not default_branch_row:
+            return
+        default_hq_branch_id = UUID(str(default_branch_row[0]))
+        missing_products = (
+            conn.execute(
+                text(
+                    "SELECT p.id, p.branch_id, p.stock_qty "
+                    "FROM products p "
+                    "WHERE NOT EXISTS ("
+                    "    SELECT 1 FROM branch_inventory bi WHERE bi.product_id = p.id"
+                    ")"
+                )
+            )
+            .mappings()
+            .all()
+        )
+        for prod in missing_products:
+            target_branch_id = prod["branch_id"] or default_hq_branch_id
+            conn.execute(
+                text(
+                    "INSERT INTO branch_inventory "
+                    "(id, company_id, branch_id, product_id, stock_qty) "
+                    "VALUES (:id, :cid, :bid, :pid, :qty) "
+                    "ON CONFLICT (branch_id, product_id) DO NOTHING"
+                ),
+                {
+                    "id": uuid4(),
+                    "cid": ctx.company_id,
+                    "bid": target_branch_id,
+                    "pid": prod["id"],
+                    "qty": int(prod["stock_qty"]),
+                },
+            )
+
 
 def bootstrap_and_seed() -> None:
     with admin_transaction() as conn:
@@ -348,7 +394,7 @@ def bootstrap_and_seed() -> None:
     acct_repo = SqlAlchemyAccountingRepository()
 
     # Idempotently upgrade ALL existing company schemas & Chart of Accounts on startup
-    # (including suspended companies so they have all 18 FORCE RLS tables when reactivated)
+    # (including suspended companies so they have all 20 FORCE RLS tables when reactivated)
     all_companies = comp_repo.list_companies()
     if all_companies:
         with admin_transaction() as conn:
@@ -367,6 +413,7 @@ def bootstrap_and_seed() -> None:
                 owner_email=str(comp["owner_email"]),
             )
             acct_repo.seed_chart_of_accounts(existing_ctx)
+            backfill_branch_inventory(existing_ctx)
 
     seeded_companies: dict[str, CompanyContext] = {}
     for slug, name, industry, owner_email, plan_code in (
