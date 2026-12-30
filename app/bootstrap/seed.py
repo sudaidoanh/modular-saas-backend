@@ -200,8 +200,24 @@ def initialize_company_workspace(ctx: CompanyContext) -> None:
                 )
             prods = (
                 [
-                    ("KURO-SHL-01", c1, "3L Storm Anorak", "Seam-taped shell", 24500, 18),
-                    ("KURO-ACC-04", c2, "Dyneema Crossbody Sling", "4L ripstop pack", 8600, 40),
+                    (
+                        "KURO-SHL-01",
+                        c1,
+                        "3L Storm Anorak",
+                        "Seam-taped shell",
+                        24500,
+                        18,
+                        "/images/product-coat.svg",
+                    ),
+                    (
+                        "KURO-ACC-04",
+                        c2,
+                        "Dyneema Crossbody Sling",
+                        "4L ripstop pack",
+                        8600,
+                        40,
+                        "/images/product-tote.svg",
+                    ),
                 ]
                 if is_fashion
                 else (
@@ -213,6 +229,7 @@ def initialize_company_workspace(ctx: CompanyContext) -> None:
                             "6063 aluminum gasket board",
                             28900,
                             12,
+                            "/images/product-keyboard.svg",
                         ),
                         (
                             "VOLT-DAC-01",
@@ -221,6 +238,7 @@ def initialize_company_workspace(ctx: CompanyContext) -> None:
                             "Dual AKM balanced DAC",
                             32000,
                             9,
+                            "/images/product-dac.svg",
                         ),
                     ]
                     if is_tech
@@ -232,6 +250,7 @@ def initialize_company_workspace(ctx: CompanyContext) -> None:
                             "Core item",
                             9900,
                             20,
+                            "/images/product-coat.svg",
                         ),
                         (
                             f"{ctx.slug[:4].upper()}-02",
@@ -240,16 +259,17 @@ def initialize_company_workspace(ctx: CompanyContext) -> None:
                             "Starter set",
                             14900,
                             15,
+                            "/images/product-tote.svg",
                         ),
                     ]
                 )
             )
-            for sku, cat_id, pname, desc, price, stock in prods:
+            for sku, cat_id, pname, desc, price, stock, img_url in prods:
                 conn.execute(
                     text(
                         "INSERT INTO products (id, company_id, branch_id, category_id, sku, name, "
-                        "description, price_cents, stock_qty) "
-                        "VALUES (:id, :cid, :bid, :catid, :sku, :n, :d, :p, :s)"
+                        "description, price_cents, stock_qty, image_url) "
+                        "VALUES (:id, :cid, :bid, :catid, :sku, :n, :d, :p, :s, :img)"
                     ),
                     {
                         "id": uuid4(),
@@ -261,6 +281,7 @@ def initialize_company_workspace(ctx: CompanyContext) -> None:
                         "d": desc,
                         "p": price,
                         "s": stock,
+                        "img": img_url,
                     },
                 )
 
@@ -316,18 +337,20 @@ def initialize_company_workspace(ctx: CompanyContext) -> None:
                 "Inside our modular company workspace powered by isolated PostgreSQL "
                 "schemas and automated double-entry accounting."
             )
+            blog_cover = "/images/blog-hardware.svg" if is_tech else "/images/blog-retail.svg"
             conn.execute(
                 text(
                     "INSERT INTO blog_posts (id, company_id, slug, title, excerpt, content_md, "
-                    "seo_title, seo_description, author_name, is_published) VALUES "
-                    "(:id, :cid, 'launch-multi-branch-platform', :title, :exc, :md, :stitle, "
-                    ":sdesc, 'Editorial Desk', TRUE)"
+                    "cover_image_url, seo_title, seo_description, author_name, is_published) "
+                    "VALUES (:id, :cid, 'launch-multi-branch-platform', :title, :exc, :md, "
+                    ":cover, :stitle, :sdesc, 'Editorial Desk', TRUE)"
                 ),
                 {
                     "id": uuid4(),
                     "cid": ctx.company_id,
                     "title": blog_title,
                     "exc": blog_excerpt,
+                    "cover": blog_cover,
                     "stitle": blog_title,
                     "sdesc": blog_excerpt,
                     "md": (
@@ -338,6 +361,46 @@ def initialize_company_workspace(ctx: CompanyContext) -> None:
             )
 
     backfill_branch_inventory(ctx)
+    backfill_seeded_visuals(ctx)
+
+
+def backfill_seeded_visuals(ctx: CompanyContext) -> None:
+    """Idempotently backfill local /images/*.svg visuals for seeded products and blog posts."""
+    sku_visuals: dict[str, str] = {
+        "KURO-SHL-01": "/images/product-coat.svg",
+        "KURO-ACC-04": "/images/product-tote.svg",
+        "VOLT-KB-75": "/images/product-keyboard.svg",
+        "VOLT-DAC-01": "/images/product-dac.svg",
+    }
+    blog_cover = (
+        "/images/blog-hardware.svg" if ctx.industry == "electronics" else "/images/blog-retail.svg"
+    )
+    with company_session(ctx) as conn:
+        for sku, img_path in sku_visuals.items():
+            conn.execute(
+                text(
+                    "UPDATE products SET image_url = :img "
+                    "WHERE upper(sku) = :sku AND (image_url IS NULL OR image_url = '')"
+                ),
+                {"img": img_path, "sku": sku},
+            )
+        if ctx.slug in {"kuro-group", "volt-labs"}:
+            conn.execute(
+                text(
+                    "UPDATE blog_posts SET cover_image_url = :cover "
+                    "WHERE cover_image_url IS NULL OR cover_image_url = ''"
+                ),
+                {"cover": blog_cover},
+            )
+        else:
+            conn.execute(
+                text(
+                    "UPDATE blog_posts SET cover_image_url = :cover "
+                    "WHERE slug = 'launch-multi-branch-platform' "
+                    "AND (cover_image_url IS NULL OR cover_image_url = '')"
+                ),
+                {"cover": blog_cover},
+            )
 
 
 def backfill_branch_inventory(ctx: CompanyContext) -> None:

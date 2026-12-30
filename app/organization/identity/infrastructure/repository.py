@@ -20,6 +20,7 @@ from app.shared_kernel.domain.exceptions import (
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext, MembershipClaim
 from app.shared_kernel.infrastructure.db.session import company_session, control_session
 from app.shared_kernel.infrastructure.security.jwt_service import (
+    DUMMY_PASSWORD_HASH,
     create_access_token,
     hash_password,
     verify_password,
@@ -63,7 +64,10 @@ class SqlAlchemyIdentityRepository:
                 .mappings()
                 .first()
             )
-            if not user or not verify_password(password, str(user["password_hash"])):
+            if not user:
+                verify_password(password, DUMMY_PASSWORD_HASH)
+                raise AuthenticationError("Invalid email or password")
+            if not verify_password(password, str(user["password_hash"])):
                 raise AuthenticationError("Invalid email or password")
 
             rows = (

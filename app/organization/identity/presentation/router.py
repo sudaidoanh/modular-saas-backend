@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Response
+from fastapi import APIRouter, Depends, Header, Request, Response
 
 from app.organization.identity.application.service import IdentityApplicationService
 from app.organization.identity.presentation.schemas import (
@@ -32,9 +32,10 @@ router = APIRouter(tags=["identity"])
 
 
 @router.post("/api/auth/login")
-def login(body: LoginRequest) -> dict[str, Any]:
+def login(body: LoginRequest, request: Request) -> dict[str, Any]:
+    client_ip = request.client.host if request.client and request.client.host else "unknown"
     try:
-        return IdentityApplicationService().login(body.email, body.password)
+        return IdentityApplicationService().login(body.email, body.password, client_ip=client_ip)
     except DomainError as exc:
         raise_http_from_domain(exc)
 

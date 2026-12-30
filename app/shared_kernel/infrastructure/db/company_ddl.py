@@ -296,6 +296,7 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 title VARCHAR(180) NOT NULL,
                 excerpt TEXT NOT NULL DEFAULT '',
                 content_md TEXT NOT NULL DEFAULT '',
+                cover_image_url TEXT NOT NULL DEFAULT '',
                 seo_title VARCHAR(160) NOT NULL DEFAULT '',
                 seo_description VARCHAR(300) NOT NULL DEFAULT '',
                 author_name VARCHAR(120) NOT NULL DEFAULT '',
@@ -303,6 +304,9 @@ def provision_company_schema(conn: Connection, schema_name: str) -> None:
                 version_lock INTEGER NOT NULL DEFAULT 1,
                 published_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
+
+            ALTER TABLE {safe}.blog_posts
+                ADD COLUMN IF NOT EXISTS cover_image_url TEXT NOT NULL DEFAULT '';
 
             ALTER TABLE {safe}.blog_posts
                 ADD COLUMN IF NOT EXISTS version_lock INTEGER NOT NULL DEFAULT 1;

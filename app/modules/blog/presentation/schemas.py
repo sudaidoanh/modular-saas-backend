@@ -8,6 +8,7 @@ class BlogPostCreateRequest(BaseModel):
     title: str = Field(..., min_length=3, max_length=180)
     excerpt: str = ""
     content_md: str = ""
+    cover_image_url: str | None = None
     seo_title: str = ""
     seo_description: str = ""
     author_name: str = ""
@@ -18,6 +19,7 @@ class BlogPostUpdateRequest(BaseModel):
     title: str | None = Field(default=None, min_length=3, max_length=180)
     excerpt: str | None = None
     content_md: str | None = None
+    cover_image_url: str | None = None
     seo_title: str | None = None
     seo_description: str | None = None
     is_published: bool | None = None

@@ -11,11 +11,18 @@ from app.shared_kernel.domain.exceptions import (
     ForbiddenRoleError,
     InvalidWebhookSignatureError,
     NotFoundError,
+    RateLimitError,
     ValidationError,
 )
 
 
 def raise_http_from_domain(exc: DomainError) -> NoReturn:
+    if isinstance(exc, RateLimitError):
+        raise HTTPException(
+            status_code=429,
+            detail=str(exc),
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        ) from exc
     if isinstance(exc, (AuthenticationError, InvalidWebhookSignatureError)):
         raise HTTPException(status_code=401, detail=str(exc)) from exc
     if isinstance(exc, ForbiddenRoleError):

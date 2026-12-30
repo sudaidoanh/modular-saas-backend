@@ -10,7 +10,10 @@ from app.modules.blog.presentation.schemas import (
     BlogPostCreateRequest,
     BlogPostUpdateRequest,
 )
-from app.modules.blog.presentation.validators import validate_blog_update_payload
+from app.modules.blog.presentation.validators import (
+    validate_blog_create_payload,
+    validate_blog_update_payload,
+)
 from app.shared_kernel.domain.constants import ModuleKey, Permission
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
@@ -72,6 +75,7 @@ def create_blog_post(
 ) -> dict[str, Any]:
     payload = body.model_dump()
     try:
+        payload = validate_blog_create_payload(payload)
         return execute_idempotent(
             idempotency_key,
             "POST",

@@ -13,13 +13,15 @@ from app.shared_kernel.domain.exceptions import (
 )
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.session import company_session
+from app.shared_kernel.infrastructure.security.sanitizers import validate_safe_url
 
 
 class SqlAlchemyBlogRepository:
     def list_posts(self, ctx: CompanyContext, published_only: bool = True) -> list[dict[str, Any]]:
         query = (
-            "SELECT id, slug, title, excerpt, content_md, seo_title, seo_description, "
-            "author_name, is_published, version_lock, published_at FROM blog_posts "
+            "SELECT id, slug, title, excerpt, content_md, cover_image_url, seo_title, "
+            "seo_description, author_name, is_published, version_lock, published_at "
+            "FROM blog_posts "
         )
         if published_only:
             query += "WHERE is_published = TRUE "
@@ -41,8 +43,8 @@ class SqlAlchemyBlogRepository:
             row = (
                 conn.execute(
                     text(
-                        "SELECT id, slug, title, excerpt, content_md, seo_title, seo_description, "
-                        "author_name, is_published, version_lock, published_at "
+                        "SELECT id, slug, title, excerpt, content_md, cover_image_url, seo_title, "
+                        "seo_description, author_name, is_published, version_lock, published_at "
                         "FROM blog_posts WHERE id = :post_id"
                     ),
                     {"post_id": post_id},
@@ -64,8 +66,8 @@ class SqlAlchemyBlogRepository:
             row = (
                 conn.execute(
                     text(
-                        "SELECT id, slug, title, excerpt, content_md, seo_title, seo_description, "
-                        "author_name, is_published, version_lock, published_at "
+                        "SELECT id, slug, title, excerpt, content_md, cover_image_url, seo_title, "
+                        "seo_description, author_name, is_published, version_lock, published_at "
                         "FROM blog_posts "
                         "WHERE lower(slug) = lower(:slug) AND is_published = TRUE"
                     ),
@@ -85,13 +87,18 @@ class SqlAlchemyBlogRepository:
 
     def create_post(self, ctx: CompanyContext, data: dict[str, Any]) -> dict[str, Any]:
         pid = uuid4()
+        safe_cover = validate_safe_url(
+            data.get("cover_image_url"), "cover_image_url", allow_relative=True
+        )
+        cover_url = safe_cover or ""
         try:
             with company_session(ctx) as conn:
                 conn.execute(
                     text(
                         "INSERT INTO blog_posts (id, company_id, slug, title, excerpt, content_md, "
-                        "seo_title, seo_description, author_name, is_published) "
-                        "VALUES (:id, :cid, :slug, :title, :exc, :md, :st, :sd, :auth, :pub)"
+                        "cover_image_url, seo_title, seo_description, author_name, is_published) "
+                        "VALUES (:id, :cid, :slug, :title, :exc, :md, :cover, :st, :sd, :auth, "
+                        ":pub)"
                     ),
                     {
                         "id": pid,
@@ -100,6 +107,7 @@ class SqlAlchemyBlogRepository:
                         "title": str(data["title"]).strip(),
                         "exc": str(data.get("excerpt", "")),
                         "md": str(data.get("content_md", "")),
+                        "cover": cover_url,
                         "st": str(data.get("seo_title", "")) or str(data["title"]),
                         "sd": str(data.get("seo_description", "")) or str(data.get("excerpt", "")),
                         "auth": str(data.get("author_name", "")),
@@ -108,7 +116,7 @@ class SqlAlchemyBlogRepository:
                 )
         except IntegrityError as exc:
             raise ConflictError(f"Blog slug '{data['slug']}' already exists") from exc
-        return {**data, "id": str(pid), "version_lock": 1}
+        return {**data, "id": str(pid), "cover_image_url": cover_url, "version_lock": 1}
 
     def update_post(
         self, ctx: CompanyContext, post_id: UUID, data: dict[str, Any]
@@ -117,8 +125,8 @@ class SqlAlchemyBlogRepository:
             existing = (
                 conn.execute(
                     text(
-                        "SELECT id, slug, title, excerpt, content_md, seo_title, seo_description, "
-                        "author_name, is_published, version_lock, published_at "
+                        "SELECT id, slug, title, excerpt, content_md, cover_image_url, seo_title, "
+                        "seo_description, author_name, is_published, version_lock, published_at "
                         "FROM blog_posts WHERE id = :post_id"
                     ),
                     {"post_id": post_id},
@@ -146,6 +154,13 @@ class SqlAlchemyBlogRepository:
             if data.get("content_md") is not None:
                 set_clauses.append("content_md = :md_val")
                 params["md_val"] = str(data["content_md"])
+
+            if "cover_image_url" in data:
+                safe_cover = validate_safe_url(
+                    data.get("cover_image_url"), "cover_image_url", allow_relative=True
+                )
+                set_clauses.append("cover_image_url = :cover_val")
+                params["cover_val"] = safe_cover or ""
 
             if data.get("seo_title") is not None:
                 clean_seo_title = str(data["seo_title"]).strip()
@@ -192,8 +207,9 @@ class SqlAlchemyBlogRepository:
                     text(
                         f"UPDATE blog_posts SET {', '.join(set_clauses)} "
                         f"{where_sql} "
-                        "RETURNING id, slug, title, excerpt, content_md, seo_title, "
-                        "seo_description, author_name, is_published, version_lock, published_at"
+                        "RETURNING id, slug, title, excerpt, content_md, cover_image_url, "
+                        "seo_title, seo_description, author_name, is_published, version_lock, "
+                        "published_at"
                     ),
                     params,
                 )

@@ -13,6 +13,7 @@ from app.shared_kernel.domain.exceptions import (
 )
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.session import company_session
+from app.shared_kernel.infrastructure.security.sanitizers import validate_safe_url
 
 
 def _parse_uuid(value: str, field_name: str) -> UUID:
@@ -423,13 +424,15 @@ class SqlAlchemyCatalogRepository:
             _parse_uuid(str(data["branch_id"]), "branch_id") if data.get("branch_id") else None
         )
         stock_qty = int(data.get("stock_qty", 10))
+        safe_image_url = validate_safe_url(data.get("image_url"), "image_url", allow_relative=True)
+        image_url = safe_image_url or ""
         try:
             with company_session(ctx) as conn:
                 conn.execute(
                     text(
                         "INSERT INTO products (id, company_id, branch_id, category_id, sku, name, "
-                        "description, price_cents, stock_qty) "
-                        "VALUES (:id, :cid, :bid, :catid, :sku, :name, :desc, :price, :stock)"
+                        "description, price_cents, stock_qty, image_url) "
+                        "VALUES (:id, :cid, :bid, :catid, :sku, :name, :desc, :price, :stock, :img)"
                     ),
                     {
                         "id": pid,
@@ -441,6 +444,7 @@ class SqlAlchemyCatalogRepository:
                         "desc": str(data.get("description", "")),
                         "price": int(data["price_cents"]),
                         "stock": stock_qty,
+                        "img": image_url,
                     },
                 )
                 inv_branch_id = branch_id
@@ -473,7 +477,7 @@ class SqlAlchemyCatalogRepository:
                     )
         except IntegrityError as exc:
             raise ConflictError(f"SKU '{data['sku']}' already exists") from exc
-        return {**data, "id": str(pid), "version_lock": 1}
+        return {**data, "id": str(pid), "image_url": image_url, "version_lock": 1}
 
     def update_product(
         self, ctx: CompanyContext, product_id: UUID, data: dict[str, Any]
@@ -545,6 +549,13 @@ class SqlAlchemyCatalogRepository:
                     set_clauses.append("stock_qty = :stock_val")
                     params["stock_val"] = stock
                     explicit_stock = stock
+
+                if "image_url" in data:
+                    safe_img = validate_safe_url(
+                        data["image_url"], "image_url", allow_relative=True
+                    )
+                    set_clauses.append("image_url = :img_val")
+                    params["img_val"] = safe_img or ""
 
                 if data.get("is_active") is not None:
                     set_clauses.append("is_active = :active_val")

@@ -12,7 +12,10 @@ from app.modules.commerce.presentation.schemas import (
     ProductCreateRequest,
     ProductUpdateRequest,
 )
-from app.modules.commerce.presentation.validators import assert_product_branch_mutable
+from app.modules.commerce.presentation.validators import (
+    assert_product_branch_mutable,
+    validate_product_image_url,
+)
 from app.shared_kernel.domain.constants import ModuleKey, Permission
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
@@ -160,6 +163,7 @@ def create_product(
     data = body.model_dump()
     data["branch_id"] = enforce_branch_scope(principal, ctx.slug, body.branch_id)
     try:
+        data["image_url"] = validate_product_image_url(body.image_url)
         return execute_idempotent(
             idempotency_key,
             "POST",
@@ -191,6 +195,8 @@ def update_product(
     if "branch_id" in data:
         assert_product_branch_mutable(principal, ctx.slug, data["branch_id"])
     try:
+        if "image_url" in data:
+            data["image_url"] = validate_product_image_url(data["image_url"])
         return service.update_product(ctx, product_id, data)
     except DomainError as exc:
         raise_http_from_domain(exc)

@@ -50,6 +50,8 @@ class SqlAlchemyCustomerPortalRepository:
         ctx: CompanyContext,
         norm_email: str,
         code_hash: str,
+        *,
+        max_failed_attempts: int = 5,
     ) -> bool:
         with control_session() as conn:
             consumed = conn.execute(
@@ -63,6 +65,7 @@ class SqlAlchemyCustomerPortalRepository:
                     "      AND code_hash = :chash "
                     "      AND consumed_at IS NULL "
                     "      AND expires_at > NOW() "
+                    "      AND failed_attempts < :max_att "
                     "    ORDER BY created_at DESC LIMIT 1"
                     ") "
                     "AND consumed_at IS NULL "
@@ -73,9 +76,36 @@ class SqlAlchemyCustomerPortalRepository:
                     "cid": ctx.company_id,
                     "email": norm_email,
                     "chash": code_hash,
+                    "max_att": max_failed_attempts,
                 },
             ).first()
-        return consumed is not None
+            if consumed is not None:
+                return True
+
+            conn.execute(
+                text(
+                    "UPDATE public.customer_otp_codes "
+                    "SET failed_attempts = failed_attempts + 1, "
+                    "    consumed_at = CASE "
+                    "        WHEN failed_attempts + 1 >= :max_att_lock THEN NOW() "
+                    "        ELSE consumed_at "
+                    "    END "
+                    "WHERE id = ("
+                    "    SELECT id FROM public.customer_otp_codes "
+                    "    WHERE company_id = :cid_fail "
+                    "      AND lower(email) = lower(:email_fail) "
+                    "      AND consumed_at IS NULL "
+                    "      AND expires_at > NOW() "
+                    "    ORDER BY created_at DESC LIMIT 1"
+                    ")"
+                ),
+                {
+                    "cid_fail": ctx.company_id,
+                    "email_fail": norm_email,
+                    "max_att_lock": max_failed_attempts,
+                },
+            )
+        return False
 
     def list_orders(self, ctx: CompanyContext, customer_email: str) -> list[dict[str, Any]]:
         with company_session(ctx) as conn:

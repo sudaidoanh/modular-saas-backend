@@ -28,3 +28,11 @@ class TenantIsolationError(DomainError):
 
 class InvalidWebhookSignatureError(DomainError):
     """Raised when sandbox payment webhook HMAC-SHA256 verification fails."""
+
+
+class RateLimitError(DomainError):
+    """Raised when a caller exceeds a sliding-window rate limit."""
+
+    def __init__(self, message: str, retry_after_seconds: int = 60) -> None:
+        super().__init__(message)
+        self.retry_after_seconds = max(1, int(retry_after_seconds))

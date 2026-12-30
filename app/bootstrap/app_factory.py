@@ -5,6 +5,9 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.datastructures import MutableHeaders
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.bootstrap.seed import bootstrap_and_seed
 from app.modules.accounting.presentation.router import router as accounting_router
@@ -21,15 +24,154 @@ from app.organization.identity.presentation.router import router as identity_rou
 from app.organization.isolation.presentation.router import router as isolation_router
 from app.organization.workspace.presentation.router import router as workspace_router
 from app.platform.presentation.router import router as platform_router
+from app.shared_kernel.infrastructure.config import get_settings, validate_production_security
+
+_NO_STORE_PREFIXES = (
+    "/api/admin",
+    "/api/platform",
+    "/api/auth",
+    "/api/public/customer",
+)
+
+_CORS_ALLOW_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+_CORS_ALLOW_HEADERS = [
+    "Authorization",
+    "Content-Type",
+    "X-Company-Slug",
+    "Idempotency-Key",
+    "X-Sandbox-Signature",
+    "X-Customer-Token",
+]
+_CORS_EXPOSE_HEADERS = ["X-Total-Count", "Idempotency-Replayed"]
+
+
+_BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
+
+
+class SecurityHeadersMiddleware:
+    """Attach baseline OWASP security headers on every HTTP response."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = str(scope.get("path", ""))
+        sensitive = any(
+            path == prefix or path.startswith(f"{prefix}/") for prefix in _NO_STORE_PREFIXES
+        )
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["X-Content-Type-Options"] = "nosniff"
+                headers["X-Frame-Options"] = "DENY"
+                headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+                headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+                if sensitive:
+                    headers["Cache-Control"] = "no-store"
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+class MaxBodySizeMiddleware:
+    """Reject oversized HTTP request bodies (Content-Length or streamed) with HTTP 413."""
+
+    def __init__(self, app: ASGIApp, max_body_bytes: int | None = None) -> None:
+        self.app = app
+        self._max_body_bytes = max_body_bytes
+
+    def _limit(self) -> int:
+        if self._max_body_bytes is not None:
+            return self._max_body_bytes
+        return get_settings().max_request_body_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        limit = self._limit()
+        has_content_length = False
+        has_transfer_encoding = False
+        for raw_name, raw_value in scope.get("headers", []):
+            name_lower = raw_name.lower()
+            if name_lower == b"content-length":
+                has_content_length = True
+                try:
+                    content_length = int(raw_value.decode("ascii").strip())
+                except ValueError:
+                    continue
+                if content_length > limit:
+                    resp = JSONResponse(
+                        status_code=413,
+                        content={
+                            "detail": f"Request body exceeds maximum allowed size of {limit} bytes"
+                        },
+                    )
+                    await resp(scope, receive, send)
+                    return
+            elif name_lower == b"transfer-encoding":
+                has_transfer_encoding = True
+
+        method = str(scope.get("method", "GET")).upper()
+        if method not in _BODY_METHODS and not has_content_length and not has_transfer_encoding:
+            await self.app(scope, receive, send)
+            return
+
+        chunks: list[bytes] = []
+        received_bytes = 0
+        more_body = True
+        while more_body:
+            message = await receive()
+            msg_type = message["type"]
+            if msg_type == "http.disconnect":
+                return
+            if msg_type == "http.request":
+                chunk = message.get("body", b"")
+                received_bytes += len(chunk)
+                if received_bytes > limit:
+                    resp = JSONResponse(
+                        status_code=413,
+                        content={
+                            "detail": f"Request body exceeds maximum allowed size of {limit} bytes"
+                        },
+                    )
+                    await resp(scope, receive, send)
+                    return
+                if chunk:
+                    chunks.append(chunk)
+                more_body = bool(message.get("more_body", False))
+
+        full_body = b"".join(chunks)
+        body_sent = False
+
+        async def replay_receive() -> Message:
+            nonlocal body_sent
+            if not body_sent:
+                body_sent = True
+                return {"type": "http.request", "body": full_body, "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay_receive, send)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    validate_production_security(get_settings())
     bootstrap_and_seed()
     yield
 
 
 def create_app() -> FastAPI:
+    settings = get_settings()
+    validate_production_security(settings)
+    is_prod = settings.environment.strip().lower() == "production"
+
     app = FastAPI(
         title="Modular Enterprise SaaS Backend",
         version="0.1.0",
@@ -38,17 +180,22 @@ def create_app() -> FastAPI:
             "Companies & Branches (Schema + FORCE RLS), Composable Commerce, Double-Entry "
             "Accounting, HRM, Paid Lookup, Blog CMS & Dual-Cloud Floci."
         ),
+        docs_url=None if is_prod else "/docs",
+        redoc_url=None if is_prod else "/redoc",
+        openapi_url=None if is_prod else "/openapi.json",
         lifespan=lifespan,
     )
 
+    app.add_middleware(MaxBodySizeMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origin_regex=r"^http://([a-z0-9-]+\.)?localhost(:\d+)?$",
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-        expose_headers=["X-Total-Count", "Idempotency-Replayed"],
+        allow_methods=_CORS_ALLOW_METHODS,
+        allow_headers=_CORS_ALLOW_HEADERS,
+        expose_headers=_CORS_EXPOSE_HEADERS,
     )
+    app.add_middleware(SecurityHeadersMiddleware)
 
     for router in (
         isolation_router,

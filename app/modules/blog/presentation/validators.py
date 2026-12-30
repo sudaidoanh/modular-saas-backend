@@ -3,6 +3,17 @@ from __future__ import annotations
 from typing import Any
 
 from app.shared_kernel.domain.exceptions import ValidationError
+from app.shared_kernel.infrastructure.security.sanitizers import validate_safe_url
+
+
+def validate_blog_create_payload(data: dict[str, Any]) -> dict[str, Any]:
+    if "cover_image_url" in data:
+        data["cover_image_url"] = validate_safe_url(
+            data.get("cover_image_url"),
+            "cover_image_url",
+            allow_relative=True,
+        )
+    return data
 
 
 def validate_blog_update_payload(data: dict[str, Any]) -> dict[str, Any]:
@@ -20,5 +31,12 @@ def validate_blog_update_payload(data: dict[str, Any]) -> dict[str, Any]:
         clean_seo_desc = str(data["seo_description"]).strip()
         if len(clean_seo_desc) > 300:
             raise ValidationError("seo_description must be at most 300 characters")
+
+    if "cover_image_url" in data:
+        data["cover_image_url"] = validate_safe_url(
+            data.get("cover_image_url"),
+            "cover_image_url",
+            allow_relative=True,
+        )
 
     return data
