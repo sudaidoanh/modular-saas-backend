@@ -1,0 +1,150 @@
+from __future__ import annotations
+
+from typing import Any
+from uuid import UUID
+
+from app.modules.commerce.infrastructure.catalog_repository import SqlAlchemyCatalogRepository
+from app.modules.commerce.infrastructure.order_repository import SqlAlchemyOrderRepository
+from app.shared_kernel.domain.value_objects import CompanyContext
+
+
+class SqlAlchemyCommerceRepository:
+    def __init__(
+        self,
+        catalog: SqlAlchemyCatalogRepository | None = None,
+        orders: SqlAlchemyOrderRepository | None = None,
+    ) -> None:
+        self._catalog = catalog or SqlAlchemyCatalogRepository()
+        self._orders = orders or SqlAlchemyOrderRepository()
+
+    def list_categories(self, ctx: CompanyContext) -> list[dict[str, Any]]:
+        return self._catalog.list_categories(ctx)
+
+    def create_category(self, ctx: CompanyContext, data: dict[str, Any]) -> dict[str, Any]:
+        return self._catalog.create_category(ctx, data)
+
+    def update_category(
+        self, ctx: CompanyContext, category_id: UUID, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        return self._catalog.update_category(ctx, category_id, data)
+
+    def delete_category(self, ctx: CompanyContext, category_id: UUID) -> None:
+        self._catalog.delete_category(ctx, category_id)
+
+    def list_products(
+        self,
+        ctx: CompanyContext,
+        category_slug: str | None = None,
+        branch_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        return self._catalog.list_products(ctx, category_slug=category_slug, branch_id=branch_id)
+
+    def list_products_paginated(
+        self,
+        ctx: CompanyContext,
+        category_slug: str | None = None,
+        branch_id: str | None = None,
+        q: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        return self._catalog.list_products_paginated(
+            ctx,
+            category_slug=category_slug,
+            branch_id=branch_id,
+            q=q,
+            page=page,
+            page_size=page_size,
+        )
+
+    def get_public_product_by_sku(
+        self, ctx: CompanyContext, sku: str
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        return self._catalog.get_public_product_by_sku(ctx, sku)
+
+    def list_active_product_skus(self, ctx: CompanyContext) -> list[dict[str, Any]]:
+        return self._catalog.list_active_product_skus(ctx)
+
+    def get_product_branch_id(self, ctx: CompanyContext, product_id: UUID) -> str | None:
+        return self._catalog.get_product_branch_id(ctx, product_id)
+
+    def create_product(self, ctx: CompanyContext, data: dict[str, Any]) -> dict[str, Any]:
+        return self._catalog.create_product(ctx, data)
+
+    def update_product(
+        self, ctx: CompanyContext, product_id: UUID, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        return self._catalog.update_product(ctx, product_id, data)
+
+    def delete_product(self, ctx: CompanyContext, product_id: UUID) -> None:
+        self._catalog.delete_product(ctx, product_id)
+
+    def create_order(
+        self,
+        ctx: CompanyContext,
+        branch_id: str | None,
+        customer_name: str,
+        customer_email: str,
+        items: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        return self._orders.create_order(
+            ctx,
+            branch_id=branch_id,
+            customer_name=customer_name,
+            customer_email=customer_email,
+            items=items,
+        )
+
+    def list_orders(
+        self, ctx: CompanyContext, branch_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        return self._orders.list_orders(ctx, branch_id=branch_id)
+
+    def list_orders_paginated(
+        self,
+        ctx: CompanyContext,
+        branch_id: str | None = None,
+        q: str | None = None,
+        status: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        return self._orders.list_orders_paginated(
+            ctx,
+            branch_id=branch_id,
+            q=q,
+            status=status,
+            page=page,
+            page_size=page_size,
+        )
+
+    def get_order_branch_id(self, ctx: CompanyContext, order_id: UUID) -> str:
+        return self._orders.get_order_branch_id(ctx, order_id)
+
+    def update_order_status(
+        self, ctx: CompanyContext, order_id: UUID, status: str, notes: str | None = None
+    ) -> dict[str, Any]:
+        return self._orders.update_order_status(ctx, order_id, status, notes=notes)
+
+    def list_order_refunds(self, ctx: CompanyContext, order_id: UUID) -> list[dict[str, Any]]:
+        return self._orders.list_order_refunds(ctx, order_id)
+
+    def refund_order(
+        self,
+        ctx: CompanyContext,
+        order_id: UUID,
+        amount_cents: int,
+        reason: str,
+        restock_items: bool,
+        refunded_by_email: str,
+        actor_role: str = "",
+    ) -> dict[str, Any]:
+        return self._orders.refund_order(
+            ctx=ctx,
+            order_id=order_id,
+            amount_cents=amount_cents,
+            reason=reason,
+            restock_items=restock_items,
+            refunded_by_email=refunded_by_email,
+            actor_role=actor_role,
+        )
