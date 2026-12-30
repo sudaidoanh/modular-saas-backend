@@ -3,8 +3,14 @@ from __future__ import annotations
 from typing import Any
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 
+from app.modules.commerce.infrastructure.repository import SqlAlchemyCommerceRepository
+from app.organization.branches.infrastructure.repository import SqlAlchemyBranchRepository
+from app.organization.workspace.application.service import WorkspaceApplicationService
+from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
+from app.shared_kernel.domain.exceptions import ValidationError
 from tests.conftest import login_as
 
 
@@ -195,10 +201,25 @@ def test_custom_pages_crud_version_lock_partial_preserve_and_nav_label_vi(
         en_data = en_resp.json()
         assert en_data["company"]["slug"] == "kuro-group"
         assert "cloud_provider" in en_data
+        assert en_data["locale"] == "en"
         assert en_data["ui_config"]["brand_name"]
         assert isinstance(en_data["branches"], list)
         assert isinstance(en_data["categories"], list)
         assert isinstance(en_data["products"], list)
+
+        # Public endpoints MUST NEVER expose draft (published=False) pages in ui_config.custom_pages
+        for public_url in (
+            "/api/portal",
+            "/api/public/portal",
+            f"/api/public/pages/{pub_slug}",
+        ):
+            pub_resp = client.get(public_url, headers=pub_headers)
+            assert pub_resp.status_code == 200, pub_resp.text
+            exposed_pages = pub_resp.json()["ui_config"]["custom_pages"]
+            exposed_slugs = {p["slug"] for p in exposed_pages}
+            assert pub_slug in exposed_slugs, f"{public_url} missing published page"
+            assert draft_slug not in exposed_slugs, f"{public_url} leaked draft page!"
+            assert all(p.get("published", True) is True for p in exposed_pages)
 
         en_page = en_data["page"]
         assert en_page["slug"] == pub_slug
@@ -220,6 +241,7 @@ def test_custom_pages_crud_version_lock_partial_preserve_and_nav_label_vi(
             params={"lang": "vi"},
         )
         assert vi_resp.status_code == 200, vi_resp.text
+        assert vi_resp.json()["locale"] == "vi"
         vi_page = vi_resp.json()["page"]
         assert vi_page["title"] == "Giới thiệu Tập đoàn Kuro"
         assert vi_page["subtitle"] == "Thương mại mô-đun mở rộng linh hoạt"
@@ -289,88 +311,183 @@ def test_custom_pages_validation_rejects_malformed_and_unsafe_payloads(
         payload["custom_pages"] = pages
         return client.put("/api/admin/layout", headers=headers, json=payload)
 
-    # 1. Duplicate slug within same company (case-insensitive)
-    dup_resp = _put_pages(
-        [
-            {"slug": "promo-page", "title": "Promo 1"},
-            {"slug": "PROMO-PAGE", "title": "Promo 2"},
-        ]
-    )
-    assert dup_resp.status_code in (400, 422), dup_resp.text
+    try:
+        # 1. Duplicate slug within same company (case-insensitive)
+        dup_resp = _put_pages(
+            [
+                {"slug": "promo-page", "title": "Promo 1"},
+                {"slug": "PROMO-PAGE", "title": "Promo 2"},
+            ]
+        )
+        assert dup_resp.status_code in (400, 422), dup_resp.text
 
-    # 2. Invalid slugs (path traversal, spaces, punctuation, leading dash, >64 chars)
-    for bad_slug in ("../etc", "bad slug!", "-leading", "trailing-", "a--b", "", "a" * 65):
-        resp = _put_pages([{"slug": bad_slug, "title": "Valid Title"}])
-        assert resp.status_code in (400, 422), f"Expected reject for {bad_slug!r}: {resp.text}"
+        # 2. Invalid slugs (path traversal, spaces, punctuation, leading dash, >64 chars)
+        for bad_slug in ("../etc", "bad slug!", "-leading", "trailing-", "a--b", "", "a" * 65):
+            resp = _put_pages([{"slug": bad_slug, "title": "Valid Title"}])
+            assert resp.status_code in (400, 422), f"Expected reject for {bad_slug!r}: {resp.text}"
 
-    # 3. Missing / blank title
-    for bad_title in ("", "   "):
-        resp = _put_pages([{"slug": "valid-slug", "title": bad_title}])
-        assert resp.status_code in (400, 422), resp.text
+        # 3. Missing / blank title
+        for bad_title in ("", "   "):
+            resp = _put_pages([{"slug": "valid-slug", "title": bad_title}])
+            assert resp.status_code in (400, 422), resp.text
 
-    # 4. Unsafe cta_href schemes (javascript:, data:, vbscript:, protocol-relative //evil.com)
-    for unsafe_href in (
-        "javascript:alert(1)",
-        "data:text/html,<script>alert(1)</script>",
-        "vbscript:msgbox(1)",
-        "//evil.com/phish",
-    ):
-        resp = _put_pages(
+        # 4. Unsafe cta_href schemes (javascript:, data:, vbscript:, protocol-relative //evil.com)
+        for unsafe_href in (
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
+            "//evil.com/phish",
+        ):
+            resp = _put_pages(
+                [
+                    {
+                        "slug": "xss-check",
+                        "title": "XSS Check",
+                        "sections": [
+                            {
+                                "type": "cta_banner",
+                                "heading": "Click",
+                                "cta_label": "Go",
+                                "cta_href": unsafe_href,
+                            }
+                        ],
+                    }
+                ]
+            )
+            assert resp.status_code in (400, 422), (
+                f"Expected reject for {unsafe_href!r}: {resp.text}"
+            )
+
+        # 5. Invalid section type
+        bad_sec_resp = _put_pages(
             [
                 {
-                    "slug": "xss-check",
-                    "title": "XSS Check",
+                    "slug": "bad-section-type",
+                    "title": "Bad Section",
+                    "sections": [{"type": "raw_html_script", "heading": "Nope"}],
+                }
+            ]
+        )
+        assert bad_sec_resp.status_code in (400, 422), bad_sec_resp.text
+
+        # 6. Exceeds max 50 custom pages
+        too_many_pages = [{"slug": f"page-{i}", "title": f"Page {i}"} for i in range(51)]
+        assert _put_pages(too_many_pages).status_code in (400, 422)
+
+        # 7. Exceeds max 20 sections per page
+        too_many_sections = [
+            {
+                "slug": "many-sections",
+                "title": "Many Sections",
+                "sections": [{"type": "rich_text", "heading": f"S{i}"} for i in range(21)],
+            }
+        ]
+        assert _put_pages(too_many_sections).status_code in (400, 422)
+
+        # 8. Exceeds max 12 items per section
+        too_many_items = [
+            {
+                "slug": "many-items",
+                "title": "Many Items",
+                "sections": [
+                    {
+                        "type": "cards",
+                        "heading": "Cards",
+                        "items": [{"title": f"Item {i}"} for i in range(13)],
+                    }
+                ],
+            }
+        ]
+        assert _put_pages(too_many_items).status_code in (400, 422)
+
+        # 9. Reserved slugs rejected
+        for reserved in (
+            "admin",
+            "api",
+            "catalog",
+            "blog",
+            "lookup",
+            "login",
+            "my-portal",
+            "sitemap",
+        ):
+            resp = _put_pages([{"slug": reserved, "title": "Reserved Attempt"}])
+            assert resp.status_code in (400, 422), f"Expected reject for reserved {reserved!r}"
+
+        # 10. Non-string slugs rejected (must NOT coerce None/True/123 to 'none'/'true'/'123')
+        for non_str_slug in (None, True, 123, ["a"]):
+            resp = _put_pages([{"slug": non_str_slug, "title": "Non-String Slug"}])
+            assert resp.status_code in (400, 422), f"Expected reject for {non_str_slug!r}"
+
+        # 11. Oversized cta_href (>500 chars) rejected
+        long_href_resp = _put_pages(
+            [
+                {
+                    "slug": "long-href-page",
+                    "title": "Long Href",
                     "sections": [
                         {
                             "type": "cta_banner",
-                            "heading": "Click",
-                            "cta_label": "Go",
-                            "cta_href": unsafe_href,
+                            "heading": "Go",
+                            "cta_href": "/" + ("a" * 501),
                         }
                     ],
                 }
             ]
         )
-        assert resp.status_code in (400, 422), f"Expected reject for {unsafe_href!r}: {resp.text}"
+        assert long_href_resp.status_code in (400, 422), long_href_resp.text
 
-    # 5. Invalid section type
-    bad_sec_resp = _put_pages(
-        [
-            {
-                "slug": "bad-section-type",
-                "title": "Bad Section",
-                "sections": [{"type": "raw_html_script", "heading": "Nope"}],
-            }
+        # 12. Invalid label_vi type or >120 chars rejected on header_menu & storefront_sidebar
+        for nav_field in ("header_menu", "storefront_sidebar"):
+            for bad_label_vi in (123, True, "x" * 121):
+                nav_payload = _base_layout_payload(orig)
+                nav_payload[nav_field] = [
+                    {"label": "Home", "label_vi": bad_label_vi, "href": "/", "path": "/"}
+                ]
+                bad_nav = client.put("/api/admin/layout", headers=headers, json=nav_payload)
+                assert bad_nav.status_code in (400, 422), (
+                    f"Expected reject for {nav_field}.label_vi={bad_label_vi!r}"
+                )
+    finally:
+        _restore_layout(client, headers, orig)
+
+
+def test_custom_page_fast_fail_404_and_service_layer_validation(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headers = _owner_headers(client, "kuro-group")
+    orig = client.get("/api/admin/layout", headers=headers).json()
+    tag = uuid4().hex[:6]
+    draft_slug = f"fast-fail-draft-{tag}"
+
+    try:
+        save_payload = _base_layout_payload(orig, version_lock=orig["version_lock"])
+        save_payload["custom_pages"] = [
+            {"slug": draft_slug, "title": "Draft Page", "published": False}
         ]
-    )
-    assert bad_sec_resp.status_code in (400, 422), bad_sec_resp.text
+        saved = client.put("/api/admin/layout", headers=headers, json=save_payload)
+        assert saved.status_code == 200, saved.text
 
-    # 6. Exceeds max 50 custom pages
-    too_many_pages = [{"slug": f"page-{i}", "title": f"Page {i}"} for i in range(51)]
-    assert _put_pages(too_many_pages).status_code in (400, 422)
+        # Fast-fail 404 MUST NOT query branches/categories/products
+        def _must_not_query(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("Should not query downstream repositories on 404!")
 
-    # 7. Exceeds max 20 sections per page
-    too_many_sections = [
-        {
-            "slug": "many-sections",
-            "title": "Many Sections",
-            "sections": [{"type": "rich_text", "heading": f"S{i}"} for i in range(21)],
-        }
-    ]
-    assert _put_pages(too_many_sections).status_code in (400, 422)
+        monkeypatch.setattr(SqlAlchemyBranchRepository, "list_branches", _must_not_query)
+        monkeypatch.setattr(SqlAlchemyCommerceRepository, "list_categories", _must_not_query)
+        monkeypatch.setattr(SqlAlchemyCommerceRepository, "list_products", _must_not_query)
 
-    # 8. Exceeds max 12 items per section
-    too_many_items = [
-        {
-            "slug": "many-items",
-            "title": "Many Items",
-            "sections": [
-                {
-                    "type": "cards",
-                    "heading": "Cards",
-                    "items": [{"title": f"Item {i}"} for i in range(13)],
-                }
-            ],
-        }
-    ]
-    assert _put_pages(too_many_items).status_code in (400, 422)
+        pub_headers = {"X-Company-Slug": "kuro-group"}
+        assert (
+            client.get("/api/public/pages/no-such-page-xyz", headers=pub_headers).status_code == 404
+        )
+        assert client.get(f"/api/public/pages/{draft_slug}", headers=pub_headers).status_code == 404
+
+        # Direct WorkspaceApplicationService.update_layout() MUST enforce custom_pages validation
+        ctx = SqlAlchemyCompanyRepository().get_active_company_by_slug("kuro-group")
+        svc = WorkspaceApplicationService()
+        direct_payload = _base_layout_payload(orig)
+        direct_payload["custom_pages"] = [{"slug": "admin", "title": "Bypass Attempt"}]
+        with pytest.raises(ValidationError):
+            svc.update_layout(ctx, direct_payload, actor_email="owner@kuro.dev", actor_role="owner")
+    finally:
+        _restore_layout(client, headers, orig)

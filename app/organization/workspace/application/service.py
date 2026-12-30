@@ -10,9 +10,14 @@ from app.modules.blog.infrastructure.repository import SqlAlchemyBlogRepository
 from app.modules.commerce.infrastructure.repository import SqlAlchemyCommerceRepository
 from app.modules.lookup.infrastructure.repository import SqlAlchemyLookupRepository
 from app.organization.branches.infrastructure.repository import SqlAlchemyBranchRepository
+from app.organization.workspace.domain.rules import (
+    filter_published_custom_pages,
+    localize_custom_page,
+    sanitize_workspace_layout_payload,
+)
 from app.organization.workspace.infrastructure.repository import SqlAlchemyWorkspaceRepository
 from app.shared_kernel.domain.constants import ModuleKey, StorageBucketKind
-from app.shared_kernel.domain.exceptions import NotFoundError, ValidationError
+from app.shared_kernel.domain.exceptions import NotFoundError
 from app.shared_kernel.domain.rules import (
     WORKSPACE_TRANSLATION_FIELDS,
     apply_localized_blog_post,
@@ -41,62 +46,6 @@ _LOOKUP_FIELDS: tuple[str, ...] = ("subject_name", "summary", "description")
 _ALLOWED_LOGO_CONTENT_TYPES: frozenset[str] = frozenset(
     {"image/png", "image/jpeg", "image/webp", "image/svg+xml"}
 )
-
-
-def _sanitize_nav_list(raw_items: Any, field_prefix: str) -> Any:
-    if not isinstance(raw_items, list):
-        return raw_items
-    clean_items: list[Any] = []
-    for item in raw_items:
-        if isinstance(item, dict):
-            copied = dict(item)
-            for link_key in ("href", "path"):
-                if link_key in copied and copied[link_key] is not None:
-                    safe_link = validate_safe_url(
-                        str(copied[link_key]),
-                        f"{field_prefix}.{link_key}",
-                        allow_relative=True,
-                        allow_anchor=True,
-                    )
-                    copied[link_key] = safe_link or "#"
-            clean_items.append(copied)
-        else:
-            clean_items.append(item)
-    return clean_items
-
-
-def _pick_localized_str(data: dict[str, Any], field: str, resolved_lang: str) -> str:
-    if resolved_lang == "vi":
-        vi_val = data.get(f"{field}_vi")
-        if isinstance(vi_val, str) and vi_val.strip():
-            return vi_val.strip()
-    base = data.get(field)
-    return base.strip() if isinstance(base, str) else ""
-
-
-def _localize_custom_page(page: dict[str, Any], resolved_lang: str) -> dict[str, Any]:
-    localized = dict(page)
-    for key in ("title", "subtitle", "seo_title", "seo_description"):
-        localized[key] = _pick_localized_str(page, key, resolved_lang)
-    sections: list[dict[str, Any]] = []
-    for sec in page.get("sections") or []:
-        if not isinstance(sec, dict):
-            continue
-        sec_copy = dict(sec)
-        for key in ("heading", "body", "cta_label"):
-            sec_copy[key] = _pick_localized_str(sec, key, resolved_lang)
-        items: list[dict[str, Any]] = []
-        for item in sec.get("items") or []:
-            if not isinstance(item, dict):
-                continue
-            item_copy = dict(item)
-            for key in ("title", "description"):
-                item_copy[key] = _pick_localized_str(item, key, resolved_lang)
-            items.append(item_copy)
-        sec_copy["items"] = items
-        sections.append(sec_copy)
-    localized["sections"] = sections
-    return localized
 
 
 class WorkspaceApplicationService:
@@ -128,6 +77,7 @@ class WorkspaceApplicationService:
         resolved_lang = resolve_locale(lang, accept_language)
         raw_ui = self._workspaces.get_config(ctx)
         ui_config = apply_localized_fields(raw_ui, resolved_lang, _WORKSPACE_FIELDS)
+        ui_config["custom_pages"] = filter_published_custom_pages(ui_config.get("custom_pages"))
 
         branches = [
             apply_localized_fields(b, resolved_lang, _BRANCH_FIELDS)
@@ -229,37 +179,59 @@ class WorkspaceApplicationService:
         lang: str | None = None,
         accept_language: str | None = None,
     ) -> dict[str, Any]:
-        portal = self.get_public_portal(
-            ctx,
-            cloud_provider=cloud_provider,
-            lang=lang,
-            accept_language=accept_language,
-            apply_home_limits=False,
-        )
+        resolved_lang = resolve_locale(lang, accept_language)
+        raw_ui = self._workspaces.get_config(ctx)
+        published_pages = filter_published_custom_pages(raw_ui.get("custom_pages"))
         normalized_slug = slug.strip().lower()
-        custom_pages = portal["ui_config"].get("custom_pages") or []
         matched = next(
             (
                 p
-                for p in custom_pages
-                if isinstance(p, dict)
-                and str(p.get("slug", "")).strip().lower() == normalized_slug
-                and p.get("published", True) is True
+                for p in published_pages
+                if str(p.get("slug", "")).strip().lower() == normalized_slug
             ),
             None,
         )
         if matched is None:
             raise NotFoundError(f"Custom page '{slug}' not found")
-        resolved_lang = resolve_locale(lang, accept_language)
-        localized_page = _localize_custom_page(matched, resolved_lang)
+
+        ui_config = apply_localized_fields(raw_ui, resolved_lang, _WORKSPACE_FIELDS)
+        ui_config["custom_pages"] = published_pages
+
+        branches = [
+            apply_localized_fields(b, resolved_lang, _BRANCH_FIELDS)
+            for b in self._branches.list_branches(ctx)
+        ]
+        categories: list[dict[str, Any]] = []
+        products: list[dict[str, Any]] = []
+        if ctx.has_module(ModuleKey.COMMERCE):
+            categories = [
+                apply_localized_fields(c, resolved_lang, _CATEGORY_FIELDS)
+                for c in self._commerce.list_categories(ctx)
+            ]
+            raw_products = self._commerce.list_products(ctx)
+            products = [
+                apply_localized_fields(p, resolved_lang, _PRODUCT_FIELDS)
+                for p in raw_products
+                if p.get("is_active", True) is True
+            ]
+
         return {
-            "company": portal["company"],
-            "cloud_provider": portal["cloud_provider"],
-            "ui_config": portal["ui_config"],
-            "page": localized_page,
-            "branches": portal["branches"],
-            "categories": portal["categories"],
-            "products": portal["products"],
+            "company": {
+                "id": str(ctx.company_id),
+                "slug": ctx.slug,
+                "name": ctx.name,
+                "industry": ctx.industry,
+                "schema_name": ctx.schema_name,
+                "plan_code": ctx.plan_code,
+                "enabled_modules": sorted(m.value for m in ctx.enabled_modules),
+            },
+            "cloud_provider": cloud_provider,
+            "locale": resolved_lang,
+            "ui_config": ui_config,
+            "page": localize_custom_page(matched, resolved_lang),
+            "branches": branches,
+            "categories": categories,
+            "products": products,
         }
 
     def get_layout(self, ctx: CompanyContext) -> dict[str, Any]:
@@ -272,23 +244,7 @@ class WorkspaceApplicationService:
         actor_email: str,
         actor_role: str,
     ) -> dict[str, Any]:
-        sanitized = dict(payload)
-        if "header_menu" in sanitized:
-            sanitized["header_menu"] = _sanitize_nav_list(sanitized["header_menu"], "header_menu")
-        if "storefront_sidebar" in sanitized:
-            sanitized["storefront_sidebar"] = _sanitize_nav_list(
-                sanitized["storefront_sidebar"], "storefront_sidebar"
-            )
-        if "logo_url" in sanitized:
-            sanitized["logo_url"] = validate_safe_url(
-                sanitized["logo_url"], "logo_url", allow_relative=True
-            )
-        for limit_key in ("home_featured_limit", "home_blog_limit", "home_lookup_limit"):
-            if limit_key in sanitized and sanitized[limit_key] is not None:
-                val = int(sanitized[limit_key])
-                if val < 1 or val > 24:
-                    raise ValidationError(f"{limit_key} must be between 1 and 24")
-                sanitized[limit_key] = val
+        sanitized = sanitize_workspace_layout_payload(payload, url_validator=validate_safe_url)
         if "translations" in sanitized and sanitized["translations"] is not None:
             sanitized["translations"] = normalize_translations(
                 sanitized["translations"], WORKSPACE_TRANSLATION_FIELDS

@@ -116,6 +116,11 @@ COMPANY_MIGRATIONS: tuple[MigrationStep, ...] = (
         description="Tenant internal messaging table with FORCE RLS",
         scope="company",
     ),
+    MigrationStep(
+        version="0009_portal_custom_pages",
+        description="Custom storefront pages JSONB column on workspace_ui_configs",
+        scope="company",
+    ),
 )
 
 

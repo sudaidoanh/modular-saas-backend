@@ -53,7 +53,7 @@ class SqlAlchemyWorkspaceRepository:
                 "dashboard_panels": row["dashboard_panels_json"],
                 "show_storefront_sidebar": bool(row["show_storefront_sidebar"]),
                 "storefront_sidebar": row["storefront_sidebar_json"] or [],
-                "custom_pages": row.get("custom_pages_json") or [],
+                "custom_pages": row["custom_pages_json"] or [],
                 "home_featured_limit": int(row["home_featured_limit"]),
                 "home_blog_limit": int(row["home_blog_limit"]),
                 "home_lookup_limit": int(row["home_lookup_limit"]),
@@ -103,7 +103,7 @@ class SqlAlchemyWorkspaceRepository:
         custom_page_slugs = [
             {"slug": str(p["slug"]), "updated_at": ui["updated_at"]}
             for p in (ui.get("custom_pages") or [])
-            if isinstance(p, dict) and p.get("published", True) and p.get("slug")
+            if isinstance(p, dict) and p.get("published", True) is True and p.get("slug")
         ]
         return {
             "company_slug": ctx.slug,
