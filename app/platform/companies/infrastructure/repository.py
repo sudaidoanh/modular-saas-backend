@@ -528,15 +528,17 @@ class SqlAlchemyCompanyRepository:
             raise NotFoundError(f"Module '{module_code}' not found in catalog")
         module_key = ModuleKey(clean_code)
         required_deps = list(catalog_item["depends_on"])
+        now = datetime.now(UTC)
 
-        with control_session() as conn:
+        with owner_transaction() as conn:
             plan_row = (
                 conn.execute(
                     text(
                         "SELECT p.module_discount_pct "
                         "FROM public.company_subscriptions s "
                         "JOIN public.plans p ON p.code = s.plan_code "
-                        "WHERE s.company_id = :cid"
+                        "WHERE s.company_id = :cid "
+                        "FOR UPDATE OF s"
                     ),
                     {"cid": ctx.company_id},
                 )
@@ -557,22 +559,20 @@ class SqlAlchemyCompanyRepository:
                 .all()
             }
 
-        missing_deps = [dep for dep in required_deps if dep not in active_set]
-        if missing_deps:
-            raise ConflictError(
-                f"Module '{clean_code}' requires active module(s): {', '.join(missing_deps)}"
+            missing_deps = [dep for dep in required_deps if dep not in active_set]
+            if missing_deps:
+                raise ConflictError(
+                    f"Module '{clean_code}' requires active module(s): {', '.join(missing_deps)}"
+                )
+
+            effective_price = (
+                0
+                if bool(catalog_item["is_default_free"])
+                else calculate_discounted_module_price(
+                    int(catalog_item["base_monthly_price_cents"]), discount_pct
+                )
             )
 
-        effective_price = (
-            0
-            if bool(catalog_item["is_default_free"])
-            else calculate_discounted_module_price(
-                int(catalog_item["base_monthly_price_cents"]), discount_pct
-            )
-        )
-        now = datetime.now(UTC)
-
-        with owner_transaction() as conn:
             provision_company_module_schema(conn, ctx.schema_name, module_key)
             record_company_module_migration(conn, ctx.schema_name, module_key)
             conn.execute(

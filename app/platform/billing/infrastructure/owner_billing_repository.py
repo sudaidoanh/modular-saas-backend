@@ -276,7 +276,9 @@ class SqlAlchemyOwnerBillingRepository:
                     .mappings()
                     .first()
                 )
-                if existing and str(existing["status"]) == "paid":
+                already_paid = bool(existing and str(existing["status"]) == "paid")
+                if already_paid:
+                    assert existing is not None
                     inv_id = UUID(str(existing["id"]))
                 elif existing:
                     inv_id = UUID(str(existing["id"]))
@@ -403,25 +405,26 @@ class SqlAlchemyOwnerBillingRepository:
                 "paid_at": saved["paid_at"].isoformat() if saved.get("paid_at") else None,
             }
 
-            _safe_send_email(
-                mail,
-                to_email=owner_email,
-                subject=(
-                    f"[Platform Billing] Monthly Statement {serialized['invoice_number']} "
-                    f"— Total ${total_due_cents / 100:,.2f}"
-                ),
-                body_text=(
-                    f"Company: {company_name} ({company_slug})\n"
-                    f"Billing Period: {period_start.date().isoformat()} to "
-                    f"{period_end.date().isoformat()}\n"
-                    f"Plan ({comp['plan_name']}): ${plan_fee_cents / 100:,.2f}\n"
-                    f"Active Add-on Modules: ${modules_fee_cents / 100:,.2f}\n"
-                    f"1% Net GMV Commission (${net_sales / 100:,.2f} net): "
-                    f"${commission_due_cents / 100:,.2f}\n"
-                    f"Total Due: ${total_due_cents / 100:,.2f}\n"
-                    f"Next Billing Date: {next_billing_after.date().isoformat()}\n"
-                ),
-            )
+            if not already_paid:
+                _safe_send_email(
+                    mail,
+                    to_email=owner_email,
+                    subject=(
+                        f"[Platform Billing] Monthly Statement {serialized['invoice_number']} "
+                        f"— Total ${total_due_cents / 100:,.2f}"
+                    ),
+                    body_text=(
+                        f"Company: {company_name} ({company_slug})\n"
+                        f"Billing Period: {period_start.date().isoformat()} to "
+                        f"{period_end.date().isoformat()}\n"
+                        f"Plan ({comp['plan_name']}): ${plan_fee_cents / 100:,.2f}\n"
+                        f"Active Add-on Modules: ${modules_fee_cents / 100:,.2f}\n"
+                        f"1% Net GMV Commission (${net_sales / 100:,.2f} net): "
+                        f"${commission_due_cents / 100:,.2f}\n"
+                        f"Total Due: ${total_due_cents / 100:,.2f}\n"
+                        f"Next Billing Date: {next_billing_after.date().isoformat()}\n"
+                    ),
+                )
             issued_invoices.append(serialized)
 
         return issued_invoices

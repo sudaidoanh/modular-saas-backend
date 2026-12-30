@@ -29,7 +29,8 @@ from tests.conftest import login_as
 
 
 class _CapturingMail:
-    def __init__(self) -> None:
+    def __init__(self, *, delivered: bool = True) -> None:
+        self.delivered = delivered
         self.sent: list[dict[str, Any]] = []
 
     def send_email(
@@ -46,7 +47,7 @@ class _CapturingMail:
             "html_body": html_body,
         }
         self.sent.append(entry)
-        return {"delivered": True, "to": to_email, "subject": subject}
+        return {"delivered": self.delivered, "to": to_email, "subject": subject}
 
 
 @contextmanager
@@ -403,3 +404,97 @@ def test_plan_cancel_warning_restore_and_full_schema_purge(client: TestClient) -
                 {"cid": ctx.company_id},
             ).scalar_one()
         assert str(comp_status) == "purged"
+
+
+def test_retention_warning_retries_when_mail_delivery_fails_or_omitted(
+    client: TestClient,
+) -> None:
+    assert client.get("/api/health/live").status_code == 200
+    with _ephemeral_company(plan_code="growth") as (ctx, owner_email, password):
+        token = login_as(client, owner_email, password)
+        headers = {"Authorization": f"Bearer {token}", "X-Company-Slug": ctx.slug}
+
+        assert (
+            client.post("/api/admin/billing/modules/hrm/subscribe", headers=headers).status_code
+            == 200
+        )
+        cancel_body = client.post("/api/admin/billing/modules/hrm/cancel", headers=headers).json()
+        cancelled_at = datetime.fromisoformat(cancel_body["cancelled_at"])
+        day24 = cancelled_at + timedelta(days=24)
+
+        # 1. Sweep with mail=None -> warning NOT stamped, warnings_sent_count == 0
+        res_none = run_retention_sweep_cycle(as_of=day24, mail=None)
+        assert res_none["warnings_sent_count"] == 0
+        with control_session() as conn:
+            stamped_none = conn.execute(
+                text(
+                    "SELECT warning_email_sent_at FROM public.company_module_subscriptions "
+                    "WHERE company_id = :cid AND module_code = 'hrm'"
+                ),
+                {"cid": ctx.company_id},
+            ).scalar_one()
+        assert stamped_none is None
+
+        # 2. Sweep with failing mail adapter (delivered=False) -> warning NOT stamped
+        failing_mail = _CapturingMail(delivered=False)
+        res_fail = run_retention_sweep_cycle(as_of=day24, mail=failing_mail)
+        assert res_fail["warnings_sent_count"] == 0
+        assert len(failing_mail.sent) == 1
+        with control_session() as conn:
+            stamped_fail = conn.execute(
+                text(
+                    "SELECT warning_email_sent_at FROM public.company_module_subscriptions "
+                    "WHERE company_id = :cid AND module_code = 'hrm'"
+                ),
+                {"cid": ctx.company_id},
+            ).scalar_one()
+        assert stamped_fail is None
+
+        # 3. Subsequent sweep with working mail adapter -> delivers warning & stamps timestamp!
+        working_mail = _CapturingMail(delivered=True)
+        res_ok = run_retention_sweep_cycle(as_of=day24 + timedelta(hours=1), mail=working_mail)
+        assert res_ok["warnings_sent_count"] == 1
+        assert len(working_mail.sent) == 1
+        assert working_mail.sent[0]["to"] == owner_email
+        with control_session() as conn:
+            stamped_ok = conn.execute(
+                text(
+                    "SELECT warning_email_sent_at FROM public.company_module_subscriptions "
+                    "WHERE company_id = :cid AND module_code = 'hrm'"
+                ),
+                {"cid": ctx.company_id},
+            ).scalar_one()
+        assert stamped_ok is not None
+
+        # 4. If plan itself is expiring in the same sweep, module warning is suppressed
+        assert (
+            client.post("/api/admin/billing/modules/lookup/subscribe", headers=headers).status_code
+            == 200
+        )
+        client.post("/api/admin/billing/modules/lookup/cancel", headers=headers)
+        client.post("/api/admin/billing/plan/cancel", headers=headers)
+        # Set plan purge_after to now-1min (expiring), lookup purge_after to now+3days (in warn win)
+        now = datetime.now(UTC)
+        with control_session() as conn:
+            conn.execute(
+                text(
+                    "UPDATE public.company_subscriptions "
+                    "SET purge_after = :exp_at WHERE company_id = :cid"
+                ),
+                {"exp_at": now - timedelta(minutes=1), "cid": ctx.company_id},
+            )
+            conn.execute(
+                text(
+                    "UPDATE public.company_module_subscriptions "
+                    "SET purge_after = :warn_at, warning_email_sent_at = NULL "
+                    "WHERE company_id = :cid AND module_code = 'lookup'"
+                ),
+                {"warn_at": now + timedelta(days=3), "cid": ctx.company_id},
+            )
+        mail_purge = _CapturingMail(delivered=True)
+        res_exp = run_retention_sweep_cycle(as_of=now, mail=mail_purge)
+        assert not any(
+            w["scope"] == "module" and w["target_code"] == "lookup"
+            for w in res_exp["warnings_sent"]
+        )
+        assert any(c["company_slug"] == ctx.slug for c in res_exp["companies_purged"])
