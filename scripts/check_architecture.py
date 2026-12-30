@@ -343,9 +343,11 @@ def _is_outer_layer_import(entry: _ImportEntry) -> bool:
             if entry.resolved_module
             else entry.imported_name
         )
-    return any(
-        seg in OUTER_LAYER_SEGMENTS for target in targets for seg in target.split(".") if seg
-    )
+    for target in targets:
+        segs = [seg for seg in target.split(".") if seg]
+        if segs and segs[0] == "app" and any(seg in OUTER_LAYER_SEGMENTS for seg in segs[1:]):
+            return True
+    return False
 
 
 def _iter_decorated_nodes(
@@ -719,7 +721,10 @@ def collect_files(root: Path, scopes: list[str] | None = None) -> list[tuple[Pat
     if scopes:
         for scope in scopes:
             norm_scope = _normalize_rel_path(scope).rstrip("/")
-            targets.append(root_resolved / norm_scope)
+            target = root_resolved / norm_scope
+            if not target.exists():
+                raise FileNotFoundError(f"Scope path does not exist: '{scope}' ({target})")
+            targets.append(target)
     else:
         targets.append(root_resolved / "app")
 
@@ -768,7 +773,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    files = collect_files(args.root, args.scope)
+    try:
+        files = collect_files(args.root, args.scope)
+    except FileNotFoundError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     violations: list[Violation] = []
     for file_path, rel_path in files:
         violations.extend(scan_file(file_path, rel_path))

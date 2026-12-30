@@ -6,10 +6,13 @@ import pytest
 from scripts.check_architecture import (
     Violation,
     classify_file,
+    collect_files,
     main,
     scan_file,
     scan_tree,
 )
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _write(root: Path, rel_path: str, content: str) -> Path:
@@ -570,3 +573,46 @@ def test_clean_multi_layer_bounded_context_passes_and_cli_works(
     assert rc_fail == 1
     fail_out = capsys.readouterr().out
     assert "app/platform/presentation/bad_file.py:1 [ARCH001]" in fail_out
+
+
+def test_missing_explicit_scope_raises_and_cli_exits_2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write(tmp_path, "app/main.py", "x = 1\n")
+
+    with pytest.raises(FileNotFoundError, match="app/does_not_exist"):
+        collect_files(tmp_path, scopes=["app/does_not_exist"])
+
+    with pytest.raises(FileNotFoundError, match="app/does_not_exist"):
+        scan_tree(tmp_path, scopes=["app/does_not_exist"])
+
+    rc = main(["--root", str(tmp_path), "--scope", "app/does_not_exist"])
+    assert rc == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "app/does_not_exist" in captured.err
+
+
+def test_arch702_ignores_stdlib_and_external_outer_layer_names(tmp_path: Path) -> None:
+    rel = "app/modules/commerce/domain/entities.py"
+    clean = _write(
+        tmp_path,
+        rel,
+        (
+            "import email.mime.application\n"
+            "from email.mime.application import MIMEApplication\n"
+            "from external_pkg.presentation.types import Layout\n"
+            "from external_pkg.infrastructure import client\n"
+            "from some_lib import application\n"
+            "__all__ = ['MIMEApplication', 'Layout', 'client', 'application', 'email']\n"
+        ),
+    )
+    assert scan_file(clean, rel) == []
+
+
+def test_full_app_tree_passes_architecture_scanner() -> None:
+    scanned_files = collect_files(REPO_ROOT)
+    assert len(scanned_files) >= 70, f"Expected >= 70 app files, scanned {len(scanned_files)}"
+    violations = scan_tree(REPO_ROOT)
+    formatted = "\n".join(f"{v.file}:{v.line} [{v.rule}] {v.message}" for v in violations)
+    assert violations == [], f"Architecture violations found:\n{formatted}"
