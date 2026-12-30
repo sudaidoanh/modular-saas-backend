@@ -2,14 +2,17 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from urllib.parse import urlparse
+from uuid import UUID
 
 from fastapi import Depends, Header, HTTPException, Request
+from sqlalchemy import text
 
 from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
-from app.shared_kernel.domain.constants import RESERVED_SUBDOMAINS, ModuleKey, Permission
+from app.shared_kernel.domain.constants import RESERVED_SUBDOMAINS, ModuleKey, Permission, Role
 from app.shared_kernel.domain.exceptions import AuthenticationError, NotFoundError
-from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
+from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext, MembershipClaim
 from app.shared_kernel.infrastructure.cloud.factory import CloudServices, build_cloud_services
+from app.shared_kernel.infrastructure.db.session import control_session
 from app.shared_kernel.infrastructure.mail.smtp_mail import SmtpMailAdapter
 from app.shared_kernel.infrastructure.payment.sandbox_gateway import SandboxPaymentGateway
 from app.shared_kernel.infrastructure.security.jwt_service import decode_access_token
@@ -64,9 +67,53 @@ def get_current_principal(authorization: str | None = Header(default=None)) -> A
         raise HTTPException(status_code=401, detail="Missing Bearer authentication token")
     token = authorization.split(" ", 1)[1].strip()
     try:
-        return decode_access_token(token)
+        decoded = decode_access_token(token)
     except AuthenticationError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+    with control_session() as conn:
+        user = (
+            conn.execute(
+                text(
+                    "SELECT id, email, full_name, is_platform_admin "
+                    "FROM public.users WHERE id = :uid"
+                ),
+                {"uid": decoded.user_id},
+            )
+            .mappings()
+            .first()
+        )
+        if not user:
+            raise HTTPException(status_code=401, detail="User account no longer exists")
+
+        rows = (
+            conn.execute(
+                text(
+                    "SELECT c.slug, m.role, m.branch_id "
+                    "FROM public.company_memberships m "
+                    "JOIN public.companies c ON c.id = m.company_id "
+                    "WHERE m.user_id = :uid"
+                ),
+                {"uid": decoded.user_id},
+            )
+            .mappings()
+            .all()
+        )
+
+    memberships = {
+        str(r["slug"]): MembershipClaim(
+            role=Role(str(r["role"])),
+            branch_id=str(r["branch_id"]) if r["branch_id"] else None,
+        )
+        for r in rows
+    }
+    return AuthPrincipal(
+        user_id=UUID(str(user["id"])),
+        email=str(user["email"]),
+        full_name=str(user["full_name"]),
+        is_platform_admin=bool(user["is_platform_admin"]),
+        memberships=memberships,
+    )
 
 
 def require_platform_admin(
@@ -111,6 +158,27 @@ def require_module_enabled(module: ModuleKey) -> Callable[..., CompanyContext]:
         return ctx
 
     return _checker
+
+
+def enforce_branch_scope(
+    principal: AuthPrincipal,
+    company_slug: str,
+    target_branch_id: str | None,
+) -> str | None:
+    scope = principal.branch_scope_for(company_slug)
+    if scope is None:
+        return target_branch_id
+    if target_branch_id is None:
+        return scope
+    if str(target_branch_id) != str(scope):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Forbidden: user is scoped to branch '{scope}' and "
+                f"cannot access branch '{target_branch_id}'"
+            ),
+        )
+    return scope
 
 
 def get_cloud_services() -> CloudServices:
