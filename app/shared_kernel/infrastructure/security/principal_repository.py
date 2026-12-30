@@ -33,10 +33,13 @@ class SqlAlchemyPrincipalRepository:
                 rows = (
                     conn.execute(
                         text(
-                            "SELECT c.slug, m.role, m.branch_id "
+                            "SELECT c.slug, m.role, m.branch_id, m.is_temp_maintenance, "
+                            "m.expires_at, m.revoked_at "
                             "FROM public.company_memberships m "
                             "JOIN public.companies c ON c.id = m.company_id "
-                            "WHERE m.user_id = :uid"
+                            "WHERE m.user_id = :uid "
+                            "AND m.revoked_at IS NULL "
+                            "AND (m.expires_at IS NULL OR m.expires_at > NOW())"
                         ),
                         {"uid": user_id},
                     )
@@ -47,6 +50,8 @@ class SqlAlchemyPrincipalRepository:
                     str(r["slug"]): MembershipClaim(
                         role=Role(str(r["role"])),
                         branch_id=str(r["branch_id"]) if r["branch_id"] else None,
+                        is_temp_maintenance=bool(r["is_temp_maintenance"]),
+                        expires_at=r["expires_at"].isoformat() if r["expires_at"] else None,
                     )
                     for r in rows
                 }

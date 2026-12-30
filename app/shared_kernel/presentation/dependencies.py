@@ -130,6 +130,14 @@ def require_company_permission(permission: Permission) -> Callable[..., AuthPrin
                     "and cannot access tenant data"
                 ),
             )
+        if not principal.memberships:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Forbidden: no active company membership "
+                    "(account may have expired or been revoked)"
+                ),
+            )
         if not principal.can(ctx.slug, permission):
             role = principal.role_for_company(ctx.slug)
             raise HTTPException(

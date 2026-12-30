@@ -48,6 +48,16 @@ def test_company_schema_rbac_and_commission_math() -> None:
     assert has_permission(Role.COMPANY_OWNER, Permission.COMPANY_BILLING)
     assert has_permission(Role.ACCOUNTANT, Permission.ACCOUNTING_WRITE)
     assert not has_permission(Role.SELLER, Permission.ACCOUNTING_WRITE)
+    assert has_permission(Role.COMPANY_OWNER, Permission.MAINTENANCE_MANAGE)
+    assert has_permission(Role.COMPANY_OWNER, Permission.MAINTENANCE_TRACE)
+    assert has_permission(Role.MAINTENANCE_TECH, Permission.DASHBOARD_VIEW)
+    assert has_permission(Role.MAINTENANCE_TECH, Permission.MAINTENANCE_TRACE)
+    assert not has_permission(Role.MAINTENANCE_TECH, Permission.MAINTENANCE_MANAGE)
+    assert not has_permission(Role.MAINTENANCE_TECH, Permission.CATALOG_WRITE)
+    assert not has_permission(Role.MAINTENANCE_TECH, Permission.ORDERS_MANAGE)
+    assert not has_permission(Role.MAINTENANCE_TECH, Permission.TEAM_MANAGE)
+    assert not has_permission(Role.MAINTENANCE_TECH, Permission.BRANCHES_MANAGE)
+    assert not has_permission(Role.MAINTENANCE_TECH, Permission.COMPANY_BILLING)
 
     platform_principal = AuthPrincipal(
         user_id=uuid4(),

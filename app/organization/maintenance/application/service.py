@@ -1,0 +1,379 @@
+from __future__ import annotations
+
+from typing import Any
+from uuid import UUID
+
+from app.organization.audit.infrastructure.repository import SqlAlchemyAuditRepository
+from app.organization.maintenance.infrastructure.repository import (
+    SqlAlchemyMaintenanceRepository,
+)
+from app.shared_kernel.domain.constants import DEFAULT_TECH_TTL_DAYS, Permission
+from app.shared_kernel.domain.exceptions import AuthorizationError
+from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
+from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
+
+
+class MaintenanceApplicationService:
+    def __init__(
+        self,
+        repo: SqlAlchemyMaintenanceRepository | None = None,
+        audit: SqlAlchemyAuditRepository | None = None,
+    ) -> None:
+        self._repo = repo or SqlAlchemyMaintenanceRepository()
+        self._audit = audit or SqlAlchemyAuditRepository()
+
+    @staticmethod
+    def _actor_role_str(principal: AuthPrincipal, ctx: CompanyContext) -> str:
+        role = principal.role_for_company(ctx.slug)
+        return role.value if role else ""
+
+    def list_technicians(self, ctx: CompanyContext) -> list[dict[str, Any]]:
+        return self._repo.list_technicians(ctx)
+
+    def create_technician(
+        self,
+        ctx: CompanyContext,
+        principal: AuthPrincipal,
+        *,
+        email: str,
+        full_name: str,
+        password: str,
+        ttl_days: int = DEFAULT_TECH_TTL_DAYS,
+        notes: str = "",
+    ) -> dict[str, Any]:
+        tech = self._repo.create_technician(
+            ctx,
+            email=email,
+            full_name=full_name,
+            password=password,
+            ttl_days=ttl_days,
+            notes=notes,
+        )
+        self._audit.record_event(
+            ctx=ctx,
+            actor_email=principal.email,
+            actor_role=self._actor_role_str(principal, ctx),
+            action="maintenance.tech_created",
+            resource_type="maintenance_technician",
+            resource_id=str(tech["user_id"]),
+            metadata={
+                "email": tech["email"],
+                "ttl_days": ttl_days,
+                "expires_at": tech["expires_at"],
+            },
+        )
+        notification_hub.publish_tenant(
+            ctx.slug,
+            "maintenance.tech_created",
+            "Maintenance Technician Provisioned",
+            f"Temporary technician {tech['email']} granted {ttl_days}-day access.",
+            severity="info",
+            metadata={"user_id": tech["user_id"], "expires_at": tech["expires_at"]},
+        )
+        return tech
+
+    def update_technician_expiry(
+        self,
+        ctx: CompanyContext,
+        principal: AuthPrincipal,
+        target_user_id: UUID,
+        *,
+        ttl_days: int,
+    ) -> dict[str, Any]:
+        tech = self._repo.update_technician_expiry(ctx, target_user_id, ttl_days)
+        self._audit.record_event(
+            ctx=ctx,
+            actor_email=principal.email,
+            actor_role=self._actor_role_str(principal, ctx),
+            action="maintenance.tech_expiry_updated",
+            resource_type="maintenance_technician",
+            resource_id=str(target_user_id),
+            metadata={"ttl_days": ttl_days, "expires_at": tech["expires_at"]},
+        )
+        return tech
+
+    def revoke_technician(
+        self,
+        ctx: CompanyContext,
+        principal: AuthPrincipal,
+        target_user_id: UUID,
+    ) -> dict[str, Any]:
+        tech = self._repo.revoke_technician(ctx, target_user_id)
+        self._audit.record_event(
+            ctx=ctx,
+            actor_email=principal.email,
+            actor_role=self._actor_role_str(principal, ctx),
+            action="maintenance.tech_revoked",
+            resource_type="maintenance_technician",
+            resource_id=str(target_user_id),
+            metadata={"email": tech["email"]},
+        )
+        notification_hub.publish_tenant(
+            ctx.slug,
+            "maintenance.tech_revoked",
+            "Maintenance Technician Revoked",
+            f"Access immediately revoked for technician {tech['email']}.",
+            severity="warning",
+            metadata={"user_id": tech["user_id"]},
+        )
+        return tech
+
+    def list_requests(
+        self,
+        ctx: CompanyContext,
+        principal: AuthPrincipal,
+        *,
+        status: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        can_manage = principal.can(ctx.slug, Permission.MAINTENANCE_MANAGE)
+        tech_filter = None if can_manage else principal.user_id
+        return self._repo.list_requests(
+            ctx,
+            technician_user_id=tech_filter,
+            status=status,
+            page=page,
+            page_size=page_size,
+        )
+
+    def create_access_request(
+        self,
+        ctx: CompanyContext,
+        principal: AuthPrincipal,
+        *,
+        module_code: str,
+        reason: str,
+        requested_duration_hours: int = 24,
+    ) -> dict[str, Any]:
+        req = self._repo.create_access_request(
+            ctx,
+            principal=principal,
+            module_code=module_code,
+            reason=reason,
+            requested_duration_hours=requested_duration_hours,
+        )
+        self._audit.record_event(
+            ctx=ctx,
+            actor_email=principal.email,
+            actor_role=self._actor_role_str(principal, ctx),
+            action="maintenance.access_requested",
+            resource_type="maintenance_access_request",
+            resource_id=str(req["id"]),
+            metadata={
+                "module_code": req["module_code"],
+                "requested_duration_hours": req["requested_duration_hours"],
+            },
+        )
+        notification_hub.publish_tenant(
+            ctx.slug,
+            "maintenance.access_requested",
+            "Maintenance Trace Request",
+            (
+                f"{principal.email} requested read-only trace access to module "
+                f"'{req['module_code']}' ({req['requested_duration_hours']}h)."
+            ),
+            severity="info",
+            metadata={
+                "request_id": req["id"],
+                "module_code": req["module_code"],
+                "technician_email": principal.email,
+            },
+        )
+        return req
+
+    def approve_access_request(
+        self,
+        ctx: CompanyContext,
+        principal: AuthPrincipal,
+        request_id: UUID,
+        *,
+        duration_hours: int | None = None,
+        review_note: str = "",
+    ) -> dict[str, Any]:
+        req = self._repo.review_access_request(
+            ctx,
+            request_id,
+            approve=True,
+            reviewer_email=principal.email,
+            duration_hours=duration_hours,
+            review_note=review_note,
+        )
+        self._audit.record_event(
+            ctx=ctx,
+            actor_email=principal.email,
+            actor_role=self._actor_role_str(principal, ctx),
+            action="maintenance.request_approved",
+            resource_type="maintenance_access_request",
+            resource_id=str(request_id),
+            metadata={
+                "module_code": req["module_code"],
+                "technician_email": req["technician_email"],
+                "expires_at": req["expires_at"],
+            },
+        )
+        notification_hub.publish_tenant(
+            ctx.slug,
+            "maintenance.access_approved",
+            "Maintenance Trace Approved",
+            (
+                f"Approved read-only trace access for {req['technician_email']} "
+                f"on module '{req['module_code']}'."
+            ),
+            severity="success",
+            metadata={
+                "request_id": req["id"],
+                "module_code": req["module_code"],
+                "expires_at": req["expires_at"],
+            },
+        )
+        return req
+
+    def reject_access_request(
+        self,
+        ctx: CompanyContext,
+        principal: AuthPrincipal,
+        request_id: UUID,
+        *,
+        review_note: str = "",
+    ) -> dict[str, Any]:
+        req = self._repo.review_access_request(
+            ctx,
+            request_id,
+            approve=False,
+            reviewer_email=principal.email,
+            review_note=review_note,
+        )
+        self._audit.record_event(
+            ctx=ctx,
+            actor_email=principal.email,
+            actor_role=self._actor_role_str(principal, ctx),
+            action="maintenance.request_rejected",
+            resource_type="maintenance_access_request",
+            resource_id=str(request_id),
+            metadata={
+                "module_code": req["module_code"],
+                "technician_email": req["technician_email"],
+                "review_note": req["review_note"],
+            },
+        )
+        notification_hub.publish_tenant(
+            ctx.slug,
+            "maintenance.access_rejected",
+            "Maintenance Trace Rejected",
+            (
+                f"Rejected trace request from {req['technician_email']} "
+                f"for module '{req['module_code']}'."
+            ),
+            severity="warning",
+            metadata={"request_id": req["id"], "module_code": req["module_code"]},
+        )
+        return req
+
+    def revoke_access_request(
+        self,
+        ctx: CompanyContext,
+        principal: AuthPrincipal,
+        request_id: UUID,
+        *,
+        review_note: str = "",
+    ) -> dict[str, Any]:
+        req = self._repo.revoke_access_request(
+            ctx,
+            request_id,
+            reviewer_email=principal.email,
+            review_note=review_note,
+        )
+        self._audit.record_event(
+            ctx=ctx,
+            actor_email=principal.email,
+            actor_role=self._actor_role_str(principal, ctx),
+            action="maintenance.request_revoked",
+            resource_type="maintenance_access_request",
+            resource_id=str(request_id),
+            metadata={
+                "module_code": req["module_code"],
+                "technician_email": req["technician_email"],
+            },
+        )
+        notification_hub.publish_tenant(
+            ctx.slug,
+            "maintenance.access_revoked",
+            "Maintenance Trace Grant Revoked",
+            (
+                f"Revoked trace grant for {req['technician_email']} "
+                f"on module '{req['module_code']}'."
+            ),
+            severity="warning",
+            metadata={"request_id": req["id"], "module_code": req["module_code"]},
+        )
+        return req
+
+    def _require_trace_grant(
+        self, ctx: CompanyContext, principal: AuthPrincipal, module_code: str
+    ) -> dict[str, Any] | None:
+        if principal.can(ctx.slug, Permission.MAINTENANCE_MANAGE):
+            return None
+        grant = self._repo.has_active_grant(ctx, principal.user_id, module_code)
+        if grant is None:
+            raise AuthorizationError(
+                f"Forbidden: no active approved maintenance grant for module '{module_code}'"
+            )
+        return grant
+
+    def trace_module_data(
+        self,
+        ctx: CompanyContext,
+        principal: AuthPrincipal,
+        module_code: str,
+        *,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        grant = self._require_trace_grant(ctx, principal, module_code)
+        payload = self._repo.read_module_trace_data(ctx, module_code, limit=limit)
+        self._audit.record_event(
+            ctx=ctx,
+            actor_email=principal.email,
+            actor_role=self._actor_role_str(principal, ctx),
+            action="maintenance.trace_read",
+            resource_type="maintenance_trace",
+            resource_id=payload["module_code"],
+            metadata={
+                "trace_kind": "data",
+                "module_code": payload["module_code"],
+                "table_count": len(payload["tables"]),
+                "grant_id": grant["id"] if grant else None,
+            },
+        )
+        if grant is not None:
+            payload["grant_expires_at"] = grant["expires_at"]
+        return payload
+
+    def trace_module_logs(
+        self,
+        ctx: CompanyContext,
+        principal: AuthPrincipal,
+        module_code: str,
+        *,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        grant = self._require_trace_grant(ctx, principal, module_code)
+        payload = self._repo.read_module_trace_logs(ctx, module_code, limit=limit)
+        self._audit.record_event(
+            ctx=ctx,
+            actor_email=principal.email,
+            actor_role=self._actor_role_str(principal, ctx),
+            action="maintenance.trace_read",
+            resource_type="maintenance_trace",
+            resource_id=payload["module_code"],
+            metadata={
+                "trace_kind": "logs",
+                "module_code": payload["module_code"],
+                "audit_count": len(payload["audit_logs"]),
+                "outbox_count": len(payload["outbox_events"]),
+                "grant_id": grant["id"] if grant else None,
+            },
+        )
+        if grant is not None:
+            payload["grant_expires_at"] = grant["expires_at"]
+        return payload

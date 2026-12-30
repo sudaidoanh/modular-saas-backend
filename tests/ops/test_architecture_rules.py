@@ -188,6 +188,7 @@ def test_arch103_router_forbids_sqlalchemy_and_db_sessions(tmp_path: Path) -> No
         "from sqlalchemy import text\n",
         "def f() -> None:\n    text('SELECT 1')\n",
         "def f(ctx: object) -> None:\n    company_session(ctx)\n",
+        "def f(ctx: object) -> None:\n    company_read_only_session(ctx)\n",
         "def f() -> None:\n    control_session()\n",
         "def f() -> None:\n    admin_transaction()\n",
         (
@@ -355,6 +356,7 @@ def test_arch501_502_503_application_rules(tmp_path: Path) -> None:
         "from sqlalchemy import text\n",
         "def f() -> None:\n    text('SELECT 1')\n",
         "def f(ctx: object) -> None:\n    company_session(ctx)\n",
+        "def f(ctx: object) -> None:\n    company_read_only_session(ctx)\n",
         "def f() -> None:\n    control_session()\n",
         "def f() -> None:\n    admin_transaction()\n",
         (

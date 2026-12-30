@@ -64,12 +64,15 @@ def test_migration_0006_columns_and_all_20_composite_indexes(client: TestClient)
     status_resp = client.get("/api/platform/migrations/status", headers=platform_headers)
     assert status_resp.status_code == 200, status_resp.text
     body = status_resp.json()
-    assert body["latest_company_version"] == "0006_phase3_i18n_logo_indexes"
-    assert body["total_company_migrations"] == 6
+    assert body["latest_company_version"] == "0007_phase4c_maintenance_access_requests"
+    assert body["total_company_migrations"] == 7
 
     schemas_by_name = {s["target_schema"]: s for s in body["schemas"]}
     for schema_name in ("company_kuro_group", "company_volt_labs"):
-        assert schemas_by_name[schema_name]["latest_version"] == "0006_phase3_i18n_logo_indexes"
+        assert (
+            schemas_by_name[schema_name]["latest_version"]
+            == "0007_phase4c_maintenance_access_requests"
+        )
         assert schemas_by_name[schema_name]["up_to_date"] is True
 
     with admin_transaction() as conn:

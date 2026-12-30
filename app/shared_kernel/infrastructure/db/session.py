@@ -108,6 +108,44 @@ def control_session() -> Iterator[Connection]:
 
 
 @contextmanager
+def company_read_only_session(company_ctx: CompanyContext) -> Iterator[Connection]:
+    """Fail-closed read-only company transaction (SET TRANSACTION READ ONLY + FORCE RLS)."""
+    safe_schema = assert_safe_schema_name(company_ctx.schema_name)
+
+    with get_app_engine().begin() as conn:
+        conn.execute(text("SET TRANSACTION READ ONLY"))
+        conn.execute(text(f"SET LOCAL search_path TO {safe_schema}, public"))
+        conn.execute(
+            text("SELECT set_config('app.current_company_id', :cid, true)"),
+            {"cid": str(company_ctx.company_id)},
+        )
+
+        row = conn.execute(
+            text(
+                "SELECT current_user, current_setting('search_path'), "
+                "current_setting('app.current_company_id', true)"
+            )
+        ).one()
+        db_user, active_path, active_cid = str(row[0]), str(row[1]), str(row[2])
+        first_schema = active_path.split(",")[0].strip().strip('"')
+
+        if db_user != APP_RUNTIME_ROLE:
+            raise TenantIsolationError(
+                f"Fail-closed: expected role {APP_RUNTIME_ROLE}, got {db_user}"
+            )
+        if first_schema != safe_schema:
+            raise TenantIsolationError(
+                f"Fail-closed: search_path mismatch ({active_path} != {safe_schema})"
+            )
+        if active_cid != str(company_ctx.company_id):
+            raise TenantIsolationError(
+                f"Fail-closed: app.current_company_id mismatch ({active_cid})"
+            )
+
+        yield conn
+
+
+@contextmanager
 def company_session(company_ctx: CompanyContext) -> Iterator[Connection]:
     """Fail-closed 3-layer isolated company transaction (schema-per-company + FORCE RLS)."""
     safe_schema = assert_safe_schema_name(company_ctx.schema_name)

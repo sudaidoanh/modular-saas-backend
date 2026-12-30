@@ -13,6 +13,19 @@ MAX_PAGE = 200
 MAX_PAGE_SIZE = 200
 DEFAULT_PAGE_SIZE = 20
 
+DEFAULT_TECH_TTL_DAYS = 3
+MAX_TECH_TTL_DAYS = 30
+TRACEABLE_MODULES: tuple[str, ...] = (
+    "commerce",
+    "inventory",
+    "accounting",
+    "hrm",
+    "lookup",
+    "blog",
+    "async_jobs",
+    "audit",
+)
+
 RESERVED_SUBDOMAINS: frozenset[str] = frozenset({"www", "platform", "api", "admin"})
 
 COMPANY_TABLES: tuple[str, ...] = (
@@ -39,6 +52,7 @@ COMPANY_TABLES: tuple[str, ...] = (
     "audit_logs",
     "outbox_events",
     "idempotency_keys",
+    "maintenance_access_requests",
 )
 
 
@@ -70,6 +84,7 @@ class Role(StrEnum):
     ACCOUNTANT = "accountant"
     SELLER = "seller"
     CUSTOMER_SERVICE = "customer_service"
+    MAINTENANCE_TECH = "maintenance_tech"
 
 
 class Permission(StrEnum):
@@ -92,6 +107,8 @@ class Permission(StrEnum):
     JOBS_IMPORT = "jobs:import"
     JOBS_EXPORT = "jobs:export"
     ISOLATION_INSPECT = "isolation:inspect"
+    MAINTENANCE_MANAGE = "maintenance:manage"
+    MAINTENANCE_TRACE = "maintenance:trace"
 
 
 class PaymentFlowType(StrEnum):

@@ -62,6 +62,7 @@ ALL_DB_SESSION_CALLS: frozenset[str] = frozenset(
     {
         "text",
         "company_session",
+        "company_read_only_session",
         "control_session",
         "admin_transaction",
         "owner_transaction",
@@ -358,6 +359,7 @@ def _match_forbidden_db_call(
         return "text"
     for name in (
         "company_session",
+        "company_read_only_session",
         "control_session",
         "admin_transaction",
         "owner_transaction",

@@ -209,9 +209,25 @@ CREATE TABLE IF NOT EXISTS public.company_memberships (
     company_id UUID NOT NULL REFERENCES public.companies(id) ON DELETE CASCADE,
     role VARCHAR(32) NOT NULL,
     branch_id UUID,
+    is_temp_maintenance BOOLEAN NOT NULL DEFAULT FALSE,
+    expires_at TIMESTAMPTZ,
+    revoked_at TIMESTAMPTZ,
+    notes TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (user_id, company_id)
 );
+
+ALTER TABLE public.company_memberships
+    ADD COLUMN IF NOT EXISTS is_temp_maintenance BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE public.company_memberships
+    ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE public.company_memberships
+    ADD COLUMN IF NOT EXISTS revoked_at TIMESTAMPTZ;
+ALTER TABLE public.company_memberships
+    ADD COLUMN IF NOT EXISTS notes TEXT NOT NULL DEFAULT '';
+
+CREATE INDEX IF NOT EXISTS idx_company_memberships_company_temp
+    ON public.company_memberships (company_id, is_temp_maintenance, expires_at);
 
 CREATE TABLE IF NOT EXISTS public.payment_webhook_events (
     id UUID PRIMARY KEY,

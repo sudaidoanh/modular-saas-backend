@@ -60,6 +60,12 @@ ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
             Permission.JOBS_EXPORT,
         }
     ),
+    Role.MAINTENANCE_TECH: frozenset(
+        {
+            Permission.DASHBOARD_VIEW,
+            Permission.MAINTENANCE_TRACE,
+        }
+    ),
 }
 
 
@@ -97,6 +103,8 @@ class CompanyContext:
 class MembershipClaim:
     role: Role
     branch_id: str | None = None
+    is_temp_maintenance: bool = False
+    expires_at: str | None = None
 
 
 @dataclass(frozen=True)
