@@ -121,7 +121,10 @@ class SqlAlchemyIsolationRepository:
             existing_tables = {
                 str(r[0])
                 for r in conn.execute(
-                    text("SELECT tablename FROM pg_tables WHERE schemaname = :sname"),
+                    text(
+                        "SELECT tablename FROM pg_tables "
+                        "WHERE schemaname = :sname AND tablename <> 'alembic_version'"
+                    ),
                     {"sname": ctx.schema_name},
                 ).all()
             }
@@ -131,13 +134,38 @@ class SqlAlchemyIsolationRepository:
                         "SELECT c.relname AS table_name, c.relrowsecurity AS rls_enabled, "
                         "c.relforcerowsecurity AS rls_forced "
                         "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
-                        "WHERE n.nspname = :sname AND c.relkind = 'r' ORDER BY c.relname"
+                        "WHERE n.nspname = :sname AND c.relkind = 'r' "
+                        "AND c.relname <> 'alembic_version' "
+                        "ORDER BY c.relname"
                     ),
                     {"sname": ctx.schema_name},
                 )
                 .mappings()
                 .all()
             )
+            alembic_table_exists = bool(
+                conn.execute(
+                    text(
+                        "SELECT EXISTS ("
+                        "SELECT 1 FROM pg_tables "
+                        "WHERE schemaname = :sname AND tablename = 'alembic_version'"
+                        ")"
+                    ),
+                    {"sname": ctx.schema_name},
+                ).scalar_one()
+            )
+            alembic_version_isolated = True
+            if alembic_table_exists:
+                has_alembic_priv = bool(
+                    conn.execute(
+                        text(
+                            "SELECT has_table_privilege("
+                            "current_user, :tbl, 'SELECT, INSERT, UPDATE, DELETE')"
+                        ),
+                        {"tbl": f"{ctx.schema_name}.alembic_version"},
+                    ).scalar_one()
+                )
+                alembic_version_isolated = not has_alembic_priv
             own_branches = int(conn.execute(text("SELECT COUNT(*) FROM branches")).scalar_one())
 
             foreign_uuid = str(uuid4())
@@ -194,9 +222,15 @@ class SqlAlchemyIsolationRepository:
                 "active_company_id": str(role_row["cid"]),
                 "tables": [dict(r) for r in rls_rows],
                 "all_tables_forced": all_forced,
+                "alembic_version_isolated": alembic_version_isolated,
                 "own_company_visible_branches": own_branches,
                 "spoofed_company_visible_branches": spoofed_visible,
                 "cross_company_write_blocked": spoofed_write_blocked,
-                "passed": all_forced and spoofed_visible == 0 and spoofed_write_blocked,
+                "passed": (
+                    all_forced
+                    and alembic_version_isolated
+                    and spoofed_visible == 0
+                    and spoofed_write_blocked
+                ),
             },
         }

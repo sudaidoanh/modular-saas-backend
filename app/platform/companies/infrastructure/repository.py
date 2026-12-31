@@ -19,9 +19,9 @@ from app.shared_kernel.domain.rules import (
     days_remaining_until,
 )
 from app.shared_kernel.domain.value_objects import CompanyContext, schema_name_for_company
-from app.shared_kernel.infrastructure.db.company_ddl import (
-    provision_company_core_schema,
-    provision_company_module_schema,
+from app.shared_kernel.infrastructure.db.alembic_runner import (
+    upgrade_company_core,
+    upgrade_company_module,
 )
 from app.shared_kernel.infrastructure.db.migrations import (
     record_company_migrations,
@@ -251,12 +251,12 @@ class SqlAlchemyCompanyRepository:
                 },
             )
 
-            provision_company_core_schema(conn, schema_name)
+            upgrade_company_core(conn, schema_name)
             record_company_migrations(conn, schema_name)
 
             for mod_code in default_modules:
                 mk = ModuleKey(mod_code)
-                provision_company_module_schema(conn, schema_name, mk)
+                upgrade_company_module(conn, schema_name, mk)
                 record_company_module_migration(conn, schema_name, mk)
                 conn.execute(
                     text(
@@ -582,7 +582,7 @@ class SqlAlchemyCompanyRepository:
                 )
             )
 
-            provision_company_module_schema(conn, ctx.schema_name, module_key)
+            upgrade_company_module(conn, ctx.schema_name, module_key)
             record_company_module_migration(conn, ctx.schema_name, module_key)
             conn.execute(
                 text(

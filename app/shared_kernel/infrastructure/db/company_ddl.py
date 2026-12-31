@@ -6,7 +6,7 @@ from sqlalchemy import Connection, text
 
 from app.shared_kernel.domain.constants import APP_RUNTIME_ROLE, DB_OWNER_ROLE, ModuleKey
 
-SAFE_SCHEMA_RE = re.compile(r"^company_[a-z0-9_]{2,64}$")
+SAFE_SCHEMA_RE = re.compile(r"\Acompany_[a-z0-9_]{2,64}\Z")
 
 CORE_COMPANY_TABLES: tuple[str, ...] = (
     "branches",

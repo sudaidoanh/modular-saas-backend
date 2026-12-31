@@ -9,12 +9,14 @@ from uuid import uuid4
 from sqlalchemy import Connection, text
 
 from app.shared_kernel.domain.constants import DB_OWNER_ROLE, ModuleKey
-from app.shared_kernel.infrastructure.db.company_ddl import (
-    MODULE_PROVISION_ORDER,
-    provision_company_core_schema,
-    provision_company_module_schema,
+from app.shared_kernel.infrastructure.db.alembic_runner import (
+    get_alembic_revisions,
+    list_alembic_heads,
+    upgrade_company_core,
+    upgrade_company_module,
+    upgrade_control_plane,
 )
-from app.shared_kernel.infrastructure.db.control_ddl import ensure_control_plane_tables
+from app.shared_kernel.infrastructure.db.company_ddl import MODULE_PROVISION_ORDER
 from app.shared_kernel.infrastructure.db.session import (
     admin_transaction,
     control_session,
@@ -219,27 +221,29 @@ def record_company_module_migration(
 
 
 def migrate_company_core_as_owner(schema_name: str) -> tuple[int, int]:
-    """Provision core tenant tables and record baseline migrations as msb_owner."""
+    """Provision core tenant tables via Alembic and record baseline migrations as msb_owner."""
     with owner_transaction() as conn:
-        provision_company_core_schema(conn, schema_name)
+        upgrade_company_core(conn, schema_name)
         return record_company_migrations(conn, schema_name)
 
 
 def migrate_company_module_as_owner(schema_name: str, module_key: ModuleKey) -> bool:
-    """Provision a single module's tables with FORCE RLS as msb_owner."""
+    """Provision a single module's tables via Alembic with FORCE RLS as msb_owner."""
     with owner_transaction() as conn:
-        provision_company_module_schema(conn, schema_name, module_key)
+        upgrade_company_module(conn, schema_name, module_key)
         return record_company_module_migration(conn, schema_name, module_key)
 
 
 def run_control_migrations() -> dict[str, Any]:
-    """Apply public control-plane migrations ONLY (never touches tenant schemas)."""
+    """Apply public control-plane Alembic migrations ONLY (never touches tenant schemas)."""
     with admin_transaction() as conn:
-        ensure_control_plane_tables(conn)
+        upgrade_control_plane(conn)
         ctrl_applied, ctrl_skipped = _record_migrations(conn, "public", CONTROL_MIGRATIONS)
         role_name = str(conn.execute(text("SELECT current_user")).scalar_one())
+        alembic_revisions = get_alembic_revisions(conn, "public")
 
     return {
+        "migration_engine": "alembic",
         "applied_count": ctrl_applied,
         "skipped_count": ctrl_skipped,
         "latest_control_version": CONTROL_MIGRATIONS[-1].version,
@@ -254,6 +258,7 @@ def run_control_migrations() -> dict[str, Any]:
                 "skipped_count": ctrl_skipped,
                 "latest_version": CONTROL_MIGRATIONS[-1].version,
                 "executed_by_role": role_name,
+                "alembic_revisions": alembic_revisions,
             }
         ],
     }
@@ -302,7 +307,7 @@ def run_all_migrations() -> dict[str, Any]:
         )
         for company in companies:
             schema_name = str(company["schema_name"])
-            provision_company_core_schema(conn, schema_name)
+            upgrade_company_core(conn, schema_name)
             comp_applied, comp_skipped = record_company_migrations(conn, schema_name)
 
             fallback_enabled = list(company["enabled_modules"] or [])
@@ -310,12 +315,13 @@ def run_all_migrations() -> dict[str, Any]:
                 conn, company["id"], fallback_enabled
             )
             for mk in modules_to_migrate:
-                provision_company_module_schema(conn, schema_name, mk)
+                upgrade_company_module(conn, schema_name, mk)
                 if record_company_module_migration(conn, schema_name, mk):
                     comp_applied += 1
                 else:
                     comp_skipped += 1
 
+            alembic_revisions = get_alembic_revisions(conn, schema_name)
             total_applied += comp_applied
             total_skipped += comp_skipped
             schema_results.append(
@@ -327,10 +333,12 @@ def run_all_migrations() -> dict[str, Any]:
                     "skipped_count": comp_skipped,
                     "latest_version": COMPANY_MIGRATIONS[-1].version,
                     "executed_by_role": owner_role,
+                    "alembic_revisions": alembic_revisions,
                 }
             )
 
     return {
+        "migration_engine": "alembic",
         "applied_count": total_applied,
         "skipped_count": total_skipped,
         "latest_control_version": CONTROL_MIGRATIONS[-1].version,
@@ -346,6 +354,7 @@ def _summarize_schema_status(
     status: str,
     expected_steps: tuple[MigrationStep, ...],
     rows: list[dict[str, Any]],
+    alembic_revisions: list[str],
 ) -> dict[str, Any]:
     expected_versions = {step.version for step in expected_steps}
     applied_versions = {str(r["version"]) for r in rows}
@@ -378,11 +387,12 @@ def _summarize_schema_status(
         "up_to_date": expected_versions.issubset(applied_versions),
         "last_applied_at": last_applied_at,
         "executed_by_role": executed_by_role,
+        "alembic_revisions": alembic_revisions,
     }
 
 
 def get_migration_status() -> dict[str, Any]:
-    """Read migration status for public and every company schema via app_runtime control_session."""
+    """Read migration status for public and every company schema, enriched with Alembic heads."""
     with control_session() as conn:
         history_rows = (
             conn.execute(
@@ -411,6 +421,13 @@ def get_migration_status() -> dict[str, Any]:
         schema_key = str(row["target_schema"])
         history_by_schema.setdefault(schema_key, []).append(dict(row))
 
+    alembic_by_schema: dict[str, list[str]] = {}
+    with owner_transaction() as owner_conn:
+        alembic_by_schema["public"] = get_alembic_revisions(owner_conn, "public")
+        for company in companies:
+            schema_name = str(company["schema_name"])
+            alembic_by_schema[schema_name] = get_alembic_revisions(owner_conn, schema_name)
+
     schemas: list[dict[str, Any]] = [
         _summarize_schema_status(
             target_schema="public",
@@ -418,6 +435,7 @@ def get_migration_status() -> dict[str, Any]:
             status="active",
             expected_steps=CONTROL_MIGRATIONS,
             rows=history_by_schema.get("public", []),
+            alembic_revisions=alembic_by_schema.get("public", []),
         )
     ]
     for company in companies:
@@ -429,10 +447,13 @@ def get_migration_status() -> dict[str, Any]:
                 status=str(company["status"]),
                 expected_steps=COMPANY_MIGRATIONS,
                 rows=history_by_schema.get(schema_name, []),
+                alembic_revisions=alembic_by_schema.get(schema_name, []),
             )
         )
 
     return {
+        "migration_engine": "alembic",
+        "alembic_heads": list_alembic_heads(),
         "latest_control_version": CONTROL_MIGRATIONS[-1].version,
         "latest_company_version": COMPANY_MIGRATIONS[-1].version,
         "total_control_migrations": len(CONTROL_MIGRATIONS),

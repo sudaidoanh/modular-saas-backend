@@ -28,6 +28,8 @@ RUN addgroup --system --gid 10001 appgroup \
 WORKDIR /app
 COPY --from=builder /opt/venv /opt/venv
 COPY --chown=appuser:appgroup app ./app
+COPY --chown=appuser:appgroup alembic.ini ./
+COPY --chown=appuser:appgroup alembic ./alembic
 
 RUN mkdir -p /app/.local_storage && chown -R appuser:appgroup /app/.local_storage
 USER appuser
