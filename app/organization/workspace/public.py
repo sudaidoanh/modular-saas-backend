@@ -21,3 +21,11 @@ def ensure_default_workspace_config(
         tagline=tagline,
         conn=conn,
     )
+
+
+def get_workspace_config(
+    ctx: CompanyContext,
+    *,
+    conn: Connection | None = None,
+) -> dict[str, Any]:
+    return SqlAlchemyWorkspaceRepository().get_config(ctx, conn=conn)

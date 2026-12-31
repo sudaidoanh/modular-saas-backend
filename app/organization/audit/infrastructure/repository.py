@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -213,6 +214,7 @@ class SqlAlchemyAuditRepository:
         limit: int = 50,
         branch_id: UUID | str | None = None,
         action: str | None = None,
+        action_prefixes: Sequence[str] | None = None,
         conn: Connection | None = None,
     ) -> list[dict[str, Any]]:
         stmt = select(AuditLogModel)
@@ -222,6 +224,8 @@ class SqlAlchemyAuditRepository:
         clean_action = action.strip() if action else ""
         if clean_action:
             stmt = stmt.where(AuditLogModel.action == clean_action)
+        if action_prefixes:
+            stmt = stmt.where(or_(*[AuditLogModel.action.like(pref) for pref in action_prefixes]))
 
         safe_limit = max(1, min(int(limit), 500))
         ordered_stmt = stmt.order_by(AuditLogModel.created_at.desc(), AuditLogModel.id.asc()).limit(
@@ -368,12 +372,15 @@ class SqlAlchemyOutboxRepository:
         *,
         limit: int = 50,
         status: str | None = None,
+        aggregate_types: Sequence[str] | None = None,
         conn: Connection | None = None,
     ) -> list[dict[str, Any]]:
         stmt = select(OutboxEventModel)
         clean_status = status.strip() if status else ""
         if clean_status:
             stmt = stmt.where(OutboxEventModel.status == clean_status)
+        if aggregate_types:
+            stmt = stmt.where(OutboxEventModel.aggregate_type.in_(list(aggregate_types)))
         safe_limit = max(1, min(int(limit), 500))
         ordered_stmt = stmt.order_by(
             OutboxEventModel.created_at.desc(), OutboxEventModel.id.asc()

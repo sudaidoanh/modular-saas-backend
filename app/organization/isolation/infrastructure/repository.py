@@ -6,6 +6,12 @@ from uuid import uuid4
 
 from sqlalchemy import text
 
+from app.modules.accounting.public import count_journal_entries
+from app.modules.blog.public import count_blog_posts
+from app.modules.commerce.public import count_commerce_summary
+from app.modules.hrm.public import count_employees
+from app.modules.lookup.public import count_lookup_records
+from app.organization.branches.public import count_branches
 from app.shared_kernel.domain.constants import APP_RUNTIME_ROLE
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.company_ddl import CORE_COMPANY_TABLES
@@ -19,85 +25,20 @@ class SqlAlchemyIsolationRepository:
 
     def get_dashboard_stats(self, ctx: CompanyContext) -> dict[str, Any]:
         with company_session(ctx) as conn:
-            existing_tables = {
-                str(r[0])
-                for r in conn.execute(
-                    text("SELECT tablename FROM pg_tables WHERE schemaname = :sname"),
-                    {"sname": ctx.schema_name},
-                ).all()
-            }
-
-            branch_count = int(conn.execute(text("SELECT COUNT(*) FROM branches")).scalar_one())
-            category_count = (
-                int(conn.execute(text("SELECT COUNT(*) FROM categories")).scalar_one())
-                if "categories" in existing_tables
-                else 0
-            )
-            product_count = (
-                int(conn.execute(text("SELECT COUNT(*) FROM products")).scalar_one())
-                if "products" in existing_tables
-                else 0
-            )
-            if "orders" in existing_tables:
-                order_stats = (
-                    conn.execute(
-                        text(
-                            """
-                            SELECT
-                                COUNT(*) AS order_count,
-                                COUNT(*) FILTER (
-                                    WHERE payment_status IN ('paid', 'partially_refunded')
-                                ) AS paid_order_count,
-                                COALESCE(
-                                    SUM(GREATEST(total_cents - refunded_cents, 0))
-                                        FILTER (
-                                            WHERE payment_status IN ('paid', 'partially_refunded')
-                                        ),
-                                    0
-                                ) AS revenue_cents
-                            FROM orders
-                            """
-                        )
-                    )
-                    .mappings()
-                    .one()
-                )
-                order_count = int(order_stats["order_count"])
-                paid_order_count = int(order_stats["paid_order_count"])
-                revenue_cents = int(order_stats["revenue_cents"])
-            else:
-                order_count = 0
-                paid_order_count = 0
-                revenue_cents = 0
-
-            employee_count = (
-                int(conn.execute(text("SELECT COUNT(*) FROM employees")).scalar_one())
-                if "employees" in existing_tables
-                else 0
-            )
-            journal_count = (
-                int(conn.execute(text("SELECT COUNT(*) FROM journal_entries")).scalar_one())
-                if "journal_entries" in existing_tables
-                else 0
-            )
-            blog_count = (
-                int(conn.execute(text("SELECT COUNT(*) FROM blog_posts")).scalar_one())
-                if "blog_posts" in existing_tables
-                else 0
-            )
-            lookup_record_count = (
-                int(conn.execute(text("SELECT COUNT(*) FROM lookup_records")).scalar_one())
-                if "lookup_records" in existing_tables
-                else 0
-            )
+            branch_count = count_branches(ctx, conn=conn)
+            commerce_summary = count_commerce_summary(ctx, conn=conn)
+            employee_count = count_employees(ctx, conn=conn)
+            journal_count = count_journal_entries(ctx, conn=conn)
+            blog_count = count_blog_posts(ctx, conn=conn)
+            lookup_record_count = count_lookup_records(ctx, conn=conn)
 
             return {
                 "branch_count": branch_count,
-                "category_count": category_count,
-                "product_count": product_count,
-                "order_count": order_count,
-                "paid_order_count": paid_order_count,
-                "revenue_cents": revenue_cents,
+                "category_count": commerce_summary["categories"],
+                "product_count": commerce_summary["products"],
+                "order_count": commerce_summary["orders"],
+                "paid_order_count": commerce_summary["paid_orders"],
+                "revenue_cents": commerce_summary["revenue_cents"],
                 "employee_count": employee_count,
                 "journal_count": journal_count,
                 "blog_count": blog_count,

@@ -92,6 +92,62 @@ def list_temp_maintenance_memberships(
     return SqlAlchemyIdentityRepository().list_temp_maintenance_memberships(company_id, conn=conn)
 
 
+def list_active_company_members(
+    company_id: UUID,
+    *,
+    exclude_temp_maintenance: bool = False,
+    conn: Connection | None = None,
+) -> list[dict[str, Any]]:
+    return SqlAlchemyIdentityRepository().list_active_company_members(
+        company_id,
+        exclude_temp_maintenance=exclude_temp_maintenance,
+        conn=conn,
+    )
+
+
+def get_active_company_member(
+    company_id: UUID,
+    user_id: UUID,
+    *,
+    exclude_temp_maintenance: bool = False,
+    conn: Connection | None = None,
+) -> dict[str, Any] | None:
+    return SqlAlchemyIdentityRepository().get_active_company_member(
+        company_id,
+        user_id,
+        exclude_temp_maintenance=exclude_temp_maintenance,
+        conn=conn,
+    )
+
+
+def update_temp_maintenance_expiry(
+    company_id: UUID,
+    user_id: UUID,
+    *,
+    expires_at: datetime,
+    conn: Connection | None = None,
+) -> dict[str, Any] | None:
+    return SqlAlchemyIdentityRepository().update_temp_maintenance_expiry(
+        company_id,
+        user_id,
+        expires_at=expires_at,
+        conn=conn,
+    )
+
+
+def get_company_membership(
+    company_id: UUID,
+    user_id: UUID,
+    *,
+    conn: Connection | None = None,
+) -> dict[str, Any] | None:
+    return SqlAlchemyIdentityRepository().get_company_membership(
+        company_id,
+        user_id,
+        conn=conn,
+    )
+
+
 def list_platform_admins(
     *,
     conn: Connection | None = None,

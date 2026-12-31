@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import Connection, text
+from sqlalchemy import Connection, bindparam, text
 
 from app.modules.accounting.infrastructure.repository import SqlAlchemyAccountingRepository
 from app.organization.audit.infrastructure.repository import (
@@ -944,3 +944,166 @@ class SqlAlchemyOrderRepository:
             return _aggregate(conn)
         with company_session(ctx) as session_conn:
             return _aggregate(session_conn)
+
+    def list_customer_orders_with_items_and_refunds_paginated(
+        self,
+        ctx: CompanyContext,
+        *,
+        customer_email: str,
+        page: int = 1,
+        page_size: int = 50,
+        conn: Connection | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        offset = (page - 1) * page_size
+
+        def _query(active_conn: Connection) -> tuple[list[dict[str, Any]], int]:
+            if not table_exists(active_conn, ctx.schema_name, "orders"):
+                return [], 0
+            total_count = int(
+                active_conn.execute(
+                    text("SELECT COUNT(*) FROM orders WHERE lower(customer_email) = lower(:email)"),
+                    {"email": customer_email},
+                ).scalar_one()
+            )
+            order_rows = (
+                active_conn.execute(
+                    text(
+                        "SELECT id, branch_id, order_number, status, payment_status, "
+                        "total_cents, refunded_cents, currency, created_at "
+                        "FROM orders "
+                        "WHERE lower(customer_email) = lower(:email) "
+                        "ORDER BY created_at DESC, id ASC LIMIT :limit_val OFFSET :offset_val"
+                    ),
+                    {"email": customer_email, "limit_val": page_size, "offset_val": offset},
+                )
+                .mappings()
+                .all()
+            )
+            if not order_rows:
+                return [], total_count
+
+            order_ids = [r["id"] for r in order_rows]
+            item_rows = (
+                active_conn.execute(
+                    text(
+                        "SELECT id, order_id, product_id, product_name, sku, quantity, "
+                        "unit_price_cents "
+                        "FROM order_items "
+                        "WHERE order_id IN :oids "
+                        "ORDER BY id ASC"
+                    ).bindparams(bindparam("oids", expanding=True)),
+                    {"oids": order_ids},
+                )
+                .mappings()
+                .all()
+                if table_exists(active_conn, ctx.schema_name, "order_items")
+                else []
+            )
+            refund_rows = (
+                active_conn.execute(
+                    text(
+                        "SELECT order_id, amount_cents, reason, created_at "
+                        "FROM order_refunds "
+                        "WHERE order_id IN :oids "
+                        "ORDER BY created_at DESC"
+                    ).bindparams(bindparam("oids", expanding=True)),
+                    {"oids": order_ids},
+                )
+                .mappings()
+                .all()
+                if table_exists(active_conn, ctx.schema_name, "order_refunds")
+                else []
+            )
+
+            items_by_order: dict[str, list[dict[str, Any]]] = {}
+            for item in item_rows:
+                oid_str = str(item["order_id"])
+                items_by_order.setdefault(oid_str, []).append(
+                    {
+                        "id": str(item["id"]),
+                        "product_id": str(item["product_id"]) if item["product_id"] else None,
+                        "product_name": str(item["product_name"]),
+                        "sku": str(item["sku"]),
+                        "quantity": int(item["quantity"]),
+                        "unit_price_cents": int(item["unit_price_cents"]),
+                    }
+                )
+
+            refunds_by_order: dict[str, list[dict[str, Any]]] = {}
+            for ref in refund_rows:
+                oid_str = str(ref["order_id"])
+                refunds_by_order.setdefault(oid_str, []).append(
+                    {
+                        "amount_cents": int(ref["amount_cents"]),
+                        "reason": str(ref["reason"]),
+                        "created_at": ref["created_at"].isoformat(),
+                    }
+                )
+
+            result: list[dict[str, Any]] = []
+            for row in order_rows:
+                oid_str = str(row["id"])
+                result.append(
+                    {
+                        "id": oid_str,
+                        "branch_id": str(row["branch_id"]) if row["branch_id"] else None,
+                        "order_number": str(row["order_number"]),
+                        "status": str(row["status"]),
+                        "payment_status": str(row["payment_status"]),
+                        "total_cents": int(row["total_cents"]),
+                        "refunded_cents": int(row["refunded_cents"]),
+                        "currency": str(row["currency"]),
+                        "created_at": row["created_at"].isoformat(),
+                        "items": items_by_order.get(oid_str, []),
+                        "refunds": refunds_by_order.get(oid_str, []),
+                    }
+                )
+            return result, total_count
+
+        if conn is not None:
+            return _query(conn)
+        with company_session(ctx) as session_conn:
+            return _query(session_conn)
+
+    def count_order_summary(
+        self,
+        ctx: CompanyContext,
+        *,
+        conn: Connection | None = None,
+    ) -> dict[str, int]:
+        def _query(active_conn: Connection) -> dict[str, int]:
+            if not table_exists(active_conn, ctx.schema_name, "orders"):
+                return {"orders": 0, "paid_orders": 0, "revenue_cents": 0}
+            row = (
+                active_conn.execute(
+                    text(
+                        """
+                        SELECT
+                            COUNT(*) AS order_count,
+                            COUNT(*) FILTER (
+                                WHERE payment_status IN ('paid', 'partially_refunded')
+                            ) AS paid_order_count,
+                            COALESCE(
+                                SUM(GREATEST(total_cents - refunded_cents, 0))
+                                    FILTER (
+                                        WHERE payment_status IN ('paid', 'partially_refunded')
+                                    ),
+                                0
+                            ) AS revenue_cents
+                        FROM orders
+                        """
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            return {
+                "orders": int(row["order_count"]),
+                "paid_orders": int(row["paid_order_count"]),
+                "revenue_cents": int(row["revenue_cents"]),
+            }
+
+        if conn is not None:
+            return _query(conn)
+        with company_session(ctx) as session_conn:
+            return _query(session_conn)

@@ -2,11 +2,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.organization.branches.infrastructure.repository import SqlAlchemyBranchRepository
+from app.organization.branches.public import list_branches
 from app.organization.isolation.infrastructure.repository import SqlAlchemyIsolationRepository
-from app.organization.workspace.infrastructure.repository import SqlAlchemyWorkspaceRepository
-from app.platform.billing.infrastructure.repository import SqlAlchemyBillingRepository
-from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
+from app.organization.workspace.public import get_workspace_config
+from app.platform.billing.public import list_company_billing
+from app.platform.companies.public import (
+    get_company_subscription_details,
+    list_retention_notices,
+)
 from app.shared_kernel.domain.value_objects import (
     AuthPrincipal,
     CompanyContext,
@@ -27,16 +30,8 @@ class IsolationApplicationService:
     def __init__(
         self,
         isolation: SqlAlchemyIsolationRepository | None = None,
-        branches: SqlAlchemyBranchRepository | None = None,
-        workspaces: SqlAlchemyWorkspaceRepository | None = None,
-        billing: SqlAlchemyBillingRepository | None = None,
-        companies: SqlAlchemyCompanyRepository | None = None,
     ) -> None:
         self._isolation = isolation or SqlAlchemyIsolationRepository()
-        self._branches = branches or SqlAlchemyBranchRepository()
-        self._workspaces = workspaces or SqlAlchemyWorkspaceRepository()
-        self._billing = billing or SqlAlchemyBillingRepository()
-        self._companies = companies or SqlAlchemyCompanyRepository()
 
     def get_health(self, cloud_provider: str) -> dict[str, Any]:
         return {
@@ -55,9 +50,9 @@ class IsolationApplicationService:
         cloud: CloudServices,
     ) -> dict[str, Any]:
         stats = self._isolation.get_dashboard_stats(ctx)
-        billing = self._billing.list_company_billing(ctx.company_id)
-        sub_details = self._companies.get_company_subscription_details(ctx.company_id)
-        retention_notices = self._companies.list_retention_notices(ctx.company_id)
+        billing = list_company_billing(ctx.company_id)
+        sub_details = get_company_subscription_details(ctx.company_id)
+        retention_notices = list_retention_notices(ctx.company_id)
         role = principal.role_for_company(ctx.slug)
         claim = principal.memberships.get(ctx.slug) if not principal.is_platform_admin else None
         return {
@@ -73,7 +68,7 @@ class IsolationApplicationService:
                 "enabled_modules": sorted(m.value for m in ctx.enabled_modules),
             },
             "retention_notices": retention_notices,
-            "branches": self._branches.list_branches(ctx),
+            "branches": list_branches(ctx),
             "metrics": {
                 **stats,
                 "current_month_commission_1pct_cents": billing["current_month_estimated_fee_cents"],
@@ -87,7 +82,7 @@ class IsolationApplicationService:
                 ),
             },
             "cloud": {"provider": cloud.provider, "secret_metadata": _safe_secret_info(cloud)},
-            "ui_config": self._workspaces.get_config(ctx),
+            "ui_config": get_workspace_config(ctx),
             "actor": {
                 "email": principal.email,
                 "full_name": principal.full_name,

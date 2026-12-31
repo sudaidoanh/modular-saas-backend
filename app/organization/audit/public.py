@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 from uuid import UUID
 
@@ -66,6 +67,7 @@ def list_recent_audit_logs(
     limit: int = 50,
     branch_id: UUID | str | None = None,
     action: str | None = None,
+    action_prefixes: Sequence[str] | None = None,
     conn: Connection | None = None,
 ) -> list[dict[str, Any]]:
     return SqlAlchemyAuditRepository().list_recent_logs(
@@ -73,6 +75,7 @@ def list_recent_audit_logs(
         limit=limit,
         branch_id=branch_id,
         action=action,
+        action_prefixes=action_prefixes,
         conn=conn,
     )
 
@@ -82,12 +85,14 @@ def list_recent_outbox_events(
     *,
     limit: int = 50,
     status: str | None = None,
+    aggregate_types: Sequence[str] | None = None,
     conn: Connection | None = None,
 ) -> list[dict[str, Any]]:
     return SqlAlchemyOutboxRepository().list_recent_events(
         ctx,
         limit=limit,
         status=status,
+        aggregate_types=aggregate_types,
         conn=conn,
     )
 

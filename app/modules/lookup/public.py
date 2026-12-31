@@ -7,7 +7,10 @@ from sqlalchemy import Connection
 
 from app.modules.lookup.infrastructure.repository import SqlAlchemyLookupRepository
 from app.shared_kernel.domain.constants import PaymentEventType
+from app.shared_kernel.domain.rules import apply_localized_fields
 from app.shared_kernel.domain.value_objects import CompanyContext
+
+_LOOKUP_FIELDS: tuple[str, ...] = ("subject_name", "summary", "description")
 
 
 def unlock_lookup_order_from_webhook(
@@ -23,3 +26,81 @@ def unlock_lookup_order_from_webhook(
         event_type=event_type,
         conn=conn,
     )
+
+
+def list_public_lookup_records_brief(
+    ctx: CompanyContext,
+    *,
+    limit: int = 3,
+    locale: str | None = None,
+    conn: Connection | None = None,
+) -> list[dict[str, Any]]:
+    items, _total = SqlAlchemyLookupRepository().list_public_previews_paginated(
+        ctx,
+        page=1,
+        page_size=max(1, min(50, int(limit))),
+        conn=conn,
+    )
+    if locale:
+        return [apply_localized_fields(r, locale, _LOOKUP_FIELDS) for r in items]
+    return items
+
+
+def list_public_lookup_records_for_portal(
+    ctx: CompanyContext,
+    *,
+    limit: int | None = None,
+    conn: Connection | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    repo = SqlAlchemyLookupRepository()
+    if limit is not None:
+        return repo.list_public_previews_paginated(
+            ctx,
+            page=1,
+            page_size=max(1, min(24, int(limit))),
+            conn=conn,
+        )
+    items = repo.list_public_previews(ctx, conn=conn)
+    return items, len(items)
+
+
+def list_customer_lookup_orders_paginated(
+    ctx: CompanyContext,
+    *,
+    requester_email: str,
+    page: int = 1,
+    page_size: int = 50,
+    conn: Connection | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    return SqlAlchemyLookupRepository().list_customer_lookup_orders_paginated(
+        ctx,
+        requester_email=requester_email,
+        page=page,
+        page_size=page_size,
+        conn=conn,
+    )
+
+
+def list_customer_lookup_orders(
+    ctx: CompanyContext,
+    *,
+    requester_email: str,
+    limit: int = 50,
+    conn: Connection | None = None,
+) -> list[dict[str, Any]]:
+    items, _total = SqlAlchemyLookupRepository().list_customer_lookup_orders_paginated(
+        ctx,
+        requester_email=requester_email,
+        page=1,
+        page_size=max(1, min(100, int(limit))),
+        conn=conn,
+    )
+    return items
+
+
+def count_lookup_records(
+    ctx: CompanyContext,
+    *,
+    conn: Connection | None = None,
+) -> int:
+    return SqlAlchemyLookupRepository().count_records(ctx, conn=conn)

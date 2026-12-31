@@ -6,10 +6,13 @@ import time
 import urllib.error
 from typing import Any
 
-from app.modules.blog.infrastructure.repository import SqlAlchemyBlogRepository
-from app.modules.commerce.infrastructure.repository import SqlAlchemyCommerceRepository
-from app.modules.lookup.infrastructure.repository import SqlAlchemyLookupRepository
-from app.organization.branches.infrastructure.repository import SqlAlchemyBranchRepository
+from app.modules.blog.public import list_published_blog_posts_for_portal
+from app.modules.commerce.public import (
+    list_public_categories,
+    list_public_products_for_portal,
+)
+from app.modules.lookup.public import list_public_lookup_records_for_portal
+from app.organization.branches.public import list_branches
 from app.organization.workspace.domain.rules import (
     filter_published_custom_pages,
     localize_custom_page,
@@ -52,16 +55,8 @@ class WorkspaceApplicationService:
     def __init__(
         self,
         workspaces: SqlAlchemyWorkspaceRepository | None = None,
-        branches: SqlAlchemyBranchRepository | None = None,
-        commerce: SqlAlchemyCommerceRepository | None = None,
-        blog: SqlAlchemyBlogRepository | None = None,
-        lookup: SqlAlchemyLookupRepository | None = None,
     ) -> None:
         self._workspaces = workspaces or SqlAlchemyWorkspaceRepository()
-        self._branches = branches or SqlAlchemyBranchRepository()
-        self._commerce = commerce or SqlAlchemyCommerceRepository()
-        self._blog = blog or SqlAlchemyBlogRepository()
-        self._lookup = lookup or SqlAlchemyLookupRepository()
 
     def get_public_portal(
         self,
@@ -80,8 +75,7 @@ class WorkspaceApplicationService:
         ui_config["custom_pages"] = filter_published_custom_pages(ui_config.get("custom_pages"))
 
         branches = [
-            apply_localized_fields(b, resolved_lang, _BRANCH_FIELDS)
-            for b in self._branches.list_branches(ctx)
+            apply_localized_fields(b, resolved_lang, _BRANCH_FIELDS) for b in list_branches(ctx)
         ]
 
         categories: list[dict[str, Any]] = []
@@ -90,23 +84,20 @@ class WorkspaceApplicationService:
         if ctx.has_module(ModuleKey.COMMERCE):
             categories = [
                 apply_localized_fields(c, resolved_lang, _CATEGORY_FIELDS)
-                for c in self._commerce.list_categories(ctx)
+                for c in list_public_categories(ctx)
             ]
-            if apply_home_limits:
-                featured_limit = max(1, min(24, int(raw_ui.get("home_featured_limit", 4))))
-                raw_products, total_products = self._commerce.list_products_paginated(
-                    ctx,
-                    category_slug=category,
-                    branch_id=branch_id,
-                    active_only=True,
-                    page=1,
-                    page_size=featured_limit,
-                )
-            else:
-                raw_products = self._commerce.list_products(
-                    ctx, category_slug=category, branch_id=branch_id
-                )
-                total_products = len(raw_products)
+            featured_limit = (
+                max(1, min(24, int(raw_ui.get("home_featured_limit", 4))))
+                if apply_home_limits
+                else None
+            )
+            raw_products, total_products = list_public_products_for_portal(
+                ctx,
+                category_slug=category,
+                branch_id=branch_id,
+                active_only=apply_home_limits,
+                limit=featured_limit,
+            )
             products = [
                 apply_localized_fields(p, resolved_lang, _PRODUCT_FIELDS) for p in raw_products
             ]
@@ -114,32 +105,29 @@ class WorkspaceApplicationService:
         blog_posts: list[dict[str, Any]] = []
         total_blog_posts = 0
         if ctx.has_module(ModuleKey.BLOG):
-            if apply_home_limits:
-                blog_limit = max(1, min(24, int(raw_ui.get("home_blog_limit", 3))))
-                raw_posts, total_blog_posts = self._blog.list_posts_paginated(
-                    ctx,
-                    published_only=True,
-                    page=1,
-                    page_size=blog_limit,
-                )
-            else:
-                raw_posts = self._blog.list_posts(ctx, published_only=True)
-                total_blog_posts = len(raw_posts)
+            blog_limit = (
+                max(1, min(24, int(raw_ui.get("home_blog_limit", 3))))
+                if apply_home_limits
+                else None
+            )
+            raw_posts, total_blog_posts = list_published_blog_posts_for_portal(
+                ctx,
+                limit=blog_limit,
+            )
             blog_posts = [apply_localized_blog_post(p, resolved_lang) for p in raw_posts]
 
         lookup_records: list[dict[str, Any]] = []
         total_lookup_records = 0
         if ctx.has_module(ModuleKey.LOOKUP):
-            if apply_home_limits:
-                lookup_limit = max(1, min(24, int(raw_ui.get("home_lookup_limit", 3))))
-                raw_lookups, total_lookup_records = self._lookup.list_public_previews_paginated(
-                    ctx,
-                    page=1,
-                    page_size=lookup_limit,
-                )
-            else:
-                raw_lookups = self._lookup.list_public_previews(ctx)
-                total_lookup_records = len(raw_lookups)
+            lookup_limit = (
+                max(1, min(24, int(raw_ui.get("home_lookup_limit", 3))))
+                if apply_home_limits
+                else None
+            )
+            raw_lookups, total_lookup_records = list_public_lookup_records_for_portal(
+                ctx,
+                limit=lookup_limit,
+            )
             lookup_records = [
                 apply_localized_fields(r, resolved_lang, _LOOKUP_FIELDS) for r in raw_lookups
             ]
@@ -198,21 +186,18 @@ class WorkspaceApplicationService:
         ui_config["custom_pages"] = published_pages
 
         branches = [
-            apply_localized_fields(b, resolved_lang, _BRANCH_FIELDS)
-            for b in self._branches.list_branches(ctx)
+            apply_localized_fields(b, resolved_lang, _BRANCH_FIELDS) for b in list_branches(ctx)
         ]
         categories: list[dict[str, Any]] = []
         products: list[dict[str, Any]] = []
         if ctx.has_module(ModuleKey.COMMERCE):
             categories = [
                 apply_localized_fields(c, resolved_lang, _CATEGORY_FIELDS)
-                for c in self._commerce.list_categories(ctx)
+                for c in list_public_categories(ctx)
             ]
-            raw_products = self._commerce.list_products(ctx)
+            raw_products, _total = list_public_products_for_portal(ctx, active_only=True)
             products = [
-                apply_localized_fields(p, resolved_lang, _PRODUCT_FIELDS)
-                for p in raw_products
-                if p.get("is_active", True) is True
+                apply_localized_fields(p, resolved_lang, _PRODUCT_FIELDS) for p in raw_products
             ]
 
         return {

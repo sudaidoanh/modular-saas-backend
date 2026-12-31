@@ -106,10 +106,15 @@ class SqlAlchemyBranchRepository:
         with company_session(ctx) as session_conn:
             return _query(session_conn)
 
-    def list_branches(self, ctx: CompanyContext) -> list[dict[str, Any]]:
-        with company_session(ctx) as conn:
+    def list_branches(
+        self,
+        ctx: CompanyContext,
+        *,
+        conn: Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        def _query(active_conn: Connection) -> list[dict[str, Any]]:
             models = (
-                orm_session(conn)
+                orm_session(active_conn)
                 .scalars(
                     select(BranchModel).order_by(
                         BranchModel.is_headquarters.desc(),
@@ -119,6 +124,11 @@ class SqlAlchemyBranchRepository:
                 .all()
             )
             return [self._serialize_branch(m) for m in models]
+
+        if conn is not None:
+            return _query(conn)
+        with company_session(ctx) as session_conn:
+            return _query(session_conn)
 
     def list_active_branches(
         self,

@@ -65,7 +65,7 @@ def sample_table_rows_readonly(
     order_sql = ""
     if order_by is not None:
         safe_order = _assert_safe_identifier(order_by, "column")
-        order_sql = f" ORDER BY {safe_order} DESC"
+        order_sql = f" ORDER BY {safe_order} DESC NULLS LAST"
 
     rows = (
         conn.execute(
@@ -76,3 +76,20 @@ def sample_table_rows_readonly(
         .all()
     )
     return [dict(r) for r in rows]
+
+
+def count_table_rows_readonly(
+    conn: Connection,
+    schema_name: str,
+    table_name: str,
+) -> int:
+    """Safely count rows in a tenant table inside a verified read-only transaction."""
+    safe_schema = assert_safe_schema_name(schema_name)
+    safe_table = _assert_safe_identifier(table_name, "table")
+    if not is_transaction_read_only(conn):
+        raise TenantIsolationError(
+            "Fail-closed: count_table_rows_readonly requires a READ ONLY transaction"
+        )
+    if not table_exists(conn, safe_schema, safe_table):
+        return 0
+    return int(conn.execute(text(f"SELECT COUNT(*) FROM {safe_schema}.{safe_table}")).scalar_one())

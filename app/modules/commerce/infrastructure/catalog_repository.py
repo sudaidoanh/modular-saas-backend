@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -20,6 +21,7 @@ from app.shared_kernel.domain.rules import (
     parse_translations_json,
 )
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
 from app.shared_kernel.infrastructure.db.session import company_session
 from app.shared_kernel.infrastructure.security.sanitizers import validate_safe_url
 
@@ -70,10 +72,18 @@ class SqlAlchemyCatalogRepository:
             out["created_at"] = row["created_at"].isoformat()
         return out
 
-    def list_categories(self, ctx: CompanyContext) -> list[dict[str, Any]]:
-        with company_session(ctx) as conn:
+    def list_categories(
+        self,
+        ctx: CompanyContext,
+        *,
+        conn: Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
+            if not table_exists(active_conn, ctx.schema_name, "categories"):
+                return []
             rows = (
-                conn.execute(
+                active_conn.execute(
                     text(
                         "SELECT id, name, slug, description, icon, sort_order, is_visible, "
                         "translations_json, version_lock "
@@ -324,6 +334,8 @@ class SqlAlchemyCatalogRepository:
         ctx: CompanyContext,
         category_slug: str | None = None,
         branch_id: str | None = None,
+        *,
+        conn: Connection | None = None,
     ) -> list[dict[str, Any]]:
         query = (
             "SELECT p.id, p.branch_id, b.name AS branch_name, p.category_id, "
@@ -342,8 +354,13 @@ class SqlAlchemyCatalogRepository:
             query += "AND (p.branch_id = :bid OR p.branch_id IS NULL) "
             params["bid"] = _parse_uuid(branch_id, "branch_id")
         query += "ORDER BY p.created_at DESC"
-        with company_session(ctx) as conn:
-            rows = conn.execute(text(query), params).mappings().all()
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
+            if not table_exists(active_conn, ctx.schema_name, "products") or not table_exists(
+                active_conn, ctx.schema_name, "categories"
+            ):
+                return []
+            rows = active_conn.execute(text(query), params).mappings().all()
             return [self._serialize_product(r) for r in rows]
 
     def list_products_paginated(
@@ -356,6 +373,8 @@ class SqlAlchemyCatalogRepository:
         active_only: bool = False,
         page: int = 1,
         page_size: int = 50,
+        *,
+        conn: Connection | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         from_clause = (
             "FROM products p "
@@ -384,12 +403,19 @@ class SqlAlchemyCatalogRepository:
 
         where_sql = "WHERE " + " AND ".join(where_clauses)
         offset = (page - 1) * page_size
-        with company_session(ctx) as conn:
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
+            if not table_exists(active_conn, ctx.schema_name, "products") or not table_exists(
+                active_conn, ctx.schema_name, "categories"
+            ):
+                return [], 0
             total_count = int(
-                conn.execute(text(f"SELECT COUNT(*) {from_clause}{where_sql}"), params).scalar_one()
+                active_conn.execute(
+                    text(f"SELECT COUNT(*) {from_clause}{where_sql}"), params
+                ).scalar_one()
             )
             rows = (
-                conn.execute(
+                active_conn.execute(
                     text(
                         "SELECT p.id, p.branch_id, b.name AS branch_name, p.category_id, "
                         "c.name AS category_name, c.slug AS category_slug, p.sku, p.name, "
@@ -717,3 +743,53 @@ class SqlAlchemyCatalogRepository:
             res = conn.execute(text("DELETE FROM products WHERE id = :id"), {"id": product_id})
             if res.rowcount == 0:
                 raise NotFoundError("Product not found")
+
+    def list_public_sitemap_products(
+        self,
+        ctx: CompanyContext,
+        *,
+        conn: Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        def _query(active_conn: Connection) -> list[dict[str, Any]]:
+            if not table_exists(active_conn, ctx.schema_name, "products"):
+                return []
+            rows = (
+                active_conn.execute(
+                    text(
+                        "SELECT sku, created_at FROM products "
+                        "WHERE is_active = TRUE ORDER BY created_at DESC"
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            return [{"sku": str(r["sku"]), "updated_at": r["created_at"].isoformat()} for r in rows]
+
+        if conn is not None:
+            return _query(conn)
+        with company_session(ctx) as session_conn:
+            return _query(session_conn)
+
+    def count_catalog_summary(
+        self,
+        ctx: CompanyContext,
+        *,
+        conn: Connection | None = None,
+    ) -> dict[str, int]:
+        def _query(active_conn: Connection) -> dict[str, int]:
+            categories = (
+                int(active_conn.execute(text("SELECT COUNT(*) FROM categories")).scalar_one())
+                if table_exists(active_conn, ctx.schema_name, "categories")
+                else 0
+            )
+            products = (
+                int(active_conn.execute(text("SELECT COUNT(*) FROM products")).scalar_one())
+                if table_exists(active_conn, ctx.schema_name, "products")
+                else 0
+            )
+            return {"categories": categories, "products": products}
+
+        if conn is not None:
+            return _query(conn)
+        with company_session(ctx) as session_conn:
+            return _query(session_conn)
