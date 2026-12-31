@@ -24,14 +24,28 @@ See [`docs/DOMAINS.md`](./docs/DOMAINS.md) for full domain classification, the F
 ### 22-Table `FORCE ROW LEVEL SECURITY`
 Every tenant schema (`company_<slug>`) enforces 3-layer isolation across all **22 tenant tables** (including `audit_logs` and `outbox_events`): dedicated schema `search_path`, restricted `app_runtime` (`NOBYPASSRLS`) role, and PostgreSQL `FORCE ROW LEVEL SECURITY`. Verify live at `GET /api/admin/isolation-proof`.
 
-### Tenant-Aware Migrations (`migration_cli`)
-Versioned, idempotent DDL migrations tracked in `public.schema_migration_history` across the control plane (`public`) and every company schema (active and suspended):
+### Multi-Tenant Alembic Migrations (`alembic` & `migration_cli`)
+Schema evolution is managed by **Alembic** across independent revision branches (`control` on `public`, `company` core tables on `company_<slug>`, and 7 a-la-carte `module_*` branches), executing tenant DDL fail-closed as `msb_owner` with zero `app_runtime` privileges on `alembic_version` and synced with `public.schema_migration_history`:
 
 ```bash
+# Inspect all 9 independent Alembic branch heads (control, company, + 7 modules)
+alembic heads
+
+# Run control-plane migrations (msb_admin -> public)
+alembic -x scope=control upgrade control@head
+
+# Run company core & per-module migrations (msb_owner -> company_<slug>)
+alembic -x scope=company -x schema=company_kuro_group upgrade company@head
+alembic -x scope=company -x schema=company_kuro_group upgrade module_commerce@head
+alembic -x scope=company -x schema=company_kuro_group current
+
+# Kubernetes pre-deploy Job & operator JSON CLI (control + all active/suspended tenants)
 python -m app.shared_kernel.infrastructure.db.migration_cli
+python -m app.shared_kernel.infrastructure.db.migration_cli --status
+python -m app.shared_kernel.infrastructure.db.migration_cli --heads
 ```
 
-Platform operators can also inspect or trigger migrations via `GET /api/platform/migrations/status` and `POST /api/platform/migrations/run`.
+Platform operators can also inspect or trigger control-plane migrations via `GET /api/platform/migrations/status` and `POST /api/platform/migrations/run`.
 
 ### Audit & Transactional Outbox Worker (`outbox_worker_cli`)
 Domain mutations record tenant-scoped `audit_logs` and enqueue durable `outbox_events` inside the same database transaction. The outbox relay worker claims pending events using `FOR UPDATE SKIP LOCKED` with retry and dead-letter handling:

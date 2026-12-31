@@ -11,6 +11,10 @@ from sqlalchemy import text
 from app.shared_kernel.domain.constants import DB_OWNER_ROLE, ModuleKey
 from app.shared_kernel.domain.ports import MailPort
 from app.shared_kernel.domain.rules import RETENTION_WARNING_DAYS, days_remaining_until
+from app.shared_kernel.infrastructure.db.alembic_runner import (
+    downgrade_schema,
+    get_alembic_revisions,
+)
 from app.shared_kernel.infrastructure.db.company_ddl import (
     MODULE_PROVISION_ORDER,
     drop_company_module_tables,
@@ -290,6 +294,14 @@ class SqlAlchemyOwnerRetentionRepository:
                 if not locked_mod:
                     continue
                 dropped = drop_company_module_tables(conn, schema_name, ModuleKey(mcode))
+                applied_revs = get_alembic_revisions(conn, schema_name)
+                if any(rev.startswith(f"mod_{mcode}_") for rev in applied_revs):
+                    downgrade_schema(
+                        conn,
+                        "company",
+                        f"module_{mcode}@base",
+                        schema_name=schema_name,
+                    )
                 conn.execute(
                     text(
                         "UPDATE public.company_module_subscriptions "
