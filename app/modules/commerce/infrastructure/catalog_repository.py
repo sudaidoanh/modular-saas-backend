@@ -1,13 +1,18 @@
 from __future__ import annotations
 
-import json
+from collections.abc import Iterable
 from contextlib import nullcontext
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import Connection, RowMapping, text
+from sqlalchemy import Connection, delete, func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.sql.elements import ColumnElement
 
+from app.modules.commerce.infrastructure.models import CategoryModel, ProductModel
+from app.modules.inventory import public as inventory_public
+from app.organization.branches import public as branches_public
 from app.shared_kernel.domain.constants import ModuleKey
 from app.shared_kernel.domain.exceptions import (
     ConflictError,
@@ -21,6 +26,7 @@ from app.shared_kernel.domain.rules import (
     parse_translations_json,
 )
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
 from app.shared_kernel.infrastructure.db.session import company_session
 from app.shared_kernel.infrastructure.security.sanitizers import validate_safe_url
@@ -35,42 +41,63 @@ def _parse_uuid(value: str, field_name: str) -> UUID:
 
 class SqlAlchemyCatalogRepository:
     @staticmethod
-    def _serialize_category(row: RowMapping) -> dict[str, Any]:
+    def _serialize_category(model: CategoryModel) -> dict[str, Any]:
         return {
-            "id": str(row["id"]),
-            "name": str(row["name"]),
-            "slug": str(row["slug"]),
-            "description": str(row["description"] or ""),
-            "icon": str(row["icon"]),
-            "sort_order": int(row["sort_order"]),
-            "is_visible": bool(row["is_visible"]),
-            "translations": parse_translations_json(row["translations_json"]),
-            "version_lock": int(row["version_lock"]),
+            "id": str(model.id),
+            "name": str(model.name),
+            "slug": str(model.slug),
+            "description": str(model.description or ""),
+            "icon": str(model.icon),
+            "sort_order": int(model.sort_order),
+            "is_visible": bool(model.is_visible),
+            "translations": parse_translations_json(model.translations_json),
+            "version_lock": int(model.version_lock),
         }
 
     @staticmethod
-    def _serialize_product(row: RowMapping, *, include_created_at: bool = False) -> dict[str, Any]:
+    def _serialize_product(
+        model: ProductModel,
+        *,
+        branch_name: str | None,
+        category_name: str | None,
+        category_slug: str | None,
+        include_created_at: bool = False,
+    ) -> dict[str, Any]:
         out: dict[str, Any] = {
-            "id": str(row["id"]),
-            "branch_id": str(row["branch_id"]) if row["branch_id"] else None,
-            "branch_name": row["branch_name"],
-            "category_id": str(row["category_id"]) if row["category_id"] else None,
-            "category_name": row["category_name"],
-            "category_slug": row["category_slug"],
-            "sku": str(row["sku"]),
-            "name": str(row["name"]),
-            "description": str(row["description"] or ""),
-            "price_cents": int(row["price_cents"]),
-            "currency": str(row["currency"]),
-            "stock_qty": int(row["stock_qty"]),
-            "image_url": str(row["image_url"] or ""),
-            "is_active": bool(row["is_active"]),
-            "translations": parse_translations_json(row["translations_json"]),
-            "version_lock": int(row["version_lock"]),
+            "id": str(model.id),
+            "branch_id": str(model.branch_id) if model.branch_id else None,
+            "branch_name": branch_name,
+            "category_id": str(model.category_id) if model.category_id else None,
+            "category_name": category_name,
+            "category_slug": category_slug,
+            "sku": str(model.sku),
+            "name": str(model.name),
+            "description": str(model.description or ""),
+            "price_cents": int(model.price_cents),
+            "currency": str(model.currency),
+            "stock_qty": int(model.stock_qty),
+            "image_url": str(model.image_url or ""),
+            "is_active": bool(model.is_active),
+            "translations": parse_translations_json(model.translations_json),
+            "version_lock": int(model.version_lock),
         }
-        if include_created_at and "created_at" in row:
-            out["created_at"] = row["created_at"].isoformat()
+        if include_created_at:
+            out["created_at"] = model.created_at.isoformat()
         return out
+
+    @staticmethod
+    def _serialize_product_brief(model: ProductModel) -> dict[str, Any]:
+        return {
+            "id": str(model.id),
+            "branch_id": str(model.branch_id) if model.branch_id else None,
+            "category_id": str(model.category_id) if model.category_id else None,
+            "sku": str(model.sku),
+            "name": str(model.name),
+            "price_cents": int(model.price_cents),
+            "currency": str(model.currency),
+            "stock_qty": int(model.stock_qty),
+            "is_active": bool(model.is_active),
+        }
 
     def list_categories(
         self,
@@ -82,18 +109,17 @@ class SqlAlchemyCatalogRepository:
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "categories"):
                 return []
-            rows = (
-                active_conn.execute(
-                    text(
-                        "SELECT id, name, slug, description, icon, sort_order, is_visible, "
-                        "translations_json, version_lock "
-                        "FROM categories ORDER BY sort_order ASC, name ASC"
+            models = (
+                orm_session(active_conn)
+                .scalars(
+                    select(CategoryModel).order_by(
+                        CategoryModel.sort_order.asc(),
+                        CategoryModel.name.asc(),
                     )
                 )
-                .mappings()
                 .all()
             )
-            return [self._serialize_category(r) for r in rows]
+            return [self._serialize_category(m) for m in models]
 
     def list_categories_paginated(
         self,
@@ -104,57 +130,43 @@ class SqlAlchemyCatalogRepository:
         page: int = 1,
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
-        where_clauses = ["1=1"]
-        params: dict[str, Any] = {}
+        conditions: list[ColumnElement[bool]] = []
         clean_q = q.strip() if q else ""
         if clean_q:
             pattern = f"%{clean_q}%"
-            where_clauses.append("(name ILIKE :q_name OR slug ILIKE :q_slug)")
-            params["q_name"] = pattern
-            params["q_slug"] = pattern
+            conditions.append(
+                or_(CategoryModel.name.ilike(pattern), CategoryModel.slug.ilike(pattern))
+            )
         if is_visible is not None:
-            where_clauses.append("is_visible = :vis_val")
-            params["vis_val"] = is_visible
+            conditions.append(CategoryModel.is_visible.is_(is_visible))
 
-        where_sql = "WHERE " + " AND ".join(where_clauses)
         offset = (page - 1) * page_size
         with company_session(ctx) as conn:
+            db = orm_session(conn)
             total_count = int(
-                conn.execute(
-                    text(f"SELECT COUNT(*) FROM categories {where_sql}"), params
-                ).scalar_one()
+                db.scalar(select(func.count()).select_from(CategoryModel).where(*conditions)) or 0
             )
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT id, name, slug, description, icon, sort_order, is_visible, "
-                        f"translations_json, version_lock FROM categories {where_sql} "
-                        "ORDER BY sort_order ASC, name ASC, id ASC "
-                        "LIMIT :limit_val OFFSET :offset_val"
-                    ),
-                    {**params, "limit_val": page_size, "offset_val": offset},
+            models = db.scalars(
+                select(CategoryModel)
+                .where(*conditions)
+                .order_by(
+                    CategoryModel.sort_order.asc(),
+                    CategoryModel.name.asc(),
+                    CategoryModel.id.asc(),
                 )
-                .mappings()
-                .all()
-            )
-            return [self._serialize_category(r) for r in rows], total_count
+                .limit(page_size)
+                .offset(offset)
+            ).all()
+            return [self._serialize_category(m) for m in models], total_count
 
     def get_category(self, ctx: CompanyContext, category_id: UUID) -> dict[str, Any]:
         with company_session(ctx) as conn:
-            row = (
-                conn.execute(
-                    text(
-                        "SELECT id, name, slug, description, icon, sort_order, is_visible, "
-                        "translations_json, version_lock FROM categories WHERE id = :cat_id"
-                    ),
-                    {"cat_id": category_id},
-                )
-                .mappings()
-                .first()
+            model = orm_session(conn).scalar(
+                select(CategoryModel).where(CategoryModel.id == category_id)
             )
-            if not row:
+            if model is None:
                 raise NotFoundError("Category not found")
-            return self._serialize_category(row)
+            return self._serialize_category(model)
 
     def create_category(self, ctx: CompanyContext, data: dict[str, Any]) -> dict[str, Any]:
         cid = uuid4()
@@ -163,26 +175,21 @@ class SqlAlchemyCatalogRepository:
         )
         try:
             with company_session(ctx) as conn:
-                conn.execute(
-                    text(
-                        "INSERT INTO categories "
-                        "(id, company_id, name, slug, description, icon, sort_order, is_visible, "
-                        "translations_json) "
-                        "VALUES (:id, :cid, :name, :slug, :desc, :icon, :sort, :vis, "
-                        "CAST(:trans AS jsonb))"
-                    ),
-                    {
-                        "id": cid,
-                        "cid": ctx.company_id,
-                        "name": str(data["name"]).strip(),
-                        "slug": str(data["slug"]).strip().lower(),
-                        "desc": str(data.get("description", "")),
-                        "icon": str(data.get("icon", "tag")),
-                        "sort": int(data.get("sort_order", 0)),
-                        "vis": bool(data.get("is_visible", True)),
-                        "trans": json.dumps(normalized_translations),
-                    },
+                db = orm_session(conn)
+                db.add(
+                    CategoryModel(
+                        id=cid,
+                        company_id=ctx.company_id,
+                        name=str(data["name"]).strip(),
+                        slug=str(data["slug"]).strip().lower(),
+                        description=str(data.get("description", "")),
+                        icon=str(data.get("icon", "tag")),
+                        sort_order=int(data.get("sort_order", 0)),
+                        is_visible=bool(data.get("is_visible", True)),
+                        translations_json=normalized_translations,
+                    )
                 )
+                db.flush()
         except IntegrityError as exc:
             raise ConflictError(f"Category slug '{data['slug']}' already exists") from exc
         return {
@@ -197,99 +204,66 @@ class SqlAlchemyCatalogRepository:
     ) -> dict[str, Any]:
         try:
             with company_session(ctx) as conn:
-                existing = (
-                    conn.execute(
-                        text(
-                            "SELECT id, name, slug, description, icon, sort_order, is_visible, "
-                            "translations_json, version_lock FROM categories WHERE id = :cat_id"
-                        ),
-                        {"cat_id": category_id},
-                    )
-                    .mappings()
-                    .first()
-                )
-                if not existing:
+                db = orm_session(conn)
+                existing = db.scalar(select(CategoryModel).where(CategoryModel.id == category_id))
+                if existing is None:
                     raise NotFoundError("Category not found")
 
-                set_clauses: list[str] = []
-                params: dict[str, Any] = {"cat_id": category_id}
+                values: dict[str, Any] = {}
 
                 if data.get("name") is not None:
                     clean_name = str(data["name"]).strip()
                     if len(clean_name) < 2:
                         raise ValidationError("Category name must be at least 2 characters")
-                    set_clauses.append("name = :name_val")
-                    params["name_val"] = clean_name
+                    values["name"] = clean_name
 
                 if data.get("slug") is not None:
                     clean_slug = str(data["slug"]).strip().lower()
                     if len(clean_slug) < 2:
                         raise ValidationError("Category slug must be at least 2 characters")
-                    set_clauses.append("slug = :slug_val")
-                    params["slug_val"] = clean_slug
+                    values["slug"] = clean_slug
 
                 if data.get("description") is not None:
-                    set_clauses.append("description = :desc_val")
-                    params["desc_val"] = str(data["description"])
+                    values["description"] = str(data["description"])
 
                 if data.get("sort_order") is not None:
-                    set_clauses.append("sort_order = :sort_val")
-                    params["sort_val"] = int(data["sort_order"])
+                    values["sort_order"] = int(data["sort_order"])
 
                 if data.get("is_visible") is not None:
-                    set_clauses.append("is_visible = :vis_val")
-                    params["vis_val"] = bool(data["is_visible"])
+                    values["is_visible"] = bool(data["is_visible"])
 
                 if "translations" in data and data["translations"] is not None:
-                    norm_trans = normalize_translations(
+                    values["translations_json"] = normalize_translations(
                         data["translations"], CATEGORY_TRANSLATION_FIELDS
                     )
-                    set_clauses.append("translations_json = CAST(:trans_val AS jsonb)")
-                    params["trans_val"] = json.dumps(norm_trans)
 
                 expected_version = data.get("version_lock")
-                if not set_clauses:
-                    if expected_version is not None and int(existing["version_lock"]) != int(
+                if not values:
+                    if expected_version is not None and int(existing.version_lock) != int(
                         expected_version
                     ):
                         raise ConflictError(
                             f"Stale record version: expected v{expected_version}, "
-                            f"current v{int(existing['version_lock'])} — reload and retry"
+                            f"current v{int(existing.version_lock)} — reload and retry"
                         )
                     return self._serialize_category(existing)
 
-                set_clauses.append("version_lock = version_lock + 1")
-                where_sql = "WHERE id = :cat_id"
+                values["version_lock"] = CategoryModel.version_lock + 1
+                upd_stmt = update(CategoryModel).where(CategoryModel.id == category_id)
                 if expected_version is not None:
-                    where_sql += " AND version_lock = :expected_version"
-                    params["expected_version"] = int(expected_version)
-
-                updated = (
-                    conn.execute(
-                        text(
-                            f"UPDATE categories SET {', '.join(set_clauses)} "
-                            f"{where_sql} "
-                            "RETURNING id, name, slug, description, icon, sort_order, is_visible, "
-                            "translations_json, version_lock"
-                        ),
-                        params,
-                    )
-                    .mappings()
-                    .first()
+                    upd_stmt = upd_stmt.where(CategoryModel.version_lock == int(expected_version))
+                updated = db.scalar(
+                    upd_stmt.values(**values).returning(CategoryModel),
+                    execution_options={"populate_existing": True},
                 )
-                if not updated:
-                    cur = (
-                        conn.execute(
-                            text("SELECT version_lock FROM categories WHERE id = :cat_id"),
-                            {"cat_id": category_id},
-                        )
-                        .mappings()
-                        .first()
+                if updated is None:
+                    cur_ver = db.scalar(
+                        select(CategoryModel.version_lock).where(CategoryModel.id == category_id)
                     )
-                    if cur:
+                    if cur_ver is not None:
                         raise ConflictError(
                             f"Stale record version: expected v{expected_version}, "
-                            f"current v{int(cur['version_lock'])} — reload and retry"
+                            f"current v{int(cur_ver)} — reload and retry"
                         )
                     raise NotFoundError("Category not found")
                 return self._serialize_category(updated)
@@ -298,36 +272,61 @@ class SqlAlchemyCatalogRepository:
 
     def delete_category(self, ctx: CompanyContext, category_id: UUID) -> None:
         with company_session(ctx) as conn:
-            res = conn.execute(text("DELETE FROM categories WHERE id = :id"), {"id": category_id})
-            if res.rowcount == 0:
+            deleted = orm_session(conn).scalar(
+                delete(CategoryModel)
+                .where(CategoryModel.id == category_id)
+                .returning(CategoryModel.id)
+            )
+            if deleted is None:
                 raise NotFoundError("Category not found")
 
-    @staticmethod
-    def _fetch_product_by_id(conn: Connection, product_id: UUID) -> dict[str, Any]:
-        row = (
-            conn.execute(
-                text(
-                    "SELECT p.id, p.branch_id, b.name AS branch_name, p.category_id, "
-                    "c.name AS category_name, c.slug AS category_slug, p.sku, p.name, "
-                    "p.description, p.price_cents, p.currency, p.stock_qty, p.image_url, "
-                    "p.is_active, p.translations_json, p.version_lock "
-                    "FROM products p "
-                    "LEFT JOIN categories c ON c.id = p.category_id "
-                    "LEFT JOIN branches b ON b.id = p.branch_id "
-                    "WHERE p.id = :prod_id"
+    def _enrich_product_rows(
+        self,
+        ctx: CompanyContext,
+        conn: Connection,
+        rows: list[tuple[ProductModel, str | None, str | None]],
+        *,
+        include_created_at: bool = False,
+    ) -> list[dict[str, Any]]:
+        branch_ids = [prod.branch_id for prod, _cn, _cs in rows if prod.branch_id is not None]
+        branches_by_id = (
+            branches_public.get_branches_by_ids(ctx, branch_ids, conn=conn) if branch_ids else {}
+        )
+        return [
+            self._serialize_product(
+                prod,
+                branch_name=(
+                    str(branches_by_id[prod.branch_id]["name"])
+                    if prod.branch_id in branches_by_id
+                    else None
                 ),
-                {"prod_id": product_id},
+                category_name=cat_name,
+                category_slug=cat_slug,
+                include_created_at=include_created_at,
             )
-            .mappings()
+            for prod, cat_name, cat_slug in rows
+        ]
+
+    def _fetch_product_by_id(
+        self, ctx: CompanyContext, conn: Connection, product_id: UUID
+    ) -> dict[str, Any]:
+        row = (
+            orm_session(conn)
+            .execute(
+                select(ProductModel, CategoryModel.name, CategoryModel.slug)
+                .outerjoin(CategoryModel, CategoryModel.id == ProductModel.category_id)
+                .where(ProductModel.id == product_id)
+            )
             .first()
         )
-        if not row:
+        if row is None:
             raise NotFoundError("Product not found")
-        return SqlAlchemyCatalogRepository._serialize_product(row)
+        prod, cat_name, cat_slug = row
+        return self._enrich_product_rows(ctx, conn, [(prod, cat_name, cat_slug)])[0]
 
     def get_product(self, ctx: CompanyContext, product_id: UUID) -> dict[str, Any]:
         with company_session(ctx) as conn:
-            return self._fetch_product_by_id(conn, product_id)
+            return self._fetch_product_by_id(ctx, conn, product_id)
 
     def list_products(
         self,
@@ -337,31 +336,33 @@ class SqlAlchemyCatalogRepository:
         *,
         conn: Connection | None = None,
     ) -> list[dict[str, Any]]:
-        query = (
-            "SELECT p.id, p.branch_id, b.name AS branch_name, p.category_id, "
-            "c.name AS category_name, c.slug AS category_slug, p.sku, p.name, p.description, "
-            "p.price_cents, p.currency, p.stock_qty, p.image_url, p.is_active, "
-            "p.translations_json, p.version_lock "
-            "FROM products p "
-            "LEFT JOIN categories c ON c.id = p.category_id "
-            "LEFT JOIN branches b ON b.id = p.branch_id WHERE 1=1 "
-        )
-        params: dict[str, Any] = {}
+        conditions: list[ColumnElement[bool]] = []
         if category_slug:
-            query += "AND c.slug = :cslug "
-            params["cslug"] = category_slug
+            conditions.append(CategoryModel.slug == category_slug)
         if branch_id:
-            query += "AND (p.branch_id = :bid OR p.branch_id IS NULL) "
-            params["bid"] = _parse_uuid(branch_id, "branch_id")
-        query += "ORDER BY p.created_at DESC"
+            bid = _parse_uuid(branch_id, "branch_id")
+            conditions.append(or_(ProductModel.branch_id == bid, ProductModel.branch_id.is_(None)))
+
         cm = nullcontext(conn) if conn is not None else company_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "products") or not table_exists(
                 active_conn, ctx.schema_name, "categories"
             ):
                 return []
-            rows = active_conn.execute(text(query), params).mappings().all()
-            return [self._serialize_product(r) for r in rows]
+            rows = (
+                orm_session(active_conn)
+                .execute(
+                    select(ProductModel, CategoryModel.name, CategoryModel.slug)
+                    .outerjoin(CategoryModel, CategoryModel.id == ProductModel.category_id)
+                    .where(*conditions)
+                    .order_by(ProductModel.created_at.desc())
+                )
+                .all()
+            )
+            typed_rows: list[tuple[ProductModel, str | None, str | None]] = [
+                (r[0], r[1], r[2]) for r in rows
+            ]
+            return self._enrich_product_rows(ctx, active_conn, typed_rows)
 
     def list_products_paginated(
         self,
@@ -376,32 +377,23 @@ class SqlAlchemyCatalogRepository:
         *,
         conn: Connection | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
-        from_clause = (
-            "FROM products p "
-            "LEFT JOIN categories c ON c.id = p.category_id "
-            "LEFT JOIN branches b ON b.id = p.branch_id "
-        )
-        where_clauses = ["1=1"]
-        params: dict[str, Any] = {}
+        conditions: list[ColumnElement[bool]] = []
         if active_only:
-            where_clauses.append("p.is_active = TRUE")
+            conditions.append(ProductModel.is_active.is_(True))
         if category_slug:
-            where_clauses.append("c.slug = :cslug")
-            params["cslug"] = category_slug.strip().lower()
+            conditions.append(CategoryModel.slug == category_slug.strip().lower())
         if category_id:
-            where_clauses.append("p.category_id = :catid")
-            params["catid"] = _parse_uuid(category_id, "category_id")
+            conditions.append(ProductModel.category_id == _parse_uuid(category_id, "category_id"))
         if branch_id:
-            where_clauses.append("(p.branch_id = :bid OR p.branch_id IS NULL)")
-            params["bid"] = _parse_uuid(branch_id, "branch_id")
+            bid = _parse_uuid(branch_id, "branch_id")
+            conditions.append(or_(ProductModel.branch_id == bid, ProductModel.branch_id.is_(None)))
         clean_q = q.strip() if q else ""
         if clean_q:
             pattern = f"%{clean_q}%"
-            where_clauses.append("(p.name ILIKE :q_name OR p.sku ILIKE :q_sku)")
-            params["q_name"] = pattern
-            params["q_sku"] = pattern
+            conditions.append(
+                or_(ProductModel.name.ilike(pattern), ProductModel.sku.ilike(pattern))
+            )
 
-        where_sql = "WHERE " + " AND ".join(where_clauses)
         offset = (page - 1) * page_size
         cm = nullcontext(conn) if conn is not None else company_session(ctx)
         with cm as active_conn:
@@ -409,107 +401,81 @@ class SqlAlchemyCatalogRepository:
                 active_conn, ctx.schema_name, "categories"
             ):
                 return [], 0
+            db = orm_session(active_conn)
             total_count = int(
-                active_conn.execute(
-                    text(f"SELECT COUNT(*) {from_clause}{where_sql}"), params
-                ).scalar_one()
-            )
-            rows = (
-                active_conn.execute(
-                    text(
-                        "SELECT p.id, p.branch_id, b.name AS branch_name, p.category_id, "
-                        "c.name AS category_name, c.slug AS category_slug, p.sku, p.name, "
-                        "p.description, p.price_cents, p.currency, p.stock_qty, p.image_url, "
-                        "p.is_active, p.translations_json, p.version_lock "
-                        f"{from_clause}{where_sql} "
-                        "ORDER BY p.created_at DESC, p.id ASC LIMIT :limit_val OFFSET :offset_val"
-                    ),
-                    {**params, "limit_val": page_size, "offset_val": offset},
+                db.scalar(
+                    select(func.count())
+                    .select_from(ProductModel)
+                    .outerjoin(CategoryModel, CategoryModel.id == ProductModel.category_id)
+                    .where(*conditions)
                 )
-                .mappings()
-                .all()
+                or 0
             )
-            return [self._serialize_product(r) for r in rows], total_count
+            rows = db.execute(
+                select(ProductModel, CategoryModel.name, CategoryModel.slug)
+                .outerjoin(CategoryModel, CategoryModel.id == ProductModel.category_id)
+                .where(*conditions)
+                .order_by(ProductModel.created_at.desc(), ProductModel.id.asc())
+                .limit(page_size)
+                .offset(offset)
+            ).all()
+            typed_rows: list[tuple[ProductModel, str | None, str | None]] = [
+                (r[0], r[1], r[2]) for r in rows
+            ]
+            return self._enrich_product_rows(ctx, active_conn, typed_rows), total_count
 
     def get_public_product_by_sku(
         self, ctx: CompanyContext, sku: str
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         with company_session(ctx) as conn:
             row = (
-                conn.execute(
-                    text(
-                        "SELECT p.id, p.branch_id, b.name AS branch_name, p.category_id, "
-                        "c.name AS category_name, c.slug AS category_slug, p.sku, p.name, "
-                        "p.description, p.price_cents, p.currency, p.stock_qty, p.image_url, "
-                        "p.is_active, p.translations_json, p.version_lock, p.created_at "
-                        "FROM products p "
-                        "LEFT JOIN categories c ON c.id = p.category_id "
-                        "LEFT JOIN branches b ON b.id = p.branch_id "
-                        "WHERE upper(p.sku) = upper(:sku) AND p.is_active = TRUE"
-                    ),
-                    {"sku": sku.strip()},
+                orm_session(conn)
+                .execute(
+                    select(ProductModel, CategoryModel.name, CategoryModel.slug)
+                    .outerjoin(CategoryModel, CategoryModel.id == ProductModel.category_id)
+                    .where(
+                        func.upper(ProductModel.sku) == sku.strip().upper(),
+                        ProductModel.is_active.is_(True),
+                    )
                 )
-                .mappings()
                 .first()
             )
-            if not row:
+            if row is None:
                 raise NotFoundError(f"Product '{sku}' not found")
-
-            stock_rows: list[Any] = []
+            prod, cat_name, cat_slug = row
+            product = self._enrich_product_rows(
+                ctx, conn, [(prod, cat_name, cat_slug)], include_created_at=True
+            )[0]
+            branch_stock: list[dict[str, Any]] = []
             if ctx.has_module(ModuleKey.INVENTORY):
-                stock_rows = list(
-                    conn.execute(
-                        text(
-                            "SELECT bi.branch_id, b.name AS branch_name, b.city, bi.stock_qty "
-                            "FROM branch_inventory bi "
-                            "JOIN branches b ON b.id = bi.branch_id "
-                            "WHERE bi.product_id = :pid AND b.is_active = TRUE "
-                            "ORDER BY b.is_headquarters DESC, b.name ASC"
-                        ),
-                        {"pid": row["id"]},
-                    )
-                    .mappings()
-                    .all()
+                branch_stock = inventory_public.list_product_branch_stocks(
+                    ctx, product_id=prod.id, conn=conn
                 )
-            product = self._serialize_product(row, include_created_at=True)
-            branch_stock = [
-                {
-                    "branch_id": str(sr["branch_id"]),
-                    "branch_name": str(sr["branch_name"]),
-                    "city": str(sr["city"]),
-                    "stock_qty": int(sr["stock_qty"]),
-                }
-                for sr in stock_rows
-            ]
             return product, branch_stock
 
     def list_active_product_skus(self, ctx: CompanyContext) -> list[dict[str, Any]]:
         with company_session(ctx) as conn:
             rows = (
-                conn.execute(
-                    text(
-                        "SELECT sku, created_at FROM products "
-                        "WHERE is_active = TRUE ORDER BY created_at DESC"
-                    )
+                orm_session(conn)
+                .execute(
+                    select(ProductModel.sku, ProductModel.created_at)
+                    .where(ProductModel.is_active.is_(True))
+                    .order_by(ProductModel.created_at.desc())
                 )
-                .mappings()
                 .all()
             )
-            return [{"sku": str(r["sku"]), "updated_at": r["created_at"].isoformat()} for r in rows]
+            return [{"sku": str(r[0]), "updated_at": r[1].isoformat()} for r in rows]
 
     def get_product_branch_id(self, ctx: CompanyContext, product_id: UUID) -> str | None:
         with company_session(ctx) as conn:
             row = (
-                conn.execute(
-                    text("SELECT branch_id FROM products WHERE id = :prod_id"),
-                    {"prod_id": product_id},
-                )
-                .mappings()
+                orm_session(conn)
+                .execute(select(ProductModel.branch_id).where(ProductModel.id == product_id))
                 .first()
             )
-            if not row:
+            if row is None:
                 raise NotFoundError("Product not found")
-            return str(row["branch_id"]) if row["branch_id"] is not None else None
+            return str(row[0]) if row[0] is not None else None
 
     def create_product(self, ctx: CompanyContext, data: dict[str, Any]) -> dict[str, Any]:
         pid = uuid4()
@@ -529,55 +495,36 @@ class SqlAlchemyCatalogRepository:
         )
         try:
             with company_session(ctx) as conn:
-                conn.execute(
-                    text(
-                        "INSERT INTO products (id, company_id, branch_id, category_id, sku, name, "
-                        "description, price_cents, stock_qty, image_url, translations_json) "
-                        "VALUES (:id, :cid, :bid, :catid, :sku, :name, :desc, :price, :stock, "
-                        ":img, CAST(:trans AS jsonb))"
-                    ),
-                    {
-                        "id": pid,
-                        "cid": ctx.company_id,
-                        "bid": branch_id,
-                        "catid": cat_id,
-                        "sku": str(data["sku"]).strip().upper(),
-                        "name": str(data["name"]).strip(),
-                        "desc": str(data.get("description", "")),
-                        "price": int(data["price_cents"]),
-                        "stock": stock_qty,
-                        "img": image_url,
-                        "trans": json.dumps(normalized_translations),
-                    },
+                db = orm_session(conn)
+                db.add(
+                    ProductModel(
+                        id=pid,
+                        company_id=ctx.company_id,
+                        branch_id=branch_id,
+                        category_id=cat_id,
+                        sku=str(data["sku"]).strip().upper(),
+                        name=str(data["name"]).strip(),
+                        description=str(data.get("description", "")),
+                        price_cents=int(data["price_cents"]),
+                        stock_qty=stock_qty,
+                        image_url=image_url,
+                        translations_json=normalized_translations,
+                    )
                 )
+                db.flush()
                 if ctx.has_module(ModuleKey.INVENTORY):
                     inv_branch_id = branch_id
                     if inv_branch_id is None:
-                        default_branch = conn.execute(
-                            text(
-                                "SELECT id FROM branches "
-                                "WHERE is_active = TRUE "
-                                "ORDER BY is_headquarters DESC, created_at ASC LIMIT 1"
-                            )
-                        ).first()
-                        if default_branch:
-                            inv_branch_id = UUID(str(default_branch[0]))
+                        default_branch = branches_public.get_default_branch(ctx, conn=conn)
+                        if default_branch is not None:
+                            inv_branch_id = UUID(str(default_branch["id"]))
                     if inv_branch_id is not None:
-                        conn.execute(
-                            text(
-                                "INSERT INTO branch_inventory "
-                                "(id, company_id, branch_id, product_id, stock_qty) "
-                                "VALUES (:id, :cid, :bid, :pid, :qty) "
-                                "ON CONFLICT (branch_id, product_id) "
-                                "DO UPDATE SET stock_qty = EXCLUDED.stock_qty, updated_at = NOW()"
-                            ),
-                            {
-                                "id": uuid4(),
-                                "cid": ctx.company_id,
-                                "bid": inv_branch_id,
-                                "pid": pid,
-                                "qty": stock_qty,
-                            },
+                        inventory_public.ensure_initial_stock(
+                            ctx,
+                            product_id=pid,
+                            branch_id=inv_branch_id,
+                            stock_qty=stock_qty,
+                            conn=conn,
                         )
         except IntegrityError as exc:
             raise ConflictError(f"SKU '{data['sku']}' already exists") from exc
@@ -594,37 +541,25 @@ class SqlAlchemyCatalogRepository:
     ) -> dict[str, Any]:
         try:
             with company_session(ctx) as conn:
-                existing = (
-                    conn.execute(
-                        text(
-                            "SELECT id, branch_id, version_lock "
-                            "FROM products WHERE id = :prod_id FOR UPDATE"
-                        ),
-                        {"prod_id": product_id},
-                    )
-                    .mappings()
-                    .first()
+                db = orm_session(conn)
+                existing = db.scalar(
+                    select(ProductModel).where(ProductModel.id == product_id).with_for_update()
                 )
-                if not existing:
+                if existing is None:
                     raise NotFoundError("Product not found")
 
-                target_branch: UUID | None = (
-                    UUID(str(existing["branch_id"])) if existing["branch_id"] is not None else None
-                )
-                set_clauses: list[str] = []
-                params: dict[str, Any] = {"prod_id": product_id}
+                target_branch: UUID | None = existing.branch_id
+                values: dict[str, Any] = {}
                 explicit_stock: int | None = None
 
                 if data.get("name") is not None:
                     clean_name = str(data["name"]).strip()
                     if len(clean_name) < 2:
                         raise ValidationError("Product name must be at least 2 characters")
-                    set_clauses.append("name = :name_val")
-                    params["name_val"] = clean_name
+                    values["name"] = clean_name
 
                 if data.get("description") is not None:
-                    set_clauses.append("description = :desc_val")
-                    params["desc_val"] = str(data["description"])
+                    values["description"] = str(data["description"])
 
                 if "branch_id" in data:
                     branch_val = (
@@ -632,8 +567,7 @@ class SqlAlchemyCatalogRepository:
                         if data["branch_id"] is not None
                         else None
                     )
-                    set_clauses.append("branch_id = :branch_id_val")
-                    params["branch_id_val"] = branch_val
+                    values["branch_id"] = branch_val
                     target_branch = branch_val
 
                 if "category_id" in data:
@@ -642,64 +576,55 @@ class SqlAlchemyCatalogRepository:
                         if data["category_id"] is not None
                         else None
                     )
-                    set_clauses.append("category_id = :category_id_val")
-                    params["category_id_val"] = cat_val
+                    values["category_id"] = cat_val
 
                 if data.get("price_cents") is not None:
                     price = int(data["price_cents"])
                     if price < 0:
                         raise ValidationError("price_cents must be >= 0")
-                    set_clauses.append("price_cents = :price_val")
-                    params["price_val"] = price
+                    values["price_cents"] = price
 
                 if data.get("stock_qty") is not None:
                     stock = int(data["stock_qty"])
                     if stock < 0:
                         raise ValidationError("stock_qty must be >= 0")
-                    set_clauses.append("stock_qty = :stock_val")
-                    params["stock_val"] = stock
+                    values["stock_qty"] = stock
                     explicit_stock = stock
 
                 if "image_url" in data:
                     safe_img = validate_safe_url(
                         data["image_url"], "image_url", allow_relative=True
                     )
-                    set_clauses.append("image_url = :img_val")
-                    params["img_val"] = safe_img or ""
+                    values["image_url"] = safe_img or ""
 
                 if data.get("is_active") is not None:
-                    set_clauses.append("is_active = :active_val")
-                    params["active_val"] = bool(data["is_active"])
+                    values["is_active"] = bool(data["is_active"])
 
                 if "translations" in data and data["translations"] is not None:
-                    norm_trans = normalize_translations(
+                    values["translations_json"] = normalize_translations(
                         data["translations"], PRODUCT_TRANSLATION_FIELDS
                     )
-                    set_clauses.append("translations_json = CAST(:trans_val AS jsonb)")
-                    params["trans_val"] = json.dumps(norm_trans)
 
                 expected_version = data.get("version_lock")
-                if set_clauses:
-                    set_clauses.append("version_lock = version_lock + 1")
-                    where_sql = "WHERE id = :prod_id"
+                if values:
+                    values["version_lock"] = ProductModel.version_lock + 1
+                    upd_stmt = update(ProductModel).where(ProductModel.id == product_id)
                     if expected_version is not None:
-                        where_sql += " AND version_lock = :expected_version"
-                        params["expected_version"] = int(expected_version)
-                    res = conn.execute(
-                        text(f"UPDATE products SET {', '.join(set_clauses)} {where_sql}"),
-                        params,
-                    )
-                    if res.rowcount == 0:
+                        upd_stmt = upd_stmt.where(
+                            ProductModel.version_lock == int(expected_version)
+                        )
+                    updated_id = db.scalar(upd_stmt.values(**values).returning(ProductModel.id))
+                    if updated_id is None:
                         raise ConflictError(
                             f"Stale record version: expected v{expected_version}, "
-                            f"current v{int(existing['version_lock'])} — reload and retry"
+                            f"current v{int(existing.version_lock)} — reload and retry"
                         )
-                elif expected_version is not None and int(existing["version_lock"]) != int(
+                elif expected_version is not None and int(existing.version_lock) != int(
                     expected_version
                 ):
                     raise ConflictError(
                         f"Stale record version: expected v{expected_version}, "
-                        f"current v{int(existing['version_lock'])} — reload and retry"
+                        f"current v{int(existing.version_lock)} — reload and retry"
                     )
 
                 if (
@@ -707,41 +632,33 @@ class SqlAlchemyCatalogRepository:
                     and target_branch is not None
                     and ctx.has_module(ModuleKey.INVENTORY)
                 ):
-                    conn.execute(
-                        text(
-                            "INSERT INTO branch_inventory "
-                            "(id, company_id, branch_id, product_id, stock_qty, updated_at) "
-                            "VALUES (:id, :cid, :bid, :pid, :qty, NOW()) "
-                            "ON CONFLICT (branch_id, product_id) "
-                            "DO UPDATE SET stock_qty = EXCLUDED.stock_qty, updated_at = NOW()"
-                        ),
-                        {
-                            "id": uuid4(),
-                            "cid": ctx.company_id,
-                            "bid": target_branch,
-                            "pid": product_id,
-                            "qty": explicit_stock,
-                        },
+                    inventory_public.ensure_initial_stock(
+                        ctx,
+                        product_id=product_id,
+                        branch_id=target_branch,
+                        stock_qty=explicit_stock,
+                        conn=conn,
                     )
-                    conn.execute(
-                        text(
-                            "UPDATE products "
-                            "SET stock_qty = COALESCE("
-                            "(SELECT SUM(stock_qty) FROM branch_inventory "
-                            "WHERE product_id = :pid_sum), 0) "
-                            "WHERE id = :pid_upd"
-                        ),
-                        {"pid_sum": product_id, "pid_upd": product_id},
+                    stock_map = inventory_public.get_branch_stock_map(
+                        ctx, product_ids=[product_id], conn=conn
                     )
+                    if product_id in stock_map:
+                        db.execute(
+                            update(ProductModel)
+                            .where(ProductModel.id == product_id)
+                            .values(stock_qty=stock_map[product_id])
+                        )
 
-                return self._fetch_product_by_id(conn, product_id)
+                return self._fetch_product_by_id(ctx, conn, product_id)
         except IntegrityError as exc:
             raise ValidationError("Invalid branch_id or category_id reference") from exc
 
     def delete_product(self, ctx: CompanyContext, product_id: UUID) -> None:
         with company_session(ctx) as conn:
-            res = conn.execute(text("DELETE FROM products WHERE id = :id"), {"id": product_id})
-            if res.rowcount == 0:
+            deleted = orm_session(conn).scalar(
+                delete(ProductModel).where(ProductModel.id == product_id).returning(ProductModel.id)
+            )
+            if deleted is None:
                 raise NotFoundError("Product not found")
 
     def list_public_sitemap_products(
@@ -750,25 +667,20 @@ class SqlAlchemyCatalogRepository:
         *,
         conn: Connection | None = None,
     ) -> list[dict[str, Any]]:
-        def _query(active_conn: Connection) -> list[dict[str, Any]]:
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "products"):
                 return []
             rows = (
-                active_conn.execute(
-                    text(
-                        "SELECT sku, created_at FROM products "
-                        "WHERE is_active = TRUE ORDER BY created_at DESC"
-                    )
+                orm_session(active_conn)
+                .execute(
+                    select(ProductModel.sku, ProductModel.created_at)
+                    .where(ProductModel.is_active.is_(True))
+                    .order_by(ProductModel.created_at.desc())
                 )
-                .mappings()
                 .all()
             )
-            return [{"sku": str(r["sku"]), "updated_at": r["created_at"].isoformat()} for r in rows]
-
-        if conn is not None:
-            return _query(conn)
-        with company_session(ctx) as session_conn:
-            return _query(session_conn)
+            return [{"sku": str(r[0]), "updated_at": r[1].isoformat()} for r in rows]
 
     def count_catalog_summary(
         self,
@@ -776,20 +688,159 @@ class SqlAlchemyCatalogRepository:
         *,
         conn: Connection | None = None,
     ) -> dict[str, int]:
-        def _query(active_conn: Connection) -> dict[str, int]:
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
+            db = orm_session(active_conn)
             categories = (
-                int(active_conn.execute(text("SELECT COUNT(*) FROM categories")).scalar_one())
+                int(db.scalar(select(func.count()).select_from(CategoryModel)) or 0)
                 if table_exists(active_conn, ctx.schema_name, "categories")
                 else 0
             )
             products = (
-                int(active_conn.execute(text("SELECT COUNT(*) FROM products")).scalar_one())
+                int(db.scalar(select(func.count()).select_from(ProductModel)) or 0)
                 if table_exists(active_conn, ctx.schema_name, "products")
                 else 0
             )
             return {"categories": categories, "products": products}
 
-        if conn is not None:
-            return _query(conn)
-        with company_session(ctx) as session_conn:
-            return _query(session_conn)
+    # --- Public Gateway Helpers (called via app.modules.commerce.public) ---
+
+    def get_product_by_id(
+        self,
+        ctx: CompanyContext,
+        product_id: UUID,
+        *,
+        conn: Connection | None = None,
+    ) -> dict[str, Any] | None:
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
+            if not table_exists(active_conn, ctx.schema_name, "products"):
+                return None
+            model = orm_session(active_conn).scalar(
+                select(ProductModel).where(ProductModel.id == product_id)
+            )
+            return self._serialize_product_brief(model) if model is not None else None
+
+    def get_products_by_ids(
+        self,
+        ctx: CompanyContext,
+        product_ids: Iterable[UUID],
+        *,
+        conn: Connection | None = None,
+    ) -> dict[UUID, dict[str, Any]]:
+        unique_ids = list(dict.fromkeys(product_ids))
+        if not unique_ids:
+            return {}
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
+            if not table_exists(active_conn, ctx.schema_name, "products"):
+                return {}
+            models = (
+                orm_session(active_conn)
+                .scalars(select(ProductModel).where(ProductModel.id.in_(unique_ids)))
+                .all()
+            )
+            return {m.id: self._serialize_product_brief(m) for m in models}
+
+    def list_active_products_brief(
+        self,
+        ctx: CompanyContext,
+        *,
+        conn: Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
+            if not table_exists(active_conn, ctx.schema_name, "products"):
+                return []
+            models = (
+                orm_session(active_conn)
+                .scalars(
+                    select(ProductModel)
+                    .where(ProductModel.is_active.is_(True))
+                    .order_by(ProductModel.sku.asc())
+                )
+                .all()
+            )
+            return [self._serialize_product_brief(m) for m in models]
+
+    def sync_product_total_stock(
+        self,
+        ctx: CompanyContext,
+        *,
+        product_id: UUID,
+        total_stock_qty: int,
+        conn: Connection,
+    ) -> None:
+        if not table_exists(conn, ctx.schema_name, "products"):
+            return
+        orm_session(conn).execute(
+            update(ProductModel)
+            .where(ProductModel.id == product_id)
+            .values(stock_qty=max(0, int(total_stock_qty)))
+        )
+
+    def search_product_ids(
+        self,
+        ctx: CompanyContext,
+        *,
+        q: str,
+        conn: Connection | None = None,
+    ) -> list[UUID]:
+        clean_q = q.strip()
+        if not clean_q:
+            return []
+        pattern = f"%{clean_q}%"
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
+            if not table_exists(active_conn, ctx.schema_name, "products"):
+                return []
+            return list(
+                orm_session(active_conn)
+                .scalars(
+                    select(ProductModel.id).where(
+                        or_(
+                            ProductModel.sku.ilike(pattern),
+                            ProductModel.name.ilike(pattern),
+                        )
+                    )
+                )
+                .all()
+            )
+
+    def bulk_upsert_products_from_csv(
+        self,
+        ctx: CompanyContext,
+        *,
+        rows: list[dict[str, Any]],
+        actor_email: str,
+        conn: Connection | None = None,
+    ) -> dict[str, int]:
+        _ = actor_email
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        imported = 0
+        with cm as active_conn:
+            if not table_exists(active_conn, ctx.schema_name, "products"):
+                return {"imported_rows": 0}
+            db = orm_session(active_conn)
+            for item in rows:
+                stmt = pg_insert(ProductModel).values(
+                    id=uuid4(),
+                    company_id=ctx.company_id,
+                    sku=str(item["sku"]),
+                    name=str(item["name"]),
+                    description=str(item["description"]),
+                    price_cents=int(item["price_cents"]),
+                    stock_qty=int(item["stock_qty"]),
+                )
+                db.execute(
+                    stmt.on_conflict_do_update(
+                        index_elements=[ProductModel.sku],
+                        set_={
+                            "name": stmt.excluded.name,
+                            "price_cents": stmt.excluded.price_cents,
+                            "stock_qty": stmt.excluded.stock_qty,
+                        },
+                    )
+                )
+                imported += 1
+        return {"imported_rows": imported}

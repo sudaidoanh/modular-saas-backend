@@ -532,12 +532,12 @@ def test_clean_multi_layer_bounded_context_passes_and_cli_works(
         tmp_path,
         "app/modules/commerce/infrastructure/repository.py",
         (
-            "from sqlalchemy import text\n"
+            "from sqlalchemy import select\n"
             "from app.shared_kernel.infrastructure.db.session import company_session\n"
             "class SqlAlchemyCommerceRepository:\n"
             "    def ping(self, ctx: object) -> None:\n"
             "        with company_session(ctx) as conn:\n"
-            "            conn.execute(text('SELECT 1'))\n"
+            "            conn.execute(select(1))\n"
         ),
     )
     _write(

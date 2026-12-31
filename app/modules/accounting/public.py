@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
+from datetime import date
 from typing import Any
 from uuid import UUID
 
@@ -55,6 +57,10 @@ def post_order_refund_journal(
     order_number: str,
     refund_cents: int,
     commission_reversal_cents: int,
+    reference_id: UUID | None = None,
+    reference_type: str = "commerce_order_refunded",
+    description: str | None = None,
+    entry_date: date | None = None,
     conn: Connection | None = None,
 ) -> dict[str, Any]:
     refund_lines: list[tuple[str, int, int, str]] = [
@@ -71,10 +77,11 @@ def post_order_refund_journal(
     return SqlAlchemyAccountingRepository().post_balanced_journal(
         ctx=ctx,
         branch_id=branch_id,
-        reference_type="commerce_order_refunded",
-        reference_id=order_id,
-        description=f"Order {order_number} refunded + 1% commission reversal",
+        reference_type=reference_type,
+        reference_id=reference_id or order_id,
+        description=description or f"Order {order_number} refunded + 1% commission reversal",
         lines=refund_lines,
+        entry_date=entry_date,
         conn=conn,
     )
 
@@ -97,6 +104,33 @@ def post_lookup_fee_journal(
             ("1120", fee_cents, 0, f"Lookup fee {record_code}"),
             ("4100", 0, fee_cents, f"Paid lookup revenue {record_code}"),
         ],
+        conn=conn,
+    )
+
+
+def post_payroll_journal(
+    ctx: CompanyContext,
+    *,
+    branch_id: UUID | None,
+    payroll_run_id: UUID,
+    pay_month: str,
+    branch_name: str,
+    employee_count: int,
+    total_salary_cents: int,
+    entry_date: date | None = None,
+    conn: Connection | None = None,
+) -> dict[str, Any]:
+    return SqlAlchemyAccountingRepository().post_balanced_journal(
+        ctx=ctx,
+        branch_id=branch_id,
+        reference_type="hrm_payroll_run",
+        reference_id=payroll_run_id,
+        description=f"Monthly Payroll {pay_month} — {branch_name} ({employee_count} staff)",
+        lines=[
+            ("5300", total_salary_cents, 0, f"Payroll expense {pay_month}"),
+            ("1120", 0, total_salary_cents, f"Payroll bank disbursement {pay_month}"),
+        ],
+        entry_date=entry_date,
         conn=conn,
     )
 
@@ -150,6 +184,17 @@ def post_subscription_payment_journal(
             ("1120", 0, amount_cents, f"Paid platform subscription ({plan_name})"),
         ],
         conn=conn,
+    )
+
+
+def get_journal_entry_numbers_by_ids(
+    ctx: CompanyContext,
+    entry_ids: Iterable[UUID],
+    *,
+    conn: Connection | None = None,
+) -> dict[UUID, str]:
+    return SqlAlchemyAccountingRepository().get_journal_entry_numbers_by_ids(
+        ctx, entry_ids, conn=conn
     )
 
 

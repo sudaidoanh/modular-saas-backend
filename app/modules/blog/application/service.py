@@ -4,7 +4,7 @@ from typing import Any
 from uuid import UUID
 
 from app.modules.blog.infrastructure.repository import SqlAlchemyBlogRepository
-from app.organization.workspace.infrastructure.repository import SqlAlchemyWorkspaceRepository
+from app.organization.workspace.public import get_workspace_config
 from app.shared_kernel.domain.rules import (
     apply_localized_blog_post,
     apply_localized_fields,
@@ -25,10 +25,8 @@ class BlogApplicationService:
     def __init__(
         self,
         blog: SqlAlchemyBlogRepository | None = None,
-        workspaces: SqlAlchemyWorkspaceRepository | None = None,
     ) -> None:
         self._blog = blog or SqlAlchemyBlogRepository()
-        self._workspaces = workspaces or SqlAlchemyWorkspaceRepository()
 
     def list_posts(
         self, ctx: CompanyContext, *, published_only: bool = True
@@ -78,7 +76,7 @@ class BlogApplicationService:
             resolved,
         )
         ui_config = apply_localized_fields(
-            self._workspaces.get_ui_config(ctx),
+            get_workspace_config(ctx),
             resolved,
             _WORKSPACE_LOCALIZED_FIELDS,
         )

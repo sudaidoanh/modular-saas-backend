@@ -1,18 +1,42 @@
 from __future__ import annotations
 
-import json
+from contextlib import nullcontext
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import UUID
 
-from sqlalchemy import text
+from sqlalchemy import Connection, func, select, update
+from sqlalchemy.sql.elements import ColumnElement
 
+from app.modules.async_jobs.infrastructure.models import AsyncJobModel
+from app.modules.commerce import public as commerce_public
 from app.shared_kernel.domain.constants import JobStatus, JobType, QueueLane
 from app.shared_kernel.domain.exceptions import NotFoundError
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.db.orm import orm_session
+from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
 from app.shared_kernel.infrastructure.db.session import company_session
 
 
 class SqlAlchemyAsyncJobsRepository:
+    @staticmethod
+    def _serialize_job(model: AsyncJobModel) -> dict[str, Any]:
+        return {
+            "id": str(model.id),
+            "company_id": str(model.company_id),
+            "job_type": str(model.job_type),
+            "status": str(model.status),
+            "cloud_provider": str(model.cloud_provider),
+            "storage_bucket": str(model.storage_bucket),
+            "storage_key": str(model.storage_key),
+            "queue_lane": str(model.queue_lane),
+            "message_id": str(model.message_id),
+            "summary_json": dict(model.summary_json) if model.summary_json else {},
+            "error_message": str(model.error_message),
+            "created_by": str(model.created_by),
+            "created_at": model.created_at.isoformat(),
+            "updated_at": model.updated_at.isoformat(),
+        }
+
     def create_import_job(
         self,
         ctx: CompanyContext,
@@ -25,25 +49,22 @@ class SqlAlchemyAsyncJobsRepository:
         actor_email: str,
     ) -> None:
         with company_session(ctx) as conn:
-            conn.execute(
-                text(
-                    "INSERT INTO async_jobs (id, company_id, job_type, status, cloud_provider, "
-                    "storage_bucket, storage_key, queue_lane, message_id, created_by) "
-                    "VALUES (:id, :cid, :jt, :st, :prov, :b, :k, :lane, :mid, :actor)"
-                ),
-                {
-                    "id": job_id,
-                    "cid": ctx.company_id,
-                    "jt": JobType.IMPORT_PRODUCTS.value,
-                    "st": JobStatus.QUEUED.value,
-                    "prov": cloud_provider,
-                    "b": storage_bucket,
-                    "k": storage_key,
-                    "lane": QueueLane.FAST.value,
-                    "mid": message_id,
-                    "actor": actor_email,
-                },
+            db = orm_session(conn)
+            db.add(
+                AsyncJobModel(
+                    id=job_id,
+                    company_id=ctx.company_id,
+                    job_type=JobType.IMPORT_PRODUCTS.value,
+                    status=JobStatus.QUEUED.value,
+                    cloud_provider=cloud_provider,
+                    storage_bucket=storage_bucket,
+                    storage_key=storage_key,
+                    queue_lane=QueueLane.FAST.value,
+                    message_id=message_id,
+                    created_by=actor_email,
+                )
             )
+            db.flush()
 
     def create_export_job(
         self,
@@ -55,23 +76,20 @@ class SqlAlchemyAsyncJobsRepository:
         actor_email: str,
     ) -> None:
         with company_session(ctx) as conn:
-            conn.execute(
-                text(
-                    "INSERT INTO async_jobs (id, company_id, job_type, status, cloud_provider, "
-                    "queue_lane, message_id, created_by) "
-                    "VALUES (:id, :cid, :jt, :st, :prov, :lane, :mid, :actor)"
-                ),
-                {
-                    "id": job_id,
-                    "cid": ctx.company_id,
-                    "jt": JobType.EXPORT_ORDERS.value,
-                    "st": JobStatus.QUEUED.value,
-                    "prov": cloud_provider,
-                    "lane": QueueLane.BATCH.value,
-                    "mid": message_id,
-                    "actor": actor_email,
-                },
+            db = orm_session(conn)
+            db.add(
+                AsyncJobModel(
+                    id=job_id,
+                    company_id=ctx.company_id,
+                    job_type=JobType.EXPORT_ORDERS.value,
+                    status=JobStatus.QUEUED.value,
+                    cloud_provider=cloud_provider,
+                    queue_lane=QueueLane.BATCH.value,
+                    message_id=message_id,
+                    created_by=actor_email,
+                )
             )
+            db.flush()
 
     def import_products_and_complete_job(
         self,
@@ -79,59 +97,29 @@ class SqlAlchemyAsyncJobsRepository:
         *,
         job_id: UUID,
         rows: list[dict[str, Any]],
+        actor_email: str = "",
     ) -> dict[str, Any]:
-        imported = 0
         with company_session(ctx) as conn:
-            for item in rows:
-                conn.execute(
-                    text(
-                        "INSERT INTO products (id, company_id, sku, name, "
-                        "description, price_cents, stock_qty) "
-                        "VALUES (:id, :cid, :sku, :name, :desc, :price, :stock) "
-                        "ON CONFLICT (sku) DO UPDATE SET name = EXCLUDED.name, "
-                        "price_cents = EXCLUDED.price_cents, "
-                        "stock_qty = EXCLUDED.stock_qty"
-                    ),
-                    {
-                        "id": uuid4(),
-                        "cid": ctx.company_id,
-                        "sku": item["sku"],
-                        "name": item["name"],
-                        "desc": item["description"],
-                        "price": item["price_cents"],
-                        "stock": item["stock_qty"],
-                    },
+            summary: dict[str, Any] = commerce_public.bulk_upsert_products_from_csv(
+                ctx,
+                rows=rows,
+                actor_email=actor_email,
+                conn=conn,
+            )
+            orm_session(conn).execute(
+                update(AsyncJobModel)
+                .where(AsyncJobModel.id == job_id)
+                .values(
+                    status=JobStatus.COMPLETED.value,
+                    summary_json=summary,
+                    updated_at=func.now(),
                 )
-                imported += 1
-            summary: dict[str, Any] = {"imported_rows": imported}
-            conn.execute(
-                text(
-                    "UPDATE async_jobs SET status = :st, "
-                    "summary_json = CAST(:s AS jsonb), updated_at = NOW() "
-                    "WHERE id = :jid"
-                ),
-                {
-                    "st": JobStatus.COMPLETED.value,
-                    "s": json.dumps(summary),
-                    "jid": job_id,
-                },
             )
         return summary
 
     def list_orders_for_export(self, ctx: CompanyContext) -> list[dict[str, Any]]:
         with company_session(ctx) as conn:
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT order_number, customer_name, customer_email, "
-                        "status, payment_status, total_cents, commission_cents "
-                        "FROM orders ORDER BY created_at DESC"
-                    )
-                )
-                .mappings()
-                .all()
-            )
-            return [dict(r) for r in rows]
+            return commerce_public.export_orders_rows(ctx, conn=conn)
 
     def mark_export_job_completed(
         self,
@@ -143,19 +131,16 @@ class SqlAlchemyAsyncJobsRepository:
         summary: dict[str, Any],
     ) -> None:
         with company_session(ctx) as conn:
-            conn.execute(
-                text(
-                    "UPDATE async_jobs SET status = :st, storage_bucket = :b, "
-                    "storage_key = :k, summary_json = CAST(:s AS jsonb), "
-                    "updated_at = NOW() WHERE id = :jid"
-                ),
-                {
-                    "st": JobStatus.COMPLETED.value,
-                    "b": storage_bucket,
-                    "k": storage_key,
-                    "s": json.dumps(summary),
-                    "jid": job_id,
-                },
+            orm_session(conn).execute(
+                update(AsyncJobModel)
+                .where(AsyncJobModel.id == job_id)
+                .values(
+                    status=JobStatus.COMPLETED.value,
+                    storage_bucket=storage_bucket,
+                    storage_key=storage_key,
+                    summary_json=summary,
+                    updated_at=func.now(),
+                )
             )
 
     def mark_job_dead_lettered(
@@ -166,34 +151,26 @@ class SqlAlchemyAsyncJobsRepository:
         error_message: str,
     ) -> None:
         with company_session(ctx) as conn:
-            conn.execute(
-                text(
-                    "UPDATE async_jobs SET status = :st, error_message = :err, "
-                    "updated_at = NOW() WHERE id = :jid"
-                ),
-                {"st": JobStatus.DEAD_LETTERED.value, "err": error_message, "jid": job_id},
+            orm_session(conn).execute(
+                update(AsyncJobModel)
+                .where(AsyncJobModel.id == job_id)
+                .values(
+                    status=JobStatus.DEAD_LETTERED.value,
+                    error_message=error_message,
+                    updated_at=func.now(),
+                )
             )
 
     def list_recent_jobs(self, ctx: CompanyContext, *, limit: int = 30) -> list[dict[str, Any]]:
         with company_session(ctx) as conn:
-            rows = (
-                conn.execute(
-                    text("SELECT * FROM async_jobs ORDER BY created_at DESC LIMIT :lim"),
-                    {"lim": limit},
+            models = (
+                orm_session(conn)
+                .scalars(
+                    select(AsyncJobModel).order_by(AsyncJobModel.created_at.desc()).limit(limit)
                 )
-                .mappings()
                 .all()
             )
-        return [
-            {
-                **dict(r),
-                "id": str(r["id"]),
-                "company_id": str(r["company_id"]),
-                "created_at": r["created_at"].isoformat(),
-                "updated_at": r["updated_at"].isoformat(),
-            }
-            for r in rows
-        ]
+            return [self._serialize_job(m) for m in models]
 
     def list_jobs_paginated(
         self,
@@ -204,58 +181,49 @@ class SqlAlchemyAsyncJobsRepository:
         page: int = 1,
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
-        where_clauses = ["1=1"]
-        params: dict[str, Any] = {}
+        conditions: list[ColumnElement[bool]] = []
         clean_status = status.strip() if status else ""
         if clean_status:
-            where_clauses.append("status = :st_val")
-            params["st_val"] = clean_status
+            conditions.append(AsyncJobModel.status == clean_status)
         clean_type = job_type.strip() if job_type else ""
         if clean_type:
-            where_clauses.append("job_type = :jt_val")
-            params["jt_val"] = clean_type
+            conditions.append(AsyncJobModel.job_type == clean_type)
 
-        where_sql = "WHERE " + " AND ".join(where_clauses)
         offset = (page - 1) * page_size
         with company_session(ctx) as conn:
+            db = orm_session(conn)
             total_count = int(
-                conn.execute(
-                    text(f"SELECT COUNT(*) FROM async_jobs {where_sql}"), params
-                ).scalar_one()
+                db.scalar(select(func.count()).select_from(AsyncJobModel).where(*conditions)) or 0
             )
-            rows = (
-                conn.execute(
-                    text(
-                        f"SELECT * FROM async_jobs {where_sql} "
-                        "ORDER BY created_at DESC, id ASC LIMIT :limit_val OFFSET :offset_val"
-                    ),
-                    {**params, "limit_val": page_size, "offset_val": offset},
-                )
-                .mappings()
-                .all()
-            )
-        items = [
-            {
-                **dict(r),
-                "id": str(r["id"]),
-                "company_id": str(r["company_id"]),
-                "created_at": r["created_at"].isoformat(),
-                "updated_at": r["updated_at"].isoformat(),
-            }
-            for r in rows
-        ]
-        return items, total_count
+            models = db.scalars(
+                select(AsyncJobModel)
+                .where(*conditions)
+                .order_by(AsyncJobModel.created_at.desc(), AsyncJobModel.id.asc())
+                .limit(page_size)
+                .offset(offset)
+            ).all()
+            return [self._serialize_job(m) for m in models], total_count
 
     def get_completed_export_storage_key(self, ctx: CompanyContext, job_id: UUID) -> str:
         with company_session(ctx) as conn:
-            row = (
-                conn.execute(
-                    text("SELECT storage_key, status FROM async_jobs WHERE id = :jid"),
-                    {"jid": job_id},
-                )
-                .mappings()
-                .first()
+            model = orm_session(conn).scalar(
+                select(AsyncJobModel).where(AsyncJobModel.id == job_id)
             )
-            if not row or row["status"] != JobStatus.COMPLETED.value or not row["storage_key"]:
+            if model is None or model.status != JobStatus.COMPLETED.value or not model.storage_key:
                 raise NotFoundError("Completed export artifact not found")
-            return str(row["storage_key"])
+            return str(model.storage_key)
+
+    def count_jobs(
+        self,
+        ctx: CompanyContext,
+        *,
+        conn: Connection | None = None,
+    ) -> int:
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
+            if not table_exists(active_conn, ctx.schema_name, "async_jobs"):
+                return 0
+            return int(
+                orm_session(active_conn).scalar(select(func.count()).select_from(AsyncJobModel))
+                or 0
+            )

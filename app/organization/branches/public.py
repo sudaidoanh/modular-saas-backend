@@ -28,6 +28,15 @@ def get_branches_by_ids(
     return SqlAlchemyBranchRepository().get_branches_by_ids(ctx, branch_ids, conn=conn)
 
 
+def search_branch_ids(
+    ctx: CompanyContext,
+    *,
+    q: str,
+    conn: Connection | None = None,
+) -> list[UUID]:
+    return SqlAlchemyBranchRepository().search_branch_ids(ctx, q=q, conn=conn)
+
+
 def get_default_branch(
     ctx: CompanyContext,
     *,

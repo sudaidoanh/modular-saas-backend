@@ -106,6 +106,30 @@ class SqlAlchemyBranchRepository:
         with company_session(ctx) as session_conn:
             return _query(session_conn)
 
+    def search_branch_ids(
+        self,
+        ctx: CompanyContext,
+        *,
+        q: str,
+        conn: Connection | None = None,
+    ) -> list[UUID]:
+        clean_q = q.strip()
+        if not clean_q:
+            return []
+        pattern = f"%{clean_q}%"
+
+        def _query(active_conn: Connection) -> list[UUID]:
+            return list(
+                orm_session(active_conn)
+                .scalars(select(BranchModel.id).where(BranchModel.name.ilike(pattern)))
+                .all()
+            )
+
+        if conn is not None:
+            return _query(conn)
+        with company_session(ctx) as session_conn:
+            return _query(session_conn)
+
     def list_branches(
         self,
         ctx: CompanyContext,

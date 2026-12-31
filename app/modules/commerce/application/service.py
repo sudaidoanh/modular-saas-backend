@@ -5,7 +5,7 @@ from uuid import UUID
 
 from app.modules.commerce.infrastructure.catalog_repository import SqlAlchemyCatalogRepository
 from app.modules.commerce.infrastructure.order_repository import SqlAlchemyOrderRepository
-from app.organization.workspace.infrastructure.repository import SqlAlchemyWorkspaceRepository
+from app.organization.workspace.public import get_workspace_config
 from app.shared_kernel.domain.exceptions import ForbiddenRoleError
 from app.shared_kernel.domain.rules import apply_localized_fields, resolve_locale
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
@@ -61,11 +61,9 @@ class CommerceApplicationService:
         self,
         catalog: SqlAlchemyCatalogRepository | None = None,
         orders: SqlAlchemyOrderRepository | None = None,
-        workspaces: SqlAlchemyWorkspaceRepository | None = None,
     ) -> None:
         self._catalog = catalog or SqlAlchemyCatalogRepository()
         self._orders = orders or SqlAlchemyOrderRepository()
-        self._workspaces = workspaces or SqlAlchemyWorkspaceRepository()
 
     def get_public_product_detail(
         self,
@@ -77,7 +75,7 @@ class CommerceApplicationService:
     ) -> dict[str, Any]:
         resolved = resolve_locale(lang, accept_language)
         product, branch_stock = self._catalog.get_public_product_by_sku(ctx, sku)
-        ui_config = self._workspaces.get_ui_config(ctx)
+        ui_config = get_workspace_config(ctx)
         return {
             "company": {
                 "id": str(ctx.company_id),
