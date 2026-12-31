@@ -45,6 +45,7 @@ def readiness() -> dict[str, Any]:
                     pools["app_read"]["replica_enabled"] or pools["owner_read"]["replica_enabled"]
                 ),
                 "db_pools": pools,
+                "redis": svc.get_redis_status(),
             }
     except Exception as exc:
         logger.warning("Database readiness check failed", exc_info=True)

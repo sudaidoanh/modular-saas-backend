@@ -67,6 +67,15 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6380:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -86,6 +95,7 @@ jobs:
           ADMIN_DATABASE_URL: postgresql+psycopg://msb_admin:msb_admin_dev_password@127.0.0.1:5439/modular_saas
           OWNER_DATABASE_URL: postgresql+psycopg://msb_owner:msb_owner_dev_password@127.0.0.1:5439/modular_saas
           APP_DATABASE_URL: postgresql+psycopg://app_runtime:app_runtime_dev_password@127.0.0.1:5439/modular_saas
+          REDIS_URL: redis://127.0.0.1:6380/0
           CLOUD_PROVIDER: local
         run: pytest -v
 

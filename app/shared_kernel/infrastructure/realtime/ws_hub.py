@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import json
 import logging
+import re
 import threading
 from collections import deque
 from collections.abc import Iterable
@@ -12,6 +14,8 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 from uuid import uuid4
 
+from app.shared_kernel.infrastructure.cache.redis_client import get_redis_client
+from app.shared_kernel.infrastructure.config import get_settings
 from app.shared_kernel.infrastructure.observability.request_context import get_request_id
 
 logger = logging.getLogger(__name__)
@@ -19,6 +23,7 @@ logger = logging.getLogger(__name__)
 MAX_CHANNEL_NOTIFICATIONS = 50
 VALID_SEVERITIES = frozenset({"info", "success", "warning", "error"})
 _INTERNAL_NOTIFICATION_KEYS = frozenset({"_target_user_ids", "_exclude_roles"})
+_SAFE_PREFIX_RE = re.compile(r"[^a-zA-Z0-9._:@-]+")
 
 
 class WebSocketSender(Protocol):
@@ -68,18 +73,218 @@ async def _safe_close_ws(ws: WebSocketSender, *, code: int, reason: str) -> None
 
 
 class RealtimeNotificationHub:
-    """Thread-safe, realm-isolated notification hub bridging sync code to async WebSockets."""
+    """Thread-safe, realm-isolated notification hub with multi-node Redis Pub/Sub fan-out."""
 
     def __init__(self, max_per_channel: int = MAX_CHANNEL_NOTIFICATIONS) -> None:
         self._max_per_channel = max(1, int(max_per_channel))
+        self._node_id = uuid4().hex[:12]
         self._lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._buffers: dict[str, deque[dict[str, Any]]] = {}
         self._connections: dict[str, dict[WebSocketSender, _ConnectionMeta]] = {}
+        self._pubsub_stop = threading.Event()
+        self._pubsub_thread: threading.Thread | None = None
+        self._pubsub_obj: Any = None
+        self._pubsub_active = False
+        self._pubsub_published = 0
+        self._pubsub_received_remote = 0
+
+    @staticmethod
+    def _pubsub_channel() -> str:
+        raw_prefix = get_settings().redis_key_prefix or "msb"
+        safe_prefix = _SAFE_PREFIX_RE.sub("_", raw_prefix.strip()) or "msb"
+        return f"{safe_prefix}:ws:broadcast"
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop | None) -> None:
         with self._lock:
             self._loop = loop
+
+    def start_pubsub(self) -> bool:
+        """Start daemon Redis Pub/Sub listener for cross-node WS fan-out; degrades gracefully."""
+        client = get_redis_client()
+        if client is None:
+            return False
+
+        with self._lock:
+            if self._pubsub_thread is not None and self._pubsub_thread.is_alive():
+                return self._pubsub_active
+
+        channel_name = self._pubsub_channel()
+        pubsub: Any = None
+        try:
+            pubsub = client.pubsub(ignore_subscribe_messages=True)
+            pubsub.subscribe(channel_name)
+        except Exception:
+            logger.warning(
+                "Failed to subscribe WS hub to Redis Pub/Sub channel=%s; continuing local-only",
+                channel_name,
+                exc_info=True,
+            )
+            if pubsub is not None:
+                with contextlib.suppress(Exception):
+                    pubsub.close()
+            return False
+
+        with self._lock:
+            self._pubsub_stop.clear()
+            self._pubsub_obj = pubsub
+            self._pubsub_active = True
+            thread = threading.Thread(
+                target=self._pubsub_listener_loop,
+                args=(channel_name,),
+                name=f"ws-hub-pubsub-{self._node_id}",
+                daemon=True,
+            )
+            self._pubsub_thread = thread
+            thread.start()
+        return True
+
+    def stop_pubsub(self) -> None:
+        """Stop daemon Redis Pub/Sub listener and close subscriber socket cleanly."""
+        self._pubsub_stop.set()
+        with self._lock:
+            pubsub = self._pubsub_obj
+            thread = self._pubsub_thread
+            self._pubsub_obj = None
+            self._pubsub_thread = None
+            self._pubsub_active = False
+
+        if pubsub is not None:
+            with contextlib.suppress(Exception):
+                pubsub.unsubscribe()
+            with contextlib.suppress(Exception):
+                pubsub.close()
+
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+
+    def get_pubsub_status(self) -> dict[str, Any]:
+        enabled = get_redis_client() is not None
+        with self._lock:
+            active = bool(
+                self._pubsub_active
+                and self._pubsub_thread is not None
+                and self._pubsub_thread.is_alive()
+            )
+            published = self._pubsub_published
+            received_remote = self._pubsub_received_remote
+        return {
+            "enabled": enabled,
+            "active": active,
+            "node_id": self._node_id,
+            "published": published,
+            "received_remote": received_remote,
+        }
+
+    def _publish_envelope_to_redis(self, envelope: dict[str, Any]) -> None:
+        client = get_redis_client()
+        if client is None:
+            return
+        try:
+            payload = json.dumps(envelope, separators=(",", ":"), default=str)
+            client.publish(self._pubsub_channel(), payload)
+            with self._lock:
+                self._pubsub_published += 1
+        except Exception:
+            logger.debug("Redis Pub/Sub publish failed; continuing local delivery", exc_info=True)
+
+    def _pubsub_listener_loop(self, channel_name: str) -> None:
+        while not self._pubsub_stop.is_set():
+            with self._lock:
+                pubsub = self._pubsub_obj
+            if pubsub is None:
+                break
+            try:
+                message = pubsub.get_message(timeout=0.2)
+            except Exception:
+                if self._pubsub_stop.is_set():
+                    break
+                logger.debug("Redis Pub/Sub listener error; attempting reconnect", exc_info=True)
+                if self._pubsub_stop.wait(0.5):
+                    break
+                self._reconnect_pubsub(channel_name)
+                continue
+
+            if not message or message.get("type") != "message":
+                continue
+            self._handle_remote_payload(message.get("data"))
+
+    def _reconnect_pubsub(self, channel_name: str) -> None:
+        client = get_redis_client()
+        if client is None or self._pubsub_stop.is_set():
+            return
+        new_pubsub: Any = None
+        try:
+            new_pubsub = client.pubsub(ignore_subscribe_messages=True)
+            new_pubsub.subscribe(channel_name)
+        except Exception:
+            if new_pubsub is not None:
+                with contextlib.suppress(Exception):
+                    new_pubsub.close()
+            return
+        with self._lock:
+            old_pubsub = self._pubsub_obj
+            if self._pubsub_stop.is_set():
+                with contextlib.suppress(Exception):
+                    new_pubsub.close()
+                return
+            self._pubsub_obj = new_pubsub
+        if old_pubsub is not None:
+            with contextlib.suppress(Exception):
+                old_pubsub.close()
+
+    def _handle_remote_payload(self, raw_data: Any) -> None:
+        try:
+            raw_text = raw_data.decode("utf-8") if isinstance(raw_data, bytes) else str(raw_data)
+            envelope = json.loads(raw_text)
+        except Exception:
+            return
+        if not isinstance(envelope, dict):
+            return
+        if envelope.get("origin_node") == self._node_id:
+            return
+
+        with self._lock:
+            self._pubsub_received_remote += 1
+
+        event_kind = str(envelope.get("type", "notification"))
+        if event_kind == "evict_user":
+            target_uid = str(envelope.get("user_id", "")).strip()
+            if not target_uid:
+                return
+            code = int(envelope.get("code", 4401))
+            reason = str(envelope.get("reason", "Session expired or revoked"))
+            self._evict_local(target_uid, code=code, reason=reason)
+            return
+
+        channel = str(envelope.get("channel", "")).strip()
+        notif = envelope.get("notification")
+        if not channel or not isinstance(notif, dict):
+            return
+
+        stored_notification: dict[str, Any] = dict(notif)
+        raw_targets = envelope.get("target_user_ids")
+        if isinstance(raw_targets, list):
+            stored_notification["_target_user_ids"] = frozenset(str(u) for u in raw_targets)
+        raw_excludes = envelope.get("exclude_roles")
+        if isinstance(raw_excludes, list):
+            stored_notification["_exclude_roles"] = frozenset(str(r) for r in raw_excludes)
+
+        with self._lock:
+            buf = self._buffers.get(channel)
+            if buf is None:
+                buf = deque(maxlen=self._max_per_channel)
+                self._buffers[channel] = buf
+            buf.append(stored_notification)
+            loop = self._loop
+            has_subscribers = bool(self._connections.get(channel))
+
+        if has_subscribers and loop is not None and not loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                asyncio.run_coroutine_threadsafe(
+                    self._broadcast(channel, dict(stored_notification)),
+                    loop,
+                )
 
     async def register(
         self,
@@ -137,13 +342,13 @@ class RealtimeNotificationHub:
         for ws in sockets:
             await _safe_close_ws(ws, code=code, reason=reason)
 
-    def evict_user(
+    def _evict_local(
         self,
-        user_id: str,
+        target_uid: str,
+        *,
         code: int = 4401,
         reason: str = "Session expired or revoked",
     ) -> int:
-        target_uid = str(user_id)
         evicted: list[WebSocketSender] = []
         with self._lock:
             for channel in list(self._connections.keys()):
@@ -177,6 +382,25 @@ class RealtimeNotificationHub:
                 )
 
         return len(evicted)
+
+    def evict_user(
+        self,
+        user_id: str,
+        code: int = 4401,
+        reason: str = "Session expired or revoked",
+    ) -> int:
+        target_uid = str(user_id)
+        evicted_count = self._evict_local(target_uid, code=code, reason=reason)
+        self._publish_envelope_to_redis(
+            {
+                "type": "evict_user",
+                "origin_node": self._node_id,
+                "user_id": target_uid,
+                "code": int(code),
+                "reason": reason,
+            }
+        )
+        return evicted_count
 
     async def _broadcast(self, channel: str, stored_notification: dict[str, Any]) -> None:
         now = datetime.now(UTC)
@@ -275,10 +499,14 @@ class RealtimeNotificationHub:
             "read": False,
             "created_at": datetime.now(UTC).isoformat(),
         }
+        target_set: frozenset[str] | None = None
+        exclude_set: frozenset[str] | None = None
         if target_user_ids is not None:
-            notification["_target_user_ids"] = frozenset(str(u) for u in target_user_ids)
+            target_set = frozenset(str(u) for u in target_user_ids)
+            notification["_target_user_ids"] = target_set
         if exclude_roles is not None:
-            notification["_exclude_roles"] = frozenset(str(r) for r in exclude_roles)
+            exclude_set = frozenset(str(r) for r in exclude_roles)
+            notification["_exclude_roles"] = exclude_set
 
         with self._lock:
             buf = self._buffers.get(channel)
@@ -304,7 +532,18 @@ class RealtimeNotificationHub:
             except RuntimeError:
                 logger.debug("Skipping WS broadcast for channel=%s; event loop closed", channel)
 
-        return _strip_internal_keys(notification)
+        public_notification = _strip_internal_keys(notification)
+        self._publish_envelope_to_redis(
+            {
+                "type": "notification",
+                "origin_node": self._node_id,
+                "channel": channel,
+                "notification": public_notification,
+                "target_user_ids": sorted(target_set) if target_set is not None else None,
+                "exclude_roles": sorted(exclude_set) if exclude_set is not None else None,
+            }
+        )
+        return public_notification
 
     def publish_platform(
         self,

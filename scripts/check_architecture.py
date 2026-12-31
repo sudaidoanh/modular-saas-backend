@@ -90,6 +90,7 @@ ORM_BASE_NAMES: frozenset[str] = frozenset(
 
 SHARED_INFRA_ALLOWED_SUBDIRS: frozenset[str] = frozenset(
     {
+        "cache",
         "cloud",
         "db",
         "mail",

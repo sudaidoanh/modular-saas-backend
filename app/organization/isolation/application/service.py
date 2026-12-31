@@ -46,6 +46,9 @@ class IsolationApplicationService:
     def get_pool_metrics(self) -> dict[str, Any]:
         return self._isolation.get_db_pool_metrics()
 
+    def get_redis_status(self) -> dict[str, Any]:
+        return self._isolation.get_redis_status()
+
     def get_admin_dashboard(
         self,
         ctx: CompanyContext,

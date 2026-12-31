@@ -22,6 +22,7 @@ from app.shared_kernel.domain.rules import (
     parse_translations_json,
 )
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.cache.cache_service import cache_service
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
 from app.shared_kernel.infrastructure.db.session import (
@@ -208,6 +209,7 @@ class SqlAlchemyLookupRepository:
                 db.flush()
         except IntegrityError as exc:
             raise ConflictError(f"Lookup record '{data['record_code']}' already exists") from exc
+        cache_service.delete_pattern("public_portal", f"{ctx.company_id}:*")
         return {
             **data,
             "id": str(rid),
@@ -297,7 +299,9 @@ class SqlAlchemyLookupRepository:
                         f"current v{int(cur_ver)} — reload and retry"
                     )
                 raise NotFoundError("Lookup record not found")
-            return self._serialize_admin_record(updated)
+            result = self._serialize_admin_record(updated)
+        cache_service.delete_pattern("public_portal", f"{ctx.company_id}:*")
+        return result
 
     def delete_record(self, ctx: CompanyContext, record_id: UUID) -> None:
         try:
@@ -313,6 +317,7 @@ class SqlAlchemyLookupRepository:
             raise ConflictError(
                 "Cannot delete lookup record that has existing lookup orders"
             ) from exc
+        cache_service.delete_pattern("public_portal", f"{ctx.company_id}:*")
 
     def create_paid_lookup_order(
         self, ctx: CompanyContext, record_code: str, requester_email: str

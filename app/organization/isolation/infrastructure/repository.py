@@ -14,6 +14,11 @@ from app.modules.lookup.public import count_lookup_records
 from app.organization.branches.public import count_branches
 from app.shared_kernel.domain.constants import APP_RUNTIME_ROLE
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.cache.cache_service import cache_service
+from app.shared_kernel.infrastructure.cache.redis_client import (
+    is_redis_configured,
+    ping_redis,
+)
 from app.shared_kernel.infrastructure.db.company_ddl import CORE_COMPANY_TABLES
 from app.shared_kernel.infrastructure.db.engine import get_pool_metrics
 from app.shared_kernel.infrastructure.db.session import (
@@ -21,6 +26,8 @@ from app.shared_kernel.infrastructure.db.session import (
     company_session,
     control_session,
 )
+from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
+from app.shared_kernel.infrastructure.security.rate_limiter import security_rate_limiter
 
 
 class SqlAlchemyIsolationRepository:
@@ -30,6 +37,17 @@ class SqlAlchemyIsolationRepository:
 
     def get_db_pool_metrics(self) -> dict[str, Any]:
         return get_pool_metrics()
+
+    def get_redis_status(self) -> dict[str, Any]:
+        configured = is_redis_configured()
+        connected = ping_redis() if configured else False
+        return {
+            "configured": configured,
+            "connected": connected,
+            "rate_limiter_backend": (security_rate_limiter.backend_name if connected else "memory"),
+            "cache": cache_service.get_metrics(),
+            "ws_pubsub": notification_hub.get_pubsub_status(),
+        }
 
     def get_dashboard_stats(self, ctx: CompanyContext) -> dict[str, Any]:
         with company_read_only_session(ctx) as conn:

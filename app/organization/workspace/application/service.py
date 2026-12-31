@@ -29,7 +29,9 @@ from app.shared_kernel.domain.rules import (
     resolve_locale,
 )
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
+from app.shared_kernel.infrastructure.cache.cache_service import cache_service
 from app.shared_kernel.infrastructure.cloud.factory import CloudServices
+from app.shared_kernel.infrastructure.config import get_settings
 from app.shared_kernel.infrastructure.security.sanitizers import (
     validate_logo_upload,
     validate_safe_url,
@@ -70,6 +72,17 @@ class WorkspaceApplicationService:
         apply_home_limits: bool = False,
     ) -> dict[str, Any]:
         resolved_lang = resolve_locale(lang, accept_language)
+        locale_seg = resolved_lang or "default"
+        if category is None and branch_id is None and apply_home_limits:
+            cache_key = f"{ctx.company_id}:{locale_seg}"
+        else:
+            mode = "home" if apply_home_limits else "full"
+            cache_key = f"{ctx.company_id}:{locale_seg}:{mode}:{category or '_'}:{branch_id or '_'}"
+
+        cached = cache_service.get_json("public_portal", cache_key)
+        if isinstance(cached, dict):
+            return {**cached, "cloud_provider": cloud_provider}
+
         raw_ui = self._workspaces.get_config(ctx)
         ui_config = apply_localized_fields(raw_ui, resolved_lang, _WORKSPACE_FIELDS)
         ui_config["custom_pages"] = filter_published_custom_pages(ui_config.get("custom_pages"))
@@ -132,7 +145,7 @@ class WorkspaceApplicationService:
                 apply_localized_fields(r, resolved_lang, _LOOKUP_FIELDS) for r in raw_lookups
             ]
 
-        return {
+        payload = {
             "company": {
                 "id": str(ctx.company_id),
                 "slug": ctx.slug,
@@ -154,6 +167,13 @@ class WorkspaceApplicationService:
             "lookup_records": lookup_records,
             "total_lookup_records": total_lookup_records,
         }
+        cache_service.set_json(
+            "public_portal",
+            cache_key,
+            payload,
+            ttl_seconds=get_settings().cache_ttl_portal_seconds,
+        )
+        return payload
 
     def get_sitemap_data(self, ctx: CompanyContext) -> dict[str, Any]:
         return self._workspaces.get_sitemap_data(ctx)

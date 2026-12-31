@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -24,6 +24,8 @@ from app.shared_kernel.domain.exceptions import (
     ValidationError,
 )
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext, MembershipClaim
+from app.shared_kernel.infrastructure.cache.cache_service import cache_service
+from app.shared_kernel.infrastructure.config import get_settings
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.session import (
     company_session,
@@ -114,6 +116,110 @@ def _serialize_temp_membership(
     }
 
 
+def _serialize_principal_cache(principal: AuthPrincipal) -> dict[str, Any]:
+    return {
+        "user_id": str(principal.user_id),
+        "email": principal.email,
+        "full_name": principal.full_name,
+        "is_platform_admin": principal.is_platform_admin,
+        "memberships": {
+            slug: {
+                "role": claim.role.value,
+                "branch_id": claim.branch_id,
+                "is_temp_maintenance": claim.is_temp_maintenance,
+                "expires_at": claim.expires_at,
+            }
+            for slug, claim in principal.memberships.items()
+        },
+    }
+
+
+def _deserialize_principal_cache(data: Any) -> tuple[AuthPrincipal | None, bool]:
+    """Reconstruct AuthPrincipal while enforcing expires_at/revoked_at on every cache hit."""
+    if not isinstance(data, dict):
+        return None, False
+    try:
+        user_id = UUID(str(data["user_id"]))
+        email = str(data["email"])
+        full_name = str(data["full_name"])
+        is_platform_admin = bool(data["is_platform_admin"])
+        raw_memberships = data.get("memberships") or {}
+        if not isinstance(raw_memberships, dict):
+            return None, False
+    except (KeyError, TypeError, ValueError):
+        return None, False
+
+    if is_platform_admin:
+        return (
+            AuthPrincipal(
+                user_id=user_id,
+                email=email,
+                full_name=full_name,
+                is_platform_admin=True,
+                memberships={},
+            ),
+            True,
+        )
+
+    now = datetime.now(UTC)
+    active_memberships: dict[str, MembershipClaim] = {}
+    had_inactive_temp = False
+    dropped_any = False
+
+    for slug, raw_claim in raw_memberships.items():
+        if not isinstance(raw_claim, dict):
+            return None, False
+        is_temp = bool(raw_claim.get("is_temp_maintenance", False))
+        if raw_claim.get("revoked_at") is not None:
+            dropped_any = True
+            if is_temp:
+                had_inactive_temp = True
+            continue
+        raw_exp = raw_claim.get("expires_at")
+        exp_iso: str | None = None
+        if raw_exp is not None:
+            try:
+                exp_dt = datetime.fromisoformat(str(raw_exp))
+            except ValueError:
+                return None, False
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=UTC)
+            if exp_dt <= now:
+                dropped_any = True
+                if is_temp:
+                    had_inactive_temp = True
+                continue
+            exp_iso = str(raw_exp)
+        try:
+            claim_role = Role(str(raw_claim["role"]))
+        except (KeyError, ValueError):
+            return None, False
+        raw_branch = raw_claim.get("branch_id")
+        active_memberships[str(slug)] = MembershipClaim(
+            role=claim_role,
+            branch_id=str(raw_branch) if raw_branch is not None else None,
+            is_temp_maintenance=is_temp,
+            expires_at=exp_iso,
+        )
+
+    if dropped_any:
+        cache_service.delete("principal", str(user_id))
+
+    if not active_memberships and had_inactive_temp:
+        return None, True
+
+    return (
+        AuthPrincipal(
+            user_id=user_id,
+            email=email,
+            full_name=full_name,
+            is_platform_admin=False,
+            memberships=active_memberships,
+        ),
+        True,
+    )
+
+
 class SqlAlchemyIdentityRepository:
     @staticmethod
     def _build_memberships_for_user(
@@ -155,9 +261,14 @@ class SqlAlchemyIdentityRepository:
 
         return memberships, has_inactive_temp
 
-    def load_principal_by_user_id(self, user_id: UUID) -> AuthPrincipal | None:
-        with control_read_session() as conn:
-            user = orm_session(conn).scalar(select(UserModel).where(UserModel.id == user_id))
+    def load_principal_by_user_id(
+        self,
+        user_id: UUID,
+        *,
+        conn: Connection | None = None,
+    ) -> AuthPrincipal | None:
+        def _query(active_conn: Connection) -> AuthPrincipal | None:
+            user = orm_session(active_conn).scalar(select(UserModel).where(UserModel.id == user_id))
             if user is None:
                 return None
 
@@ -165,17 +276,41 @@ class SqlAlchemyIdentityRepository:
             if is_platform_admin:
                 memberships: dict[str, MembershipClaim] = {}
             else:
-                memberships, has_inactive_temp = self._build_memberships_for_user(conn, user.id)
+                memberships, has_inactive_temp = self._build_memberships_for_user(
+                    active_conn, user.id
+                )
                 if not memberships and has_inactive_temp:
                     return None
 
-        return AuthPrincipal(
-            user_id=user.id,
-            email=str(user.email),
-            full_name=str(user.full_name),
-            is_platform_admin=is_platform_admin,
-            memberships=memberships,
-        )
+            return AuthPrincipal(
+                user_id=user.id,
+                email=str(user.email),
+                full_name=str(user.full_name),
+                is_platform_admin=is_platform_admin,
+                memberships=memberships,
+            )
+
+        if conn is not None:
+            return _query(conn)
+
+        cache_key = str(user_id)
+        cached_raw = cache_service.get_json("principal", cache_key)
+        if cached_raw is not None:
+            cached_principal, is_valid = _deserialize_principal_cache(cached_raw)
+            if is_valid:
+                return cached_principal
+
+        with control_read_session() as session_conn:
+            principal = _query(session_conn)
+
+        if principal is not None:
+            cache_service.set_json(
+                "principal",
+                cache_key,
+                _serialize_principal_cache(principal),
+                ttl_seconds=get_settings().cache_ttl_principal_seconds,
+            )
+        return principal
 
     def authenticate(self, email: str, password: str) -> dict[str, Any]:
         with control_session() as conn:
@@ -461,6 +596,8 @@ class SqlAlchemyIdentityRepository:
         except IntegrityError as exc:
             raise ConflictError("User is already a member of this company") from exc
 
+        cache_service.delete("principal", str(user_id))
+
         return self._serialize_member(
             user_id=user_id,
             email=stored_email,
@@ -575,6 +712,8 @@ class SqlAlchemyIdentityRepository:
                 .values(role=new_role, branch_id=new_branch_id)
             )
 
+        cache_service.delete("principal", str(target_user_id))
+
         branch_name: str | None = None
         if new_branch_id is not None:
             if validated_branch_name is not None:
@@ -621,6 +760,7 @@ class SqlAlchemyIdentityRepository:
                     CompanyMembershipModel.user_id == target_user_id,
                 )
             )
+        cache_service.delete("principal", str(target_user_id))
 
     def get_user_by_id(
         self,
@@ -814,9 +954,13 @@ class SqlAlchemyIdentityRepository:
             return _serialize_temp_membership(membership, user, db_now)
 
         if conn is not None:
-            return _upsert(conn)
+            result = _upsert(conn)
+            cache_service.delete("principal", str(result["user_id"]))
+            return result
         with control_session() as session_conn:
-            return _upsert(session_conn)
+            result = _upsert(session_conn)
+        cache_service.delete("principal", str(result["user_id"]))
+        return result
 
     def revoke_temp_maintenance_membership(
         self,
@@ -847,9 +991,13 @@ class SqlAlchemyIdentityRepository:
             return _serialize_temp_membership(updated, user, db_now)
 
         if conn is not None:
-            return _revoke(conn)
+            result = _revoke(conn)
+            cache_service.delete("principal", str(user_id))
+            return result
         with control_session() as session_conn:
-            return _revoke(session_conn)
+            result = _revoke(session_conn)
+        cache_service.delete("principal", str(user_id))
+        return result
 
     def list_temp_maintenance_memberships(
         self,
@@ -999,9 +1147,13 @@ class SqlAlchemyIdentityRepository:
             return _serialize_temp_membership(updated, user, db_now)
 
         if conn is not None:
-            return _update(conn)
+            result = _update(conn)
+            cache_service.delete("principal", str(user_id))
+            return result
         with control_session() as session_conn:
-            return _update(session_conn)
+            result = _update(session_conn)
+        cache_service.delete("principal", str(user_id))
+        return result
 
     def get_company_membership(
         self,

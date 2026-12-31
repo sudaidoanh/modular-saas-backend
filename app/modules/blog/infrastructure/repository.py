@@ -19,6 +19,7 @@ from app.shared_kernel.domain.rules import (
     parse_translations_json,
 )
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.cache.cache_service import cache_service
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
 from app.shared_kernel.infrastructure.db.session import (
@@ -169,6 +170,7 @@ class SqlAlchemyBlogRepository:
                 db.flush()
         except IntegrityError as exc:
             raise ConflictError(f"Blog slug '{data['slug']}' already exists") from exc
+        cache_service.delete_pattern("public_portal", f"{ctx.company_id}:*")
         return {
             **data,
             "id": str(pid),
@@ -255,7 +257,9 @@ class SqlAlchemyBlogRepository:
                         f"current v{int(cur_ver)} — reload and retry"
                     )
                 raise NotFoundError("Blog post not found")
-            return self._serialize_post(updated)
+            result = self._serialize_post(updated)
+        cache_service.delete_pattern("public_portal", f"{ctx.company_id}:*")
+        return result
 
     def delete_post(self, ctx: CompanyContext, post_id: UUID) -> None:
         with company_session(ctx) as conn:
@@ -264,6 +268,7 @@ class SqlAlchemyBlogRepository:
             )
             if deleted is None:
                 raise NotFoundError("Blog post not found")
+        cache_service.delete_pattern("public_portal", f"{ctx.company_id}:*")
 
     def list_public_sitemap_posts(
         self,
