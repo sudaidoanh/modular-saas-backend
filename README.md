@@ -4,25 +4,38 @@
 [![FastAPI](https://img.shields.io/badge/FastAPI-Python_3.13-009688?style=flat-square&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL_16-Schema%2BFORCE_RLS-336791?style=flat-square&logo=postgresql&logoColor=white)](https://www.postgresql.org)
 
-Standalone **Modular Multi-Tenant Enterprise SaaS Backend** (**DDD + Clean Architecture**) supporting:
-- **Platform Operator Control Plane:** Manage Companies, Subscription Plans (`Starter`, `Growth`, `Enterprise`), Module Entitlements, and **Automated 1% Monthly GMV Commission Billing** (netting refunds, issuing official monthly invoices due on the **1st of every month**).
-- **Organization Core:** Self-managed **Branches (`chi nhánh`)** respecting plan limits, scoped RBAC (`platform_admin`, `company_owner`, `branch_manager`, `accountant`, `seller`, `customer_service`), **Customer Portal** (OTP auth & order tracking), **System-Wide Audit Logs & Transactional Outbox**, and 3-layer PostgreSQL isolation (`company_<slug>` + `app_runtime NOBYPASSRLS` + **22-table `FORCE ROW LEVEL SECURITY`**).
+Standalone **Modular Multi-Tenant Enterprise SaaS Backend** (**Strict Modular Monolith + DDD + Clean Architecture + 100% SQLAlchemy 2.0 ORM**) supporting:
+- **Platform Operator Control Plane:** Manage Companies, Subscription Plans (`Starter`, `Growth`, `Enterprise`), A-La-Carte Module Entitlements, **Automated 1% Monthly GMV Commission & Anniversary Billing**, Unified Payment Gateway & Webhook Idempotency, and Cross-Realm Support Tickets / Ops Chat.
+- **Organization Core:** Self-managed **Branches (`chi nhánh`)** respecting plan limits, scoped RBAC (`platform_admin`, `company_owner`, `branch_manager`, `accountant`, `seller`, `customer_service`), **Tenant Kanban & Internal Messaging**, **JIT Read-Only Maintenance Tracing**, **Customer Portal** (OTP auth & order tracking), **System-Wide Audit Logs & Transactional Outbox + WebSockets**, and 3-layer PostgreSQL isolation (`company_<slug>` + `app_runtime NOBYPASSRLS` + **27-table `FORCE ROW LEVEL SECURITY`**).
 - **Interlocking Composable Modules:**
   - **Commerce** (branch-scoped catalog, orders, refunds → auto posts Accounting double-entry + 1% commission accrual)
   - **Inventory** (per-branch stock balances, non-negative enforcement, inter-branch transfers, movement ledger)
-  - **Accounting** (Chart of Accounts, strict balanced Double-Entry Journals `Debit == Credit`, Trial Balance)
-  - **HRM** (branch-scoped employee directory & payroll base)
+  - **Accounting** (Chart of Accounts, strict balanced Double-Entry Journals `Debit == Credit`, Period Locks & Trial Balance / P&L / Balance Sheet)
+  - **HRM** (branch-scoped employee directory & monthly payroll runs)
   - **Paid Lookup** (end-user pay-per-query verification service settled via Payment Engine + Accounting)
-  - **Blog / CMS** (SEO articles embedded into the Company public portal)
+  - **Blog / CMS** (SEO bilingual articles embedded into the Company public portal)
   - **Async Jobs** (Dual-Cloud `local` / `aws_floci` / `azure_floci` CSV Import/Export + Worker + DLQ)
-- **Automated AST File-Role Architecture Gate (`scripts/check_architecture.py`):** Zero-dependency static AST gate enforced in CI (`Architecture & File-Role Gate`) and pytest across 100% of `app/`, guaranteeing strict `presentation/{router,schemas,validators}` -> `application` -> `domain` <- `infrastructure` boundaries, line budgets, and fail-closed `admin_transaction()` isolation.
 
-See [`docs/DOMAINS.md`](./docs/DOMAINS.md) for full domain classification, the File-Role Clean Architecture Matrix, and Kubernetes deployment topology (`Deployment/msb-api`, `Deployment/msb-worker`, `Job/msb-migration`, `CronJob/msb-monthly-billing`).
+## Strict Modular Monolith & SQLAlchemy 2.0 ORM Architecture
+
+All 22 bounded contexts across `app/platform/`, `app/organization/`, and `app/modules/` (plus `app/shared_kernel/` and `app/bootstrap/seed.py`) are mechanically isolated and migrated to **100% SQLAlchemy 2.0 ORM** (`43` declarative models):
+
+- **`public.py` (`module_public_gateway`):** The **only** permitted cross-module entrypoint. Returns pure Python DTOs/dataclasses/dicts/primitives (never ORM models, FastAPI, Pydantic, or raw SQL), supports optional `conn: Connection | None = None` for multi-module atomic transactions, and provides batch lookup helpers (`get_branches_by_ids`, `get_users_by_ids`, `get_products_by_ids`, `get_branch_stock_map`) to prevent N+1 queries.
+- **`infrastructure/models.py` (`infrastructure_models`):** Single-owner SQLAlchemy 2.0 declarative ORM models built on `ControlBase` (`schema="public"`) and `TenantBase` (`schema="tenant"`, translated dynamically per transaction via `schema_translate_map={"tenant": safe_schema}` inside `company_session()` alongside `SET LOCAL search_path` + `FORCE RLS`). Zero cross-module ORM imports and zero runtime `create_all()` (schema DDL is exclusively owned by Alembic).
+- **Automated AST Architecture Gate (`scripts/check_architecture.py`):** Zero-dependency static AST gate enforced in CI (`Architecture & File-Role Gate`) and `tests/ops/test_architecture_rules.py` across 100% of `app/`:
+  - `ARCH001`–`ARCH801`: Strict file-role classification, line budgets (`router`/`schemas` `<= 260L`, `validators` `<= 180L`), Clean Architecture layer boundaries, and fail-closed `admin_transaction()` / `owner_transaction()` allowlists.
+  - `ARCH901`: Strict repo-wide module isolation (only own context, `app.shared_kernel.*`, or `app.<group>.<other>.public` may be imported — blocks absolute, relative, and package-level cross-module leaks).
+  - `ARCH902`: Zero `app/shared_kernel/**` reverse dependencies (`gateway_registry.py` ports are wired at startup in `app/bootstrap/app_factory.py`).
+  - `ARCH903`: Zero runtime -> `app.bootstrap.*` imports.
+  - `ARCH904`: Zero `sqlalchemy.text(...)` or `exec_driver_sql(...)` in all business repositories, ORM models, `shared_kernel` repositories, and `app/bootstrap/seed.py` (sole allowlist: `app/organization/isolation/infrastructure/repository.py` for PostgreSQL `pg_class`/`SAVEPOINT` RLS proof).
+  - `ARCH905`: Strict `public.py` gateway contract (forbids FastAPI, Pydantic, raw SQL, ORM `models.py`, and `ControlBase`/`TenantBase` ORM classes).
+
+See [`docs/DOMAINS.md`](./docs/DOMAINS.md) and [`.gemini/rules/backend-ddd.md`](./.gemini/rules/backend-ddd.md) for full domain classification, the File-Role Clean Architecture Matrix, and Kubernetes deployment topology (`Deployment/msb-api`, `Deployment/msb-worker`, `Job/msb-migration`, `CronJob/msb-monthly-billing`).
 
 ## Production Operations & Scale
 
-### 22-Table `FORCE ROW LEVEL SECURITY`
-Every tenant schema (`company_<slug>`) enforces 3-layer isolation across all **22 tenant tables** (including `audit_logs` and `outbox_events`): dedicated schema `search_path`, restricted `app_runtime` (`NOBYPASSRLS`) role, and PostgreSQL `FORCE ROW LEVEL SECURITY`. Verify live at `GET /api/admin/isolation-proof`.
+### 27-Table `FORCE ROW LEVEL SECURITY`
+Every tenant schema (`company_<slug>`) enforces 3-layer isolation across all **27 tenant tables** (core workspace + all 7 composable modules): dedicated schema `search_path`, restricted `app_runtime` (`NOBYPASSRLS`) role, and PostgreSQL `FORCE ROW LEVEL SECURITY`. Verify live at `GET /api/admin/isolation-proof`.
 
 ### Multi-Tenant Alembic Migrations (`alembic` & `migration_cli`)
 Schema evolution is managed by **Alembic** across independent revision branches (`control` on `public`, `company` core tables on `company_<slug>`, and 7 a-la-carte `module_*` branches), executing tenant DDL fail-closed as `msb_owner` with zero `app_runtime` privileges on `alembic_version` and synced with `public.schema_migration_history`:
@@ -67,6 +80,6 @@ kubectl apply -k deploy/k8s
 
 ```bash
 docker compose up -d --build
-# Local strict CI gates (including AST File-Role Architecture Gate):
+# Local strict CI gates (including AST File-Role & Modular Monolith Gate):
 python scripts/check_architecture.py && ruff format --check . && ruff check . && mypy app scripts/check_architecture.py && pytest -v && docker build -t modular-saas-backend:local .
 ```

@@ -6,7 +6,8 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import uuid4
 
-from sqlalchemy import Connection, text
+from sqlalchemy import Connection, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.shared_kernel.domain.constants import DB_OWNER_ROLE, ModuleKey
 from app.shared_kernel.infrastructure.db.alembic_runner import (
@@ -17,6 +18,7 @@ from app.shared_kernel.infrastructure.db.alembic_runner import (
     upgrade_control_plane,
 )
 from app.shared_kernel.infrastructure.db.company_ddl import MODULE_PROVISION_ORDER
+from app.shared_kernel.infrastructure.db.models import SchemaMigrationHistoryModel
 from app.shared_kernel.infrastructure.db.session import (
     admin_transaction,
     control_session,
@@ -141,11 +143,10 @@ def _record_migrations(
     executed_by_role = str(conn.execute(text("SELECT current_user")).scalar_one())
     existing_rows = (
         conn.execute(
-            text(
-                "SELECT version, checksum FROM public.schema_migration_history "
-                "WHERE target_schema = :target_schema"
-            ),
-            {"target_schema": target_schema},
+            select(
+                SchemaMigrationHistoryModel.version,
+                SchemaMigrationHistoryModel.checksum,
+            ).where(SchemaMigrationHistoryModel.target_schema == target_schema)
         )
         .mappings()
         .all()
@@ -164,37 +165,28 @@ def _record_migrations(
             continue
 
         inserted = conn.execute(
-            text(
-                "INSERT INTO public.schema_migration_history "
-                "(id, target_schema, version, description, checksum, executed_by_role) "
-                "VALUES (:id, :target_schema, :version, :description, :checksum, :role) "
-                "ON CONFLICT (target_schema, version) DO NOTHING "
-                "RETURNING version"
-            ),
-            {
-                "id": uuid4(),
-                "target_schema": target_schema,
-                "version": step.version,
-                "description": step.description,
-                "checksum": expected_checksum,
-                "role": executed_by_role,
-            },
+            pg_insert(SchemaMigrationHistoryModel)
+            .values(
+                id=uuid4(),
+                target_schema=target_schema,
+                version=step.version,
+                description=step.description,
+                checksum=expected_checksum,
+                executed_by_role=executed_by_role,
+            )
+            .on_conflict_do_nothing(index_elements=["target_schema", "version"])
+            .returning(SchemaMigrationHistoryModel.version)
         ).first()
         if inserted is not None:
             applied += 1
         else:
-            stored_row = (
-                conn.execute(
-                    text(
-                        "SELECT checksum FROM public.schema_migration_history "
-                        "WHERE target_schema = :target_schema AND version = :version"
-                    ),
-                    {"target_schema": target_schema, "version": step.version},
+            stored_checksum_val = conn.execute(
+                select(SchemaMigrationHistoryModel.checksum).where(
+                    SchemaMigrationHistoryModel.target_schema == target_schema,
+                    SchemaMigrationHistoryModel.version == step.version,
                 )
-                .mappings()
-                .first()
-            )
-            if stored_row and str(stored_row["checksum"]) != expected_checksum:
+            ).scalar_one_or_none()
+            if stored_checksum_val is not None and str(stored_checksum_val) != expected_checksum:
                 raise RuntimeError(
                     f"Migration checksum drift detected for {target_schema}.{step.version}"
                 )
@@ -396,10 +388,14 @@ def get_migration_status() -> dict[str, Any]:
     with control_session() as conn:
         history_rows = (
             conn.execute(
-                text(
-                    "SELECT target_schema, version, applied_at, executed_by_role "
-                    "FROM public.schema_migration_history "
-                    "ORDER BY target_schema ASC, version ASC"
+                select(
+                    SchemaMigrationHistoryModel.target_schema,
+                    SchemaMigrationHistoryModel.version,
+                    SchemaMigrationHistoryModel.applied_at,
+                    SchemaMigrationHistoryModel.executed_by_role,
+                ).order_by(
+                    SchemaMigrationHistoryModel.target_schema.asc(),
+                    SchemaMigrationHistoryModel.version.asc(),
                 )
             )
             .mappings()

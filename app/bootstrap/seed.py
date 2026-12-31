@@ -1,13 +1,31 @@
 from __future__ import annotations
 
-import json
 from uuid import UUID, uuid4
 
-from sqlalchemy import text
+from sqlalchemy import exists, func, insert, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from app.modules.accounting.infrastructure.repository import SqlAlchemyAccountingRepository
-from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
-from app.platform.plans.infrastructure.repository import SqlAlchemyPlanRepository
+from app.modules.accounting import public as accounting_public
+from app.modules.blog.infrastructure.models import BlogPostModel
+from app.modules.commerce.infrastructure.models import CategoryModel, ProductModel
+from app.modules.hrm.infrastructure.models import EmployeeModel
+from app.modules.inventory.infrastructure.models import BranchInventoryModel
+from app.modules.lookup.infrastructure.models import LookupRecordModel
+from app.organization.branches.infrastructure.models import BranchModel
+from app.organization.identity.infrastructure.models import (
+    CompanyMembershipModel,
+    UserModel,
+)
+from app.organization.kanban.infrastructure.models import KanbanTaskModel
+from app.organization.workspace.infrastructure.models import WorkspaceUiConfigModel
+from app.platform.companies import public as companies_public
+from app.platform.companies.infrastructure.models import CompanyModuleSubscriptionModel
+from app.platform.plans import public as plans_public
+from app.platform.support.infrastructure.models import (
+    PlatformMessageModel,
+    SupportTicketMessageModel,
+    SupportTicketModel,
+)
 from app.shared_kernel.domain.constants import ModuleKey, PlanCode, Role
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.migrations import run_all_migrations
@@ -18,7 +36,7 @@ from app.shared_kernel.infrastructure.security.jwt_service import hash_password
 def initialize_company_workspace(ctx: CompanyContext) -> None:
     """Seeds core workspace + only the modules currently enabled for the company."""
     if ctx.has_module(ModuleKey.ACCOUNTING):
-        SqlAlchemyAccountingRepository().seed_chart_of_accounts(ctx)
+        accounting_public.ensure_default_chart_of_accounts(ctx)
 
     is_fashion = ctx.industry == "fashion"
     is_tech = ctx.industry == "electronics"
@@ -27,30 +45,44 @@ def initialize_company_workspace(ctx: CompanyContext) -> None:
     with company_session(ctx) as conn:
         hq_id = uuid4()
         b2_id = uuid4()
-        if int(conn.execute(text("SELECT COUNT(*) FROM branches")).scalar_one()) == 0:
+        branch_count = int(conn.execute(select(func.count()).select_from(BranchModel)).scalar_one())
+        if branch_count == 0:
             conn.execute(
-                text(
-                    "INSERT INTO branches (id, company_id, code, name, city, address, "
-                    "manager_name, is_headquarters) VALUES "
-                    "(:id1, :cid, 'HQ-HCM', :n1, 'Ho Chi Minh City', 'District 1 Flagship', "
-                    "'Minh Le', TRUE), "
-                    "(:id2, :cid, 'BR-HN', :n2, 'Hanoi', 'Hoan Kiem Hub', 'Lan Tran', FALSE)"
-                ),
-                {
-                    "id1": hq_id,
-                    "id2": b2_id,
-                    "cid": ctx.company_id,
-                    "n1": f"{ctx.name} — HQ District 1",
-                    "n2": f"{ctx.name} — Hanoi Branch",
-                },
+                insert(BranchModel),
+                [
+                    {
+                        "id": hq_id,
+                        "company_id": ctx.company_id,
+                        "code": "HQ-HCM",
+                        "name": f"{ctx.name} — HQ District 1",
+                        "city": "Ho Chi Minh City",
+                        "address": "District 1 Flagship",
+                        "manager_name": "Minh Le",
+                        "is_headquarters": True,
+                    },
+                    {
+                        "id": b2_id,
+                        "company_id": ctx.company_id,
+                        "code": "BR-HN",
+                        "name": f"{ctx.name} — Hanoi Branch",
+                        "city": "Hanoi",
+                        "address": "Hoan Kiem Hub",
+                        "manager_name": "Lan Tran",
+                        "is_headquarters": False,
+                    },
+                ],
             )
         else:
-            row = conn.execute(
-                text("SELECT id FROM branches ORDER BY is_headquarters DESC LIMIT 1")
-            ).first()
-            hq_id = UUID(str(row[0])) if row else hq_id
+            existing_hq = conn.execute(
+                select(BranchModel.id).order_by(BranchModel.is_headquarters.desc()).limit(1)
+            ).scalar_one_or_none()
+            if existing_hq is not None:
+                hq_id = existing_hq
 
-        if int(conn.execute(text("SELECT COUNT(*) FROM workspace_ui_configs")).scalar_one()) == 0:
+        ui_count = int(
+            conn.execute(select(func.count()).select_from(WorkspaceUiConfigModel)).scalar_one()
+        )
+        if ui_count == 0:
             menu = [
                 {"label": "Catalog", "href": "#catalog"},
                 {"label": "Paid Lookup", "href": "#lookup"},
@@ -148,36 +180,29 @@ def initialize_company_workspace(ctx: CompanyContext) -> None:
                 {"id": "accounting", "title": "Balanced Ledger Journals", "enabled": True},
             ]
             conn.execute(
-                text(
-                    "INSERT INTO workspace_ui_configs (id, company_id, brand_name, tagline, "
-                    "accent_color, surface_theme, seo_title, seo_description, seo_keywords, "
-                    "header_menu_json, homepage_blocks_json, sidebar_items_json, "
-                    "dashboard_panels_json) VALUES (:id, :cid, :b, :tag, :acc, 'light', :st, :sd, "
-                    ":sk, CAST(:m AS jsonb), CAST(:blk AS jsonb), CAST(:sb AS jsonb), "
-                    "CAST(:pan AS jsonb))"
-                ),
-                {
-                    "id": uuid4(),
-                    "cid": ctx.company_id,
-                    "b": ctx.name,
-                    "tag": f"Modular {ctx.industry} enterprise portal",
-                    "acc": accent,
-                    "st": f"{ctx.name} — Official Storefront, Lookup & Journal",
-                    "sd": (
+                insert(WorkspaceUiConfigModel).values(
+                    id=uuid4(),
+                    company_id=ctx.company_id,
+                    brand_name=ctx.name,
+                    tagline=f"Modular {ctx.industry} enterprise portal",
+                    accent_color=accent,
+                    surface_theme="light",
+                    seo_title=f"{ctx.name} — Official Storefront, Lookup & Journal",
+                    seo_description=(
                         f"Shop {ctx.name}, verify authentic serials via paid lookup, and read "
                         "official editorial updates."
                     ),
-                    "sk": f"{ctx.industry}, {ctx.slug}, multi-branch commerce, lookup",
-                    "m": json.dumps(menu),
-                    "blk": json.dumps(blocks),
-                    "sb": json.dumps(sidebar),
-                    "pan": json.dumps(panels),
-                },
+                    seo_keywords=f"{ctx.industry}, {ctx.slug}, multi-branch commerce, lookup",
+                    header_menu_json=menu,
+                    homepage_blocks_json=blocks,
+                    sidebar_items_json=sidebar,
+                    dashboard_panels_json=panels,
+                )
             )
 
         if (
             ctx.has_module(ModuleKey.COMMERCE)
-            and int(conn.execute(text("SELECT COUNT(*) FROM categories")).scalar_one()) == 0
+            and int(conn.execute(select(func.count()).select_from(CategoryModel)).scalar_one()) == 0
         ):
             c1, c2 = uuid4(), uuid4()
             cat_rows = (
@@ -195,14 +220,19 @@ def initialize_company_workspace(ctx: CompanyContext) -> None:
                     else [(c1, "Signature", "signature"), (c2, "Bundles", "bundles")]
                 )
             )
-            for idx, (cid_val, cname, cslug) in enumerate(cat_rows):
-                conn.execute(
-                    text(
-                        "INSERT INTO categories (id, company_id, name, slug, sort_order) "
-                        "VALUES (:id, :cid, :n, :s, :o)"
-                    ),
-                    {"id": cid_val, "cid": ctx.company_id, "n": cname, "s": cslug, "o": idx},
-                )
+            conn.execute(
+                insert(CategoryModel),
+                [
+                    {
+                        "id": cid_val,
+                        "company_id": ctx.company_id,
+                        "name": cname,
+                        "slug": cslug,
+                        "sort_order": idx,
+                    }
+                    for idx, (cid_val, cname, cslug) in enumerate(cat_rows)
+                ],
+            )
             prods = (
                 [
                     (
@@ -269,82 +299,85 @@ def initialize_company_workspace(ctx: CompanyContext) -> None:
                     ]
                 )
             )
-            for sku, cat_id, pname, desc, price, stock, img_url in prods:
-                conn.execute(
-                    text(
-                        "INSERT INTO products (id, company_id, branch_id, category_id, sku, name, "
-                        "description, price_cents, stock_qty, image_url) "
-                        "VALUES (:id, :cid, :bid, :catid, :sku, :n, :d, :p, :s, :img)"
-                    ),
+            conn.execute(
+                insert(ProductModel),
+                [
                     {
                         "id": uuid4(),
-                        "cid": ctx.company_id,
-                        "bid": hq_id,
-                        "catid": cat_id,
+                        "company_id": ctx.company_id,
+                        "branch_id": hq_id,
+                        "category_id": cat_id,
                         "sku": sku,
-                        "n": pname,
-                        "d": desc,
-                        "p": price,
-                        "s": stock,
-                        "img": img_url,
-                    },
-                )
+                        "name": pname,
+                        "description": desc,
+                        "price_cents": price,
+                        "stock_qty": stock,
+                        "image_url": img_url,
+                    }
+                    for sku, cat_id, pname, desc, price, stock, img_url in prods
+                ],
+            )
 
         if (
             ctx.has_module(ModuleKey.HRM)
-            and int(conn.execute(text("SELECT COUNT(*) FROM employees")).scalar_one()) == 0
+            and int(conn.execute(select(func.count()).select_from(EmployeeModel)).scalar_one()) == 0
         ):
             conn.execute(
-                text(
-                    "INSERT INTO employees (id, company_id, branch_id, employee_code, full_name, "
-                    "email, department, job_title, monthly_salary_cents) VALUES "
-                    "(:id1, :cid, :b1, 'EMP-001', 'Minh Le', :e1, 'Operations', 'Branch Manager', "
-                    "220000), "
-                    "(:id2, :cid, :b2, 'EMP-002', 'Hanh Nguyen', :e2, 'Finance', "
-                    "'Senior Accountant', 240000)"
-                ),
-                {
-                    "id1": uuid4(),
-                    "id2": uuid4(),
-                    "cid": ctx.company_id,
-                    "b1": hq_id,
-                    "b2": b2_id,
-                    "e1": f"manager@{ctx.slug}.dev",
-                    "e2": f"accountant@{ctx.slug}.dev",
-                },
+                insert(EmployeeModel),
+                [
+                    {
+                        "id": uuid4(),
+                        "company_id": ctx.company_id,
+                        "branch_id": hq_id,
+                        "employee_code": "EMP-001",
+                        "full_name": "Minh Le",
+                        "email": f"manager@{ctx.slug}.dev",
+                        "department": "Operations",
+                        "job_title": "Branch Manager",
+                        "monthly_salary_cents": 220000,
+                    },
+                    {
+                        "id": uuid4(),
+                        "company_id": ctx.company_id,
+                        "branch_id": b2_id,
+                        "employee_code": "EMP-002",
+                        "full_name": "Hanh Nguyen",
+                        "email": f"accountant@{ctx.slug}.dev",
+                        "department": "Finance",
+                        "job_title": "Senior Accountant",
+                        "monthly_salary_cents": 240000,
+                    },
+                ],
             )
 
         if (
             ctx.has_module(ModuleKey.LOOKUP)
-            and int(conn.execute(text("SELECT COUNT(*) FROM lookup_records")).scalar_one()) == 0
+            and int(conn.execute(select(func.count()).select_from(LookupRecordModel)).scalar_one())
+            == 0
         ):
             code = f"VER-{ctx.slug[:4].upper()}-2026"
             conn.execute(
-                text(
-                    "INSERT INTO lookup_records (id, company_id, record_code, category, "
-                    "subject_name, status_badge, summary, details_json, query_fee_cents) VALUES "
-                    "(:id, :cid, :code, 'authenticity', :subj, 'verified', "
-                    "'Official warranty & batch provenance certificate.', CAST(:det AS jsonb), 250)"
-                ),
-                {
-                    "id": uuid4(),
-                    "cid": ctx.company_id,
-                    "code": code,
-                    "subj": f"{ctx.name} Batch #2026-04 Official Certificate",
-                    "det": json.dumps(
-                        {
-                            "issued_by": ctx.name,
-                            "warranty_valid_until": "2028-12-31",
-                            "origin_branch": "HQ-HCM",
-                            "compliance": "ISO-9001 Verified",
-                        }
-                    ),
-                },
+                insert(LookupRecordModel).values(
+                    id=uuid4(),
+                    company_id=ctx.company_id,
+                    record_code=code,
+                    category="authenticity",
+                    subject_name=f"{ctx.name} Batch #2026-04 Official Certificate",
+                    status_badge="verified",
+                    summary="Official warranty & batch provenance certificate.",
+                    details_json={
+                        "issued_by": ctx.name,
+                        "warranty_valid_until": "2028-12-31",
+                        "origin_branch": "HQ-HCM",
+                        "compliance": "ISO-9001 Verified",
+                    },
+                    query_fee_cents=250,
+                )
             )
 
         if (
             ctx.has_module(ModuleKey.BLOG)
-            and int(conn.execute(text("SELECT COUNT(*) FROM blog_posts")).scalar_one()) == 0
+            and int(conn.execute(select(func.count()).select_from(BlogPostModel)).scalar_one()) == 0
         ):
             blog_title = f"How {ctx.name} Connects Multi-Branch Retail, Accounting & Lookup"
             blog_excerpt = (
@@ -353,25 +386,22 @@ def initialize_company_workspace(ctx: CompanyContext) -> None:
             )
             blog_cover = "/images/blog-hardware.svg" if is_tech else "/images/blog-retail.svg"
             conn.execute(
-                text(
-                    "INSERT INTO blog_posts (id, company_id, slug, title, excerpt, content_md, "
-                    "cover_image_url, seo_title, seo_description, author_name, is_published) "
-                    "VALUES (:id, :cid, 'launch-multi-branch-platform', :title, :exc, :md, "
-                    ":cover, :stitle, :sdesc, 'Editorial Desk', TRUE)"
-                ),
-                {
-                    "id": uuid4(),
-                    "cid": ctx.company_id,
-                    "title": blog_title,
-                    "exc": blog_excerpt,
-                    "cover": blog_cover,
-                    "stitle": blog_title,
-                    "sdesc": blog_excerpt,
-                    "md": (
+                insert(BlogPostModel).values(
+                    id=uuid4(),
+                    company_id=ctx.company_id,
+                    slug="launch-multi-branch-platform",
+                    title=blog_title,
+                    excerpt=blog_excerpt,
+                    content_md=(
                         "Every settled order automatically posts balanced debit/credit journal "
                         "entries and accrues the 1% platform fee settled on the 1st of each month."
                     ),
-                },
+                    cover_image_url=blog_cover,
+                    seo_title=blog_title,
+                    seo_description=blog_excerpt,
+                    author_name="Editorial Desk",
+                    is_published=True,
+                )
             )
 
     if ctx.has_module(ModuleKey.COMMERCE) and ctx.has_module(ModuleKey.INVENTORY):
@@ -732,95 +762,106 @@ def backfill_bilingual_and_branding(ctx: CompanyContext) -> None:
     with company_session(ctx) as conn:
         if ctx.slug in logo_by_slug:
             conn.execute(
-                text(
-                    "UPDATE workspace_ui_configs SET logo_url = :logo "
-                    "WHERE company_id = :cid AND logo_url IS NULL"
-                ),
-                {"logo": logo_by_slug[ctx.slug], "cid": ctx.company_id},
+                update(WorkspaceUiConfigModel)
+                .where(
+                    WorkspaceUiConfigModel.company_id == ctx.company_id,
+                    WorkspaceUiConfigModel.logo_url.is_(None),
+                )
+                .values(logo_url=logo_by_slug[ctx.slug])
             )
         conn.execute(
-            text(
-                "UPDATE workspace_ui_configs "
-                "SET storefront_sidebar_json = CAST(:sf_sb AS jsonb) "
-                "WHERE company_id = :cid AND storefront_sidebar_json = '[]'::jsonb"
-            ),
-            {"sf_sb": json.dumps(default_storefront_sidebar), "cid": ctx.company_id},
+            update(WorkspaceUiConfigModel)
+            .where(
+                WorkspaceUiConfigModel.company_id == ctx.company_id,
+                WorkspaceUiConfigModel.storefront_sidebar_json == [],
+            )
+            .values(storefront_sidebar_json=default_storefront_sidebar)
         )
         conn.execute(
-            text(
-                "UPDATE workspace_ui_configs "
-                "SET translations_json = CAST(:tr AS jsonb) "
-                "WHERE company_id = :cid AND translations_json = '{}'::jsonb"
-            ),
-            {"tr": json.dumps(ws_translations), "cid": ctx.company_id},
+            update(WorkspaceUiConfigModel)
+            .where(
+                WorkspaceUiConfigModel.company_id == ctx.company_id,
+                WorkspaceUiConfigModel.translations_json == {},
+            )
+            .values(translations_json=ws_translations)
         )
 
         for bcode, bdesc, btrans in branch_backfills:
             conn.execute(
-                text(
-                    "UPDATE branches SET description = :desc "
-                    "WHERE code = :code AND (description IS NULL OR description = '')"
-                ),
-                {"desc": bdesc, "code": bcode},
+                update(BranchModel)
+                .where(
+                    BranchModel.code == bcode,
+                    or_(BranchModel.description.is_(None), BranchModel.description == ""),
+                )
+                .values(description=bdesc)
             )
             conn.execute(
-                text(
-                    "UPDATE branches SET translations_json = CAST(:tr AS jsonb) "
-                    "WHERE code = :code AND translations_json = '{}'::jsonb"
-                ),
-                {"tr": json.dumps(btrans), "code": bcode},
+                update(BranchModel)
+                .where(
+                    BranchModel.code == bcode,
+                    BranchModel.translations_json == {},
+                )
+                .values(translations_json=btrans)
             )
 
         if ctx.has_module(ModuleKey.COMMERCE):
             for cslug, (cdesc, ctrans) in category_backfills.items():
                 conn.execute(
-                    text(
-                        "UPDATE categories SET description = :desc "
-                        "WHERE slug = :slug AND (description IS NULL OR description = '')"
-                    ),
-                    {"desc": cdesc, "slug": cslug},
+                    update(CategoryModel)
+                    .where(
+                        CategoryModel.slug == cslug,
+                        or_(CategoryModel.description.is_(None), CategoryModel.description == ""),
+                    )
+                    .values(description=cdesc)
                 )
                 conn.execute(
-                    text(
-                        "UPDATE categories SET translations_json = CAST(:tr AS jsonb) "
-                        "WHERE slug = :slug AND translations_json = '{}'::jsonb"
-                    ),
-                    {"tr": json.dumps(ctrans), "slug": cslug},
+                    update(CategoryModel)
+                    .where(
+                        CategoryModel.slug == cslug,
+                        CategoryModel.translations_json == {},
+                    )
+                    .values(translations_json=ctrans)
                 )
 
             for sku, ptrans in product_backfills.items():
                 conn.execute(
-                    text(
-                        "UPDATE products SET translations_json = CAST(:tr AS jsonb) "
-                        "WHERE upper(sku) = :sku AND translations_json = '{}'::jsonb"
-                    ),
-                    {"tr": json.dumps(ptrans), "sku": sku},
+                    update(ProductModel)
+                    .where(
+                        func.upper(ProductModel.sku) == sku,
+                        ProductModel.translations_json == {},
+                    )
+                    .values(translations_json=ptrans)
                 )
 
         if ctx.has_module(ModuleKey.BLOG):
             conn.execute(
-                text(
-                    "UPDATE blog_posts SET translations_json = CAST(:tr AS jsonb) "
-                    "WHERE slug = 'launch-multi-branch-platform' "
-                    "AND translations_json = '{}'::jsonb"
-                ),
-                {"tr": json.dumps(blog_translations)},
+                update(BlogPostModel)
+                .where(
+                    BlogPostModel.slug == "launch-multi-branch-platform",
+                    BlogPostModel.translations_json == {},
+                )
+                .values(translations_json=blog_translations)
             )
 
         if ctx.has_module(ModuleKey.LOOKUP):
             conn.execute(
-                text(
-                    "UPDATE lookup_records SET description = :desc "
-                    "WHERE upper(record_code) = :code AND (description IS NULL OR description = '')"
-                ),
-                {"desc": lookup_desc, "code": lookup_code},
+                update(LookupRecordModel)
+                .where(
+                    func.upper(LookupRecordModel.record_code) == lookup_code,
+                    or_(
+                        LookupRecordModel.description.is_(None),
+                        LookupRecordModel.description == "",
+                    ),
+                )
+                .values(description=lookup_desc)
             )
             conn.execute(
-                text(
-                    "UPDATE lookup_records SET translations_json = CAST(:tr AS jsonb) "
-                    "WHERE upper(record_code) = :code AND translations_json = '{}'::jsonb"
-                ),
-                {"tr": json.dumps(lookup_translations), "code": lookup_code},
+                update(LookupRecordModel)
+                .where(
+                    func.upper(LookupRecordModel.record_code) == lookup_code,
+                    LookupRecordModel.translations_json == {},
+                )
+                .values(translations_json=lookup_translations)
             )
 
 
@@ -839,53 +880,61 @@ def backfill_seeded_visuals(ctx: CompanyContext) -> None:
         if ctx.has_module(ModuleKey.COMMERCE):
             for sku, img_path in sku_visuals.items():
                 conn.execute(
-                    text(
-                        "UPDATE products SET image_url = :img "
-                        "WHERE upper(sku) = :sku AND (image_url IS NULL OR image_url = '')"
-                    ),
-                    {"img": img_path, "sku": sku},
+                    update(ProductModel)
+                    .where(
+                        func.upper(ProductModel.sku) == sku,
+                        or_(ProductModel.image_url.is_(None), ProductModel.image_url == ""),
+                    )
+                    .values(image_url=img_path)
                 )
         if ctx.has_module(ModuleKey.BLOG):
             if ctx.slug in {"kuro-group", "volt-labs"}:
                 conn.execute(
-                    text(
-                        "UPDATE blog_posts SET cover_image_url = :cover "
-                        "WHERE cover_image_url IS NULL OR cover_image_url = ''"
-                    ),
-                    {"cover": blog_cover},
+                    update(BlogPostModel)
+                    .where(
+                        or_(
+                            BlogPostModel.cover_image_url.is_(None),
+                            BlogPostModel.cover_image_url == "",
+                        )
+                    )
+                    .values(cover_image_url=blog_cover)
                 )
             else:
                 conn.execute(
-                    text(
-                        "UPDATE blog_posts SET cover_image_url = :cover "
-                        "WHERE slug = 'launch-multi-branch-platform' "
-                        "AND (cover_image_url IS NULL OR cover_image_url = '')"
-                    ),
-                    {"cover": blog_cover},
+                    update(BlogPostModel)
+                    .where(
+                        BlogPostModel.slug == "launch-multi-branch-platform",
+                        or_(
+                            BlogPostModel.cover_image_url.is_(None),
+                            BlogPostModel.cover_image_url == "",
+                        ),
+                    )
+                    .values(cover_image_url=blog_cover)
                 )
 
 
 def backfill_branch_inventory(ctx: CompanyContext) -> None:
     """Idempotently backfill branch_inventory for products without any branch stock rows."""
     with company_session(ctx) as conn:
-        default_branch_row = conn.execute(
-            text(
-                "SELECT id FROM branches "
-                "ORDER BY is_active DESC, is_headquarters DESC, created_at ASC LIMIT 1"
+        default_hq_branch_id = conn.execute(
+            select(BranchModel.id)
+            .order_by(
+                BranchModel.is_active.desc(),
+                BranchModel.is_headquarters.desc(),
+                BranchModel.created_at.asc(),
             )
-        ).first()
-        if not default_branch_row:
+            .limit(1)
+        ).scalar_one_or_none()
+        if default_hq_branch_id is None:
             return
-        default_hq_branch_id = UUID(str(default_branch_row[0]))
+        has_inventory = exists(select(1).where(BranchInventoryModel.product_id == ProductModel.id))
         missing_products = (
             conn.execute(
-                text(
-                    "SELECT p.id, p.branch_id, p.stock_qty "
-                    "FROM products p "
-                    "WHERE NOT EXISTS ("
-                    "    SELECT 1 FROM branch_inventory bi WHERE bi.product_id = p.id"
-                    ")"
-                )
+                select(
+                    ProductModel.id,
+                    ProductModel.branch_id,
+                    ProductModel.stock_qty,
+                ).where(~has_inventory)
             )
             .mappings()
             .all()
@@ -893,19 +942,15 @@ def backfill_branch_inventory(ctx: CompanyContext) -> None:
         for prod in missing_products:
             target_branch_id = prod["branch_id"] or default_hq_branch_id
             conn.execute(
-                text(
-                    "INSERT INTO branch_inventory "
-                    "(id, company_id, branch_id, product_id, stock_qty) "
-                    "VALUES (:id, :cid, :bid, :pid, :qty) "
-                    "ON CONFLICT (branch_id, product_id) DO NOTHING"
-                ),
-                {
-                    "id": uuid4(),
-                    "cid": ctx.company_id,
-                    "bid": target_branch_id,
-                    "pid": prod["id"],
-                    "qty": int(prod["stock_qty"]),
-                },
+                pg_insert(BranchInventoryModel)
+                .values(
+                    id=uuid4(),
+                    company_id=ctx.company_id,
+                    branch_id=target_branch_id,
+                    product_id=prod["id"],
+                    stock_qty=int(prod["stock_qty"]),
+                )
+                .on_conflict_do_nothing(index_elements=["branch_id", "product_id"])
             )
 
 
@@ -913,11 +958,8 @@ def bootstrap_and_seed() -> None:
     # Idempotently run control-plane & all existing company schema migrations (active & suspended)
     run_all_migrations()
 
-    plan_repo = SqlAlchemyPlanRepository()
-    plan_repo.seed_default_plans()
-    plan_repo.seed_default_modules()
-    comp_repo = SqlAlchemyCompanyRepository()
-    acct_repo = SqlAlchemyAccountingRepository()
+    plans_public.seed_default_plans()
+    plans_public.seed_default_modules()
 
     demo_company_specs: tuple[tuple[str, str, str, str, str, tuple[str, ...]], ...] = (
         (
@@ -956,10 +998,9 @@ def bootstrap_and_seed() -> None:
     seeded_companies: dict[str, CompanyContext] = {}
     for slug, name, industry, owner_email, plan_code, target_modules in demo_company_specs:
         created_fresh = False
-        try:
-            ctx = comp_repo.get_active_company_by_slug(slug)
-        except Exception:
-            ctx = comp_repo.create_company_with_schema(
+        ctx = companies_public.get_company_by_slug(slug)
+        if ctx is None:
+            ctx = companies_public.create_company_with_schema(
                 slug=slug,
                 name=name,
                 industry=industry,
@@ -970,22 +1011,22 @@ def bootstrap_and_seed() -> None:
         with admin_transaction() as conn:
             existing_mod_count = int(
                 conn.execute(
-                    text(
-                        "SELECT COUNT(*) FROM public.company_module_subscriptions "
-                        "WHERE company_id = :cid"
-                    ),
-                    {"cid": ctx.company_id},
+                    select(func.count())
+                    .select_from(CompanyModuleSubscriptionModel)
+                    .where(CompanyModuleSubscriptionModel.company_id == ctx.company_id)
                 ).scalar_one()
             )
         if created_fresh or existing_mod_count == 0:
             for mod_code in target_modules:
-                comp_repo.subscribe_module(ctx, mod_code)
-        ctx = comp_repo.get_active_company_by_slug(slug)
+                companies_public.subscribe_module(ctx, mod_code)
+        refreshed_ctx = companies_public.get_company_by_slug(slug)
+        if refreshed_ctx is not None:
+            ctx = refreshed_ctx
         initialize_company_workspace(ctx)
         seeded_companies[slug] = ctx
 
     # Idempotently backfill Chart of Accounts & branch inventory for all other active companies
-    all_companies = comp_repo.list_companies()
+    all_companies = companies_public.list_companies_with_subscriptions()
     for comp in all_companies:
         if str(comp["status"]) != "active" or str(comp["slug"]) in seeded_companies:
             continue
@@ -1001,7 +1042,7 @@ def bootstrap_and_seed() -> None:
             owner_email=str(comp["owner_email"]),
         )
         if existing_ctx.has_module(ModuleKey.ACCOUNTING):
-            acct_repo.seed_chart_of_accounts(existing_ctx)
+            accounting_public.ensure_default_chart_of_accounts(existing_ctx)
         if existing_ctx.has_module(ModuleKey.COMMERCE) and existing_ctx.has_module(
             ModuleKey.INVENTORY
         ):
@@ -1043,43 +1084,35 @@ def bootstrap_and_seed() -> None:
     with admin_transaction() as conn:
         seeded_user_ids: dict[str, UUID] = {}
         for email, plain_pw, full_name, is_plat, memberships in demo_users:
-            row = (
-                conn.execute(
-                    text("SELECT id FROM public.users WHERE lower(email) = lower(:email)"),
-                    {"email": email},
-                )
-                .mappings()
-                .first()
-            )
-            if row:
-                uid = UUID(str(row["id"]))
+            existing_uid = conn.execute(
+                select(UserModel.id).where(func.lower(UserModel.email) == func.lower(email))
+            ).scalar_one_or_none()
+            if existing_uid is not None:
+                uid = existing_uid
             else:
                 uid = uuid4()
                 conn.execute(
-                    text(
-                        "INSERT INTO public.users (id, email, full_name, password_hash, "
-                        "is_platform_admin) VALUES (:id, :e, :f, :p, :pa)"
-                    ),
-                    {
-                        "id": uid,
-                        "e": email,
-                        "f": full_name,
-                        "p": hash_password(plain_pw),
-                        "pa": is_plat,
-                    },
+                    insert(UserModel).values(
+                        id=uid,
+                        email=email,
+                        full_name=full_name,
+                        password_hash=hash_password(plain_pw),
+                        is_platform_admin=is_plat,
+                    )
                 )
             seeded_user_ids[email] = uid
             for cslug, role in memberships:
                 c_ctx = seeded_companies.get(cslug)
                 if c_ctx:
                     conn.execute(
-                        text(
-                            "INSERT INTO public.company_memberships "
-                            "(id, user_id, company_id, role) "
-                            "VALUES (:id, :uid, :cid, :role) "
-                            "ON CONFLICT (user_id, company_id) DO NOTHING"
-                        ),
-                        {"id": uuid4(), "uid": uid, "cid": c_ctx.company_id, "role": role.value},
+                        pg_insert(CompanyMembershipModel)
+                        .values(
+                            id=uuid4(),
+                            user_id=uid,
+                            company_id=c_ctx.company_id,
+                            role=role.value,
+                        )
+                        .on_conflict_do_nothing(index_elements=["user_id", "company_id"])
                     )
 
         # Idempotently seed 1 initial platform ops welcome message
@@ -1087,26 +1120,23 @@ def bootstrap_and_seed() -> None:
         if (
             plat_uid is not None
             and int(
-                conn.execute(text("SELECT COUNT(*) FROM public.platform_messages")).scalar_one()
+                conn.execute(select(func.count()).select_from(PlatformMessageModel)).scalar_one()
             )
             == 0
         ):
             conn.execute(
-                text(
-                    "INSERT INTO public.platform_messages "
-                    "(id, room_key, sender_user_id, sender_email, sender_name, "
-                    "recipient_user_id, body) "
-                    "VALUES (:id, 'ops-general', :uid, 'platform@nexus.dev', "
-                    "'Doanh Su (Platform Operator)', NULL, :body)"
-                ),
-                {
-                    "id": uuid4(),
-                    "uid": plat_uid,
-                    "body": (
+                insert(PlatformMessageModel).values(
+                    id=uuid4(),
+                    room_key="ops-general",
+                    sender_user_id=plat_uid,
+                    sender_email="platform@nexus.dev",
+                    sender_name="Doanh Su (Platform Operator)",
+                    recipient_user_id=None,
+                    body=(
                         "Welcome to Nexus Platform Operations Chat. Coordinate incident "
                         "investigations and support Kanban handoffs here."
                     ),
-                },
+                )
             )
 
         # Idempotently seed 1 initial support ticket for kuro-group
@@ -1115,7 +1145,7 @@ def bootstrap_and_seed() -> None:
         if (
             kuro_ctx is not None
             and kuro_owner_uid is not None
-            and int(conn.execute(text("SELECT COUNT(*) FROM public.support_tickets")).scalar_one())
+            and int(conn.execute(select(func.count()).select_from(SupportTicketModel)).scalar_one())
             == 0
         ):
             seed_ticket_id = uuid4()
@@ -1124,38 +1154,32 @@ def bootstrap_and_seed() -> None:
                 "during peak afternoon flash sales. Requesting platform trace review."
             )
             conn.execute(
-                text(
-                    "INSERT INTO public.support_tickets "
-                    "(id, ticket_number, company_id, company_slug, company_name, "
-                    "created_by_user_id, created_by_email, subject, description, "
-                    "category, priority, module_code, status) "
-                    "VALUES (:id, 'TKT-KURO01', :cid, :cslug, :cname, :uid, "
-                    "'owner@kuro.dev', :subj, :desc, 'investigation', 'high', 'commerce', 'new')"
-                ),
-                {
-                    "id": seed_ticket_id,
-                    "cid": kuro_ctx.company_id,
-                    "cslug": kuro_ctx.slug,
-                    "cname": kuro_ctx.name,
-                    "uid": kuro_owner_uid,
-                    "subj": "Investigate peak-hour webhook latency on HQ commerce orders",
-                    "desc": seed_desc,
-                },
+                insert(SupportTicketModel).values(
+                    id=seed_ticket_id,
+                    ticket_number="TKT-KURO01",
+                    company_id=kuro_ctx.company_id,
+                    company_slug=kuro_ctx.slug,
+                    company_name=kuro_ctx.name,
+                    created_by_user_id=kuro_owner_uid,
+                    created_by_email="owner@kuro.dev",
+                    subject="Investigate peak-hour webhook latency on HQ commerce orders",
+                    description=seed_desc,
+                    category="investigation",
+                    priority="high",
+                    module_code="commerce",
+                    status="new",
+                )
             )
             conn.execute(
-                text(
-                    "INSERT INTO public.support_ticket_messages "
-                    "(id, ticket_id, sender_realm, sender_user_id, sender_email, "
-                    "sender_name, body) "
-                    "VALUES (:id, :tid, 'tenant', :uid, 'owner@kuro.dev', "
-                    "'Minh Le (Kuro Company Owner)', :body)"
-                ),
-                {
-                    "id": uuid4(),
-                    "tid": seed_ticket_id,
-                    "uid": kuro_owner_uid,
-                    "body": seed_desc,
-                },
+                insert(SupportTicketMessageModel).values(
+                    id=uuid4(),
+                    ticket_id=seed_ticket_id,
+                    sender_realm="tenant",
+                    sender_user_id=kuro_owner_uid,
+                    sender_email="owner@kuro.dev",
+                    sender_name="Minh Le (Kuro Company Owner)",
+                    body=seed_desc,
+                )
             )
 
     # Idempotently seed 4 realistic Kanban tasks on kuro-group
@@ -1165,12 +1189,15 @@ def bootstrap_and_seed() -> None:
         accountant_uid = seeded_user_ids.get("accountant@kuro.dev")
         seller_uid = seeded_user_ids.get("seller@kuro.dev")
         with company_session(kuro_ctx) as conn:
-            if int(conn.execute(text("SELECT COUNT(*) FROM kanban_tasks")).scalar_one()) == 0:
+            kanban_count = int(
+                conn.execute(select(func.count()).select_from(KanbanTaskModel)).scalar_one()
+            )
+            if kanban_count == 0:
                 branch_rows = (
                     conn.execute(
-                        text(
-                            "SELECT id, code FROM branches "
-                            "ORDER BY is_headquarters DESC, created_at ASC"
+                        select(BranchModel.id, BranchModel.code).order_by(
+                            BranchModel.is_headquarters.desc(),
+                            BranchModel.created_at.asc(),
                         )
                     )
                     .mappings()
@@ -1251,47 +1278,43 @@ def bootstrap_and_seed() -> None:
                         0,
                     ),
                 ]
-                for (
-                    tnum,
-                    title,
-                    desc,
-                    status_val,
-                    pri_val,
-                    bid,
-                    auid,
-                    aname,
-                    aemail,
-                    due,
-                    tags,
-                    pos,
-                ) in seed_tasks:
-                    conn.execute(
-                        text(
-                            "INSERT INTO kanban_tasks "
-                            "(id, company_id, branch_id, task_number, title, description, "
-                            "status, priority, assignee_user_id, assignee_name, assignee_email, "
-                            "due_date, tags_json, position, version_lock, created_by_email) "
-                            "VALUES (:id, :cid, :bid, :tnum, :title, :desc, :st, :pri, "
-                            ":auid, :aname, :aemail, :due, CAST(:tags AS jsonb), :pos, 1, "
-                            "'owner@kuro.dev')"
-                        ),
+                conn.execute(
+                    insert(KanbanTaskModel),
+                    [
                         {
                             "id": uuid4(),
-                            "cid": kuro_ctx.company_id,
-                            "bid": bid,
-                            "tnum": tnum,
+                            "company_id": kuro_ctx.company_id,
+                            "branch_id": bid,
+                            "task_number": tnum,
                             "title": title,
-                            "desc": desc,
-                            "st": status_val,
-                            "pri": pri_val,
-                            "auid": auid,
-                            "aname": aname,
-                            "aemail": aemail,
-                            "due": due,
-                            "tags": json.dumps(tags),
-                            "pos": pos,
-                        },
-                    )
+                            "description": desc,
+                            "status": status_val,
+                            "priority": pri_val,
+                            "assignee_user_id": auid,
+                            "assignee_name": aname,
+                            "assignee_email": aemail,
+                            "due_date": due,
+                            "tags_json": tags,
+                            "position": pos,
+                            "version_lock": 1,
+                            "created_by_email": "owner@kuro.dev",
+                        }
+                        for (
+                            tnum,
+                            title,
+                            desc,
+                            status_val,
+                            pri_val,
+                            bid,
+                            auid,
+                            aname,
+                            aemail,
+                            due,
+                            tags,
+                            pos,
+                        ) in seed_tasks
+                    ],
+                )
 
 
 if __name__ == "__main__":
