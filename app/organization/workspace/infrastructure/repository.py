@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from uuid import uuid4
 
-from sqlalchemy import text
+from sqlalchemy import Connection, text
 
 from app.organization.audit.infrastructure.repository import SqlAlchemyAuditRepository
 from app.shared_kernel.domain.constants import (
@@ -260,3 +261,191 @@ class SqlAlchemyWorkspaceRepository:
                 conn=conn,
             )
             return int(row["version_lock"])
+
+    def ensure_default_workspace_config(
+        self,
+        ctx: CompanyContext,
+        *,
+        brand_name: str,
+        tagline: str = "",
+        conn: Connection | None = None,
+    ) -> dict[str, Any]:
+        is_fashion = ctx.industry == "fashion"
+        is_tech = ctx.industry == "electronics"
+        accent = "#C2410C" if is_fashion else ("#1D4ED8" if is_tech else DEFAULT_ACCENT_COLOR)
+        clean_brand = brand_name.strip() or ctx.name
+        clean_tagline = tagline.strip() or f"Modular {ctx.industry} enterprise portal"
+        menu = [
+            {"label": "Catalog", "href": "#catalog"},
+            {"label": "Paid Lookup", "href": "#lookup"},
+            {"label": "Journal & Blog", "href": "#blog"},
+        ]
+        blocks = [
+            {
+                "id": "hero",
+                "type": "hero",
+                "title": f"{clean_brand} — Modular Business Portal",
+                "subtitle": (
+                    f"Operating across multiple branches on isolated schema {ctx.schema_name} "
+                    "with automated Accounting, HRM, Paid Lookup & 1% Monthly Platform Billing."
+                ),
+                "cta_label": "Browse Catalog",
+                "enabled": True,
+            },
+            {
+                "id": "announcement",
+                "type": "announcement",
+                "title": (
+                    f"Plan: {ctx.plan_code.upper()} · Multi-Branch Commerce + Accounting + "
+                    "Paid Lookup + Blog CMS"
+                ),
+                "subtitle": "",
+                "cta_label": "",
+                "enabled": True,
+            },
+            {
+                "id": "featured",
+                "type": "featured_products",
+                "title": "Featured Products",
+                "subtitle": "Orders automatically post double-entry journals & 1% commission.",
+                "cta_label": "Add to Cart",
+                "enabled": True,
+            },
+        ]
+        sidebar = [
+            {"id": "dashboard", "label": "Overview", "path": "/admin", "enabled": True},
+            {"id": "kanban", "label": "Kanban Board", "path": "/admin/kanban", "enabled": True},
+            {"id": "branches", "label": "Branches", "path": "/admin/branches", "enabled": True},
+            {
+                "id": "billing",
+                "label": "Subscription & 1% Billing",
+                "path": "/admin/billing",
+                "enabled": True,
+            },
+            {
+                "id": "catalog",
+                "label": "Commerce Catalog",
+                "path": "/admin/catalog",
+                "enabled": True,
+            },
+            {"id": "orders", "label": "Orders & Refunds", "path": "/admin/orders", "enabled": True},
+            {
+                "id": "accounting",
+                "label": "Accounting Ledger",
+                "path": "/admin/accounting",
+                "enabled": True,
+            },
+            {"id": "hrm", "label": "HRM & Staff", "path": "/admin/hrm", "enabled": True},
+            {"id": "lookup", "label": "Paid Lookup", "path": "/admin/lookup", "enabled": True},
+            {"id": "blog", "label": "Blog CMS", "path": "/admin/blog", "enabled": True},
+            {
+                "id": "builder",
+                "label": "UI & SEO Builder",
+                "path": "/admin/builder",
+                "enabled": True,
+            },
+            {"id": "jobs", "label": "Floci Async Jobs", "path": "/admin/jobs", "enabled": True},
+            {
+                "id": "isolation",
+                "label": "3-Layer RLS Proof",
+                "path": "/admin/isolation",
+                "enabled": True,
+            },
+        ]
+        panels = [
+            {"id": "revenue", "title": "Paid Commerce GMV", "enabled": True},
+            {"id": "commission", "title": "1% Platform Fee (Due 1st)", "enabled": True},
+            {"id": "branches", "title": "Active Branches & Staff", "enabled": True},
+            {"id": "accounting", "title": "Balanced Ledger Journals", "enabled": True},
+        ]
+        storefront_sidebar = [
+            {
+                "id": "overview",
+                "label": "Overview",
+                "label_vi": "Tổng quan",
+                "path": "/",
+                "enabled": True,
+            },
+            {
+                "id": "catalog",
+                "label": "All Products",
+                "label_vi": "Tất cả sản phẩm",
+                "path": "/catalog",
+                "enabled": True,
+            },
+            {
+                "id": "lookup",
+                "label": "Paid Lookup",
+                "label_vi": "Tra cứu chứng thực",
+                "path": "/lookup",
+                "enabled": True,
+            },
+            {
+                "id": "blog",
+                "label": "Journal & Blog",
+                "label_vi": "Tin tức & Blog",
+                "path": "/blog",
+                "enabled": True,
+            },
+            {
+                "id": "my-portal",
+                "label": "Customer Portal",
+                "label_vi": "Cổng khách hàng",
+                "path": "/my-portal",
+                "enabled": True,
+            },
+        ]
+
+        def _ensure(active_conn: Connection) -> dict[str, Any]:
+            active_conn.execute(
+                text(
+                    "INSERT INTO workspace_ui_configs (id, company_id, brand_name, tagline, "
+                    "accent_color, surface_theme, seo_title, seo_description, seo_keywords, "
+                    "header_menu_json, homepage_blocks_json, sidebar_items_json, "
+                    "dashboard_panels_json, storefront_sidebar_json) "
+                    "VALUES (:id, :cid, :b, :tag, :acc, :thm, :st, :sd, :sk, "
+                    "CAST(:m AS jsonb), CAST(:blk AS jsonb), CAST(:sb AS jsonb), "
+                    "CAST(:pan AS jsonb), CAST(:sfsb AS jsonb)) "
+                    "ON CONFLICT (company_id) DO NOTHING"
+                ),
+                {
+                    "id": uuid4(),
+                    "cid": ctx.company_id,
+                    "b": clean_brand,
+                    "tag": clean_tagline,
+                    "acc": accent,
+                    "thm": DEFAULT_SURFACE_THEME,
+                    "st": f"{clean_brand} — Official Storefront, Lookup & Journal",
+                    "sd": (
+                        f"Shop {clean_brand}, verify authentic serials via paid lookup, and read "
+                        "official editorial updates."
+                    ),
+                    "sk": f"{ctx.industry}, {ctx.slug}, multi-branch commerce, lookup",
+                    "m": json.dumps(menu),
+                    "blk": json.dumps(blocks),
+                    "sb": json.dumps(sidebar),
+                    "pan": json.dumps(panels),
+                    "sfsb": json.dumps(storefront_sidebar),
+                },
+            )
+            row = (
+                active_conn.execute(
+                    text("SELECT * FROM workspace_ui_configs WHERE company_id = :cid"),
+                    {"cid": ctx.company_id},
+                )
+                .mappings()
+                .one()
+            )
+            return {
+                "company_id": str(row["company_id"]),
+                "slug": ctx.slug,
+                "brand_name": str(row["brand_name"]),
+                "tagline": str(row["tagline"]),
+                "accent_color": str(row["accent_color"]),
+                "version_lock": int(row["version_lock"]),
+            }
+
+        if conn is not None:
+            return _ensure(conn)
+        with company_session(ctx) as session_conn:
+            return _ensure(session_conn)

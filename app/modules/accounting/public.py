@@ -1,0 +1,153 @@
+from __future__ import annotations
+
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import Connection
+
+from app.modules.accounting.infrastructure.repository import SqlAlchemyAccountingRepository
+from app.shared_kernel.domain.value_objects import CompanyContext
+
+
+def ensure_default_chart_of_accounts(
+    ctx: CompanyContext,
+    *,
+    conn: Connection | None = None,
+) -> None:
+    SqlAlchemyAccountingRepository().seed_chart_of_accounts(ctx, conn=conn)
+
+
+def post_order_payment_journal(
+    ctx: CompanyContext,
+    *,
+    branch_id: UUID | None,
+    order_id: UUID,
+    order_number: str,
+    total_cents: int,
+    commission_cents: int,
+    conn: Connection | None = None,
+) -> dict[str, Any]:
+    sale_lines: list[tuple[str, int, int, str]] = [
+        ("1120", total_cents, 0, f"Gateway settlement {order_number}"),
+        ("4000", 0, total_cents, f"Product sales revenue {order_number}"),
+    ]
+    if commission_cents > 0:
+        sale_lines.append(("5200", commission_cents, 0, "Platform 1% GMV commission expense"))
+        sale_lines.append(
+            ("2150", 0, commission_cents, "Platform 1% GMV commission payable (due 1st)")
+        )
+    return SqlAlchemyAccountingRepository().post_balanced_journal(
+        ctx=ctx,
+        branch_id=branch_id,
+        reference_type="commerce_order_paid",
+        reference_id=order_id,
+        description=f"Order {order_number} paid + 1% platform commission accrual",
+        lines=sale_lines,
+        conn=conn,
+    )
+
+
+def post_order_refund_journal(
+    ctx: CompanyContext,
+    *,
+    branch_id: UUID | None,
+    order_id: UUID,
+    order_number: str,
+    refund_cents: int,
+    commission_reversal_cents: int,
+    conn: Connection | None = None,
+) -> dict[str, Any]:
+    refund_lines: list[tuple[str, int, int, str]] = [
+        ("4900", refund_cents, 0, f"Customer refund {order_number}"),
+        ("1120", 0, refund_cents, f"Cash refund payout {order_number}"),
+    ]
+    if commission_reversal_cents > 0:
+        refund_lines.append(
+            ("2150", commission_reversal_cents, 0, "Reversal of 1% commission payable")
+        )
+        refund_lines.append(
+            ("5200", 0, commission_reversal_cents, "Reversal of 1% commission expense")
+        )
+    return SqlAlchemyAccountingRepository().post_balanced_journal(
+        ctx=ctx,
+        branch_id=branch_id,
+        reference_type="commerce_order_refunded",
+        reference_id=order_id,
+        description=f"Order {order_number} refunded + 1% commission reversal",
+        lines=refund_lines,
+        conn=conn,
+    )
+
+
+def post_lookup_fee_journal(
+    ctx: CompanyContext,
+    *,
+    lookup_order_id: UUID,
+    record_code: str,
+    fee_cents: int,
+    conn: Connection | None = None,
+) -> dict[str, Any]:
+    return SqlAlchemyAccountingRepository().post_balanced_journal(
+        ctx=ctx,
+        branch_id=None,
+        reference_type="paid_lookup",
+        reference_id=lookup_order_id,
+        description=f"Paid lookup verification for {record_code}",
+        lines=[
+            ("1120", fee_cents, 0, f"Lookup fee {record_code}"),
+            ("4100", 0, fee_cents, f"Paid lookup revenue {record_code}"),
+        ],
+        conn=conn,
+    )
+
+
+def post_commission_invoice_payment_journal(
+    ctx: CompanyContext,
+    *,
+    invoice_id: UUID,
+    invoice_number: str,
+    due_cents: int,
+    commission_due_cents: int,
+    conn: Connection | None = None,
+) -> dict[str, Any]:
+    journal_lines: list[tuple[str, int, int, str]] = []
+    comm_debit = min(commission_due_cents, due_cents)
+    sub_debit = due_cents - comm_debit
+    if comm_debit > 0:
+        journal_lines.append(("2150", comm_debit, 0, f"Clear payable {invoice_number}"))
+    if sub_debit > 0:
+        journal_lines.append(
+            ("5100", sub_debit, 0, f"Platform subscription & modules fee {invoice_number}")
+        )
+    journal_lines.append(("1120", 0, due_cents, f"Paid platform invoice {invoice_number}"))
+    return SqlAlchemyAccountingRepository().post_balanced_journal(
+        ctx=ctx,
+        branch_id=None,
+        reference_type="platform_commission_paid",
+        reference_id=invoice_id,
+        description=f"Settled Platform Billing Invoice {invoice_number}",
+        lines=journal_lines,
+        conn=conn,
+    )
+
+
+def post_subscription_payment_journal(
+    ctx: CompanyContext,
+    *,
+    reference_id: UUID,
+    plan_name: str,
+    amount_cents: int,
+    conn: Connection | None = None,
+) -> dict[str, Any]:
+    return SqlAlchemyAccountingRepository().post_balanced_journal(
+        ctx=ctx,
+        branch_id=None,
+        reference_type="platform_subscription",
+        reference_id=reference_id,
+        description=f"Platform subscription plan '{plan_name}'",
+        lines=[
+            ("5100", amount_cents, 0, f"SaaS Subscription ({plan_name})"),
+            ("1120", 0, amount_cents, f"Paid platform subscription ({plan_name})"),
+        ],
+        conn=conn,
+    )

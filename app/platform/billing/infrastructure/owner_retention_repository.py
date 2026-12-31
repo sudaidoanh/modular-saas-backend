@@ -1,13 +1,22 @@
 from __future__ import annotations
 
-import json
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import text
-
+from app.platform.companies.public import (
+    list_expired_company_purges,
+    list_expired_module_purges,
+    list_pending_company_warnings,
+    list_pending_module_warnings,
+    lock_and_verify_company_purge,
+    lock_and_verify_module_purge,
+    mark_company_purged,
+    mark_company_warning_sent,
+    mark_module_purged,
+    mark_module_warning_sent,
+)
 from app.shared_kernel.domain.constants import DB_OWNER_ROLE, ModuleKey
 from app.shared_kernel.domain.ports import MailPort
 from app.shared_kernel.domain.rules import RETENTION_WARNING_DAYS, days_remaining_until
@@ -93,60 +102,12 @@ class SqlAlchemyOwnerRetentionRepository:
 
         # Phase 1: Query 7-day warning candidates inside a short read transaction (no SMTP I/O)
         with owner_transaction() as conn:
-            warn_mod_candidates = [
-                dict(r)
-                for r in conn.execute(
-                    text(
-                        "SELECT cms.id, cms.company_id, cms.module_code, cms.purge_after, "
-                        "c.slug, c.name AS company_name, c.owner_email, mc.name AS module_name "
-                        "FROM public.company_module_subscriptions cms "
-                        "JOIN public.companies c ON c.id = cms.company_id "
-                        "JOIN public.company_subscriptions s ON s.company_id = c.id "
-                        "JOIN public.module_catalog mc ON mc.code = cms.module_code "
-                        "WHERE cms.status = 'pending_deletion' "
-                        "AND cms.warning_email_sent_at IS NULL "
-                        "AND cms.purge_after IS NOT NULL "
-                        "AND cms.purge_after > :ref_t "
-                        "AND cms.purge_after <= :warn_t "
-                        "AND c.status <> 'purged' "
-                        "AND NOT ("
-                        "    s.status = 'pending_deletion' "
-                        "    AND s.purge_after IS NOT NULL "
-                        "    AND s.purge_after <= :ref_plan_t"
-                        ") "
-                        "ORDER BY cms.purge_after ASC"
-                    ),
-                    {"ref_t": ref, "warn_t": warning_cutoff, "ref_plan_t": ref},
-                )
-                .mappings()
-                .all()
-            ]
-            warn_plan_candidates = [
-                dict(r)
-                for r in conn.execute(
-                    text(
-                        "SELECT s.id, s.company_id, s.plan_code, s.purge_after, "
-                        "c.slug, c.name AS company_name, c.owner_email, p.name AS plan_name "
-                        "FROM public.company_subscriptions s "
-                        "JOIN public.companies c ON c.id = s.company_id "
-                        "JOIN public.plans p ON p.code = s.plan_code "
-                        "WHERE s.status = 'pending_deletion' "
-                        "AND s.warning_email_sent_at IS NULL "
-                        "AND s.purge_after IS NOT NULL "
-                        "AND s.purge_after > :ref_t "
-                        "AND s.purge_after <= :warn_t "
-                        "AND c.status <> 'purged' "
-                        "ORDER BY s.purge_after ASC"
-                    ),
-                    {"ref_t": ref, "warn_t": warning_cutoff},
-                )
-                .mappings()
-                .all()
-            ]
+            warn_mod_candidates = list_pending_module_warnings(ref, warning_cutoff, conn=conn)
+            warn_plan_candidates = list_pending_company_warnings(ref, warning_cutoff, conn=conn)
 
         # Phase 2: Send warning emails OUTSIDE any DB transaction; only stamp delivered rows
-        delivered_mod_ids: list[Any] = []
-        delivered_plan_ids: list[Any] = []
+        delivered_mod_ids: list[UUID] = []
+        delivered_plan_ids: list[UUID] = []
 
         if mail is not None:
             for row in warn_mod_candidates:
@@ -169,7 +130,7 @@ class SqlAlchemyOwnerRetentionRepository:
                     body_text=body_text,
                 )
                 if mail_res is not None and mail_res.get("delivered") is True:
-                    delivered_mod_ids.append(row["id"])
+                    delivered_mod_ids.append(UUID(str(row["id"])))
                     warnings_sent.append(
                         {
                             "scope": "module",
@@ -200,7 +161,7 @@ class SqlAlchemyOwnerRetentionRepository:
                     body_text=body_text,
                 )
                 if mail_res is not None and mail_res.get("delivered") is True:
-                    delivered_plan_ids.append(row["id"])
+                    delivered_plan_ids.append(UUID(str(row["id"])))
                     warnings_sent.append(
                         {
                             "scope": "plan",
@@ -215,45 +176,14 @@ class SqlAlchemyOwnerRetentionRepository:
         if delivered_mod_ids or delivered_plan_ids:
             with owner_transaction() as conn:
                 for mod_sub_id in delivered_mod_ids:
-                    conn.execute(
-                        text(
-                            "UPDATE public.company_module_subscriptions "
-                            "SET warning_email_sent_at = :sent_at "
-                            "WHERE id = :id AND warning_email_sent_at IS NULL"
-                        ),
-                        {"sent_at": ref, "id": mod_sub_id},
-                    )
+                    mark_module_warning_sent(mod_sub_id, ref, conn=conn)
                 for plan_sub_id in delivered_plan_ids:
-                    conn.execute(
-                        text(
-                            "UPDATE public.company_subscriptions "
-                            "SET warning_email_sent_at = :sent_at "
-                            "WHERE id = :id AND warning_email_sent_at IS NULL"
-                        ),
-                        {"sent_at": ref, "id": plan_sub_id},
-                    )
+                    mark_company_warning_sent(plan_sub_id, ref, conn=conn)
 
         # Phase 3: Purge expired modules & company plans inside owner_transaction() (no SMTP I/O)
         post_purge_emails: list[tuple[str, str, str]] = []
         with owner_transaction() as conn:
-            expired_mod_rows = (
-                conn.execute(
-                    text(
-                        "SELECT cms.id, cms.company_id, cms.module_code, "
-                        "c.slug, c.name AS company_name, c.schema_name, c.owner_email, "
-                        "mc.name AS module_name "
-                        "FROM public.company_module_subscriptions cms "
-                        "JOIN public.companies c ON c.id = cms.company_id "
-                        "JOIN public.module_catalog mc ON mc.code = cms.module_code "
-                        "WHERE cms.status = 'pending_deletion' "
-                        "AND cms.purge_after IS NOT NULL "
-                        "AND cms.purge_after <= :ref_t"
-                    ),
-                    {"ref_t": ref},
-                )
-                .mappings()
-                .all()
-            )
+            expired_mod_rows = list_expired_module_purges(ref, conn=conn)
             sorted_expired_mods = sorted(
                 expired_mod_rows,
                 key=lambda r: _PURGE_ORDER_RANK.get(str(r["module_code"]), 99),
@@ -262,38 +192,12 @@ class SqlAlchemyOwnerRetentionRepository:
                 mcode = str(mod_row["module_code"])
                 schema_name = str(mod_row["schema_name"])
                 company_id = UUID(str(mod_row["company_id"]))
+                mod_sub_id = UUID(str(mod_row["id"]))
+
                 # Lock company subscription first (consistent lock ordering with company repo)
-                sub_lock = (
-                    conn.execute(
-                        text(
-                            "SELECT id, status FROM public.company_subscriptions "
-                            "WHERE company_id = :cid FOR UPDATE"
-                        ),
-                        {"cid": company_id},
-                    )
-                    .mappings()
-                    .first()
-                )
-                if not sub_lock or str(sub_lock["status"]) == "purged":
+                if not lock_and_verify_module_purge(company_id, mod_sub_id, ref, conn=conn):
                     continue
-                locked_mod = (
-                    conn.execute(
-                        text(
-                            "SELECT id, status, purge_after "
-                            "FROM public.company_module_subscriptions "
-                            "WHERE id = :id "
-                            "AND status = 'pending_deletion' "
-                            "AND purge_after IS NOT NULL "
-                            "AND purge_after <= :ref_t "
-                            "FOR UPDATE"
-                        ),
-                        {"id": mod_row["id"], "ref_t": ref},
-                    )
-                    .mappings()
-                    .first()
-                )
-                if not locked_mod:
-                    continue
+
                 module_key = ModuleKey(mcode)
                 applied_revs = get_alembic_revisions(conn, schema_name)
                 if any(rev.startswith(f"mod_{mcode}_") for rev in applied_revs):
@@ -306,35 +210,8 @@ class SqlAlchemyOwnerRetentionRepository:
                     dropped = list(reversed(MODULE_TABLE_GROUPS[module_key]))
                 else:
                     dropped = drop_company_module_tables(conn, schema_name, module_key)
-                conn.execute(
-                    text(
-                        "UPDATE public.company_module_subscriptions "
-                        "SET status = 'purged', version_lock = version_lock + 1 "
-                        "WHERE id = :id"
-                    ),
-                    {"id": mod_row["id"]},
-                )
-                active_codes = [
-                    str(c)
-                    for c in conn.execute(
-                        text(
-                            "SELECT module_code FROM public.company_module_subscriptions "
-                            "WHERE company_id = :cid AND status = 'active' "
-                            "ORDER BY module_code ASC"
-                        ),
-                        {"cid": company_id},
-                    )
-                    .scalars()
-                    .all()
-                ]
-                conn.execute(
-                    text(
-                        "UPDATE public.company_subscriptions "
-                        "SET enabled_modules = CAST(:mods AS jsonb), updated_at = NOW() "
-                        "WHERE company_id = :cid"
-                    ),
-                    {"mods": json.dumps(active_codes), "cid": company_id},
-                )
+
+                mark_module_purged(company_id, mod_sub_id, conn=conn)
                 post_purge_emails.append(
                     (
                         str(mod_row["owner_email"]),
@@ -356,68 +233,15 @@ class SqlAlchemyOwnerRetentionRepository:
                     }
                 )
 
-            expired_plan_rows = (
-                conn.execute(
-                    text(
-                        "SELECT s.id, s.company_id, s.plan_code, "
-                        "c.slug, c.name AS company_name, c.schema_name, c.owner_email "
-                        "FROM public.company_subscriptions s "
-                        "JOIN public.companies c ON c.id = s.company_id "
-                        "WHERE s.status = 'pending_deletion' "
-                        "AND s.purge_after IS NOT NULL "
-                        "AND s.purge_after <= :ref_t"
-                    ),
-                    {"ref_t": ref},
-                )
-                .mappings()
-                .all()
-            )
+            expired_plan_rows = list_expired_company_purges(ref, conn=conn)
             for plan_row in expired_plan_rows:
                 company_id = UUID(str(plan_row["company_id"]))
+                sub_id = UUID(str(plan_row["id"]))
                 schema_name = str(plan_row["schema_name"])
-                locked_plan = (
-                    conn.execute(
-                        text(
-                            "SELECT id, status, purge_after "
-                            "FROM public.company_subscriptions "
-                            "WHERE id = :id "
-                            "AND status = 'pending_deletion' "
-                            "AND purge_after IS NOT NULL "
-                            "AND purge_after <= :ref_t "
-                            "FOR UPDATE"
-                        ),
-                        {"id": plan_row["id"], "ref_t": ref},
-                    )
-                    .mappings()
-                    .first()
-                )
-                if not locked_plan:
+                if not lock_and_verify_company_purge(sub_id, ref, conn=conn):
                     continue
                 drop_company_schema(conn, schema_name)
-                conn.execute(
-                    text(
-                        "UPDATE public.company_subscriptions "
-                        "SET status = 'purged', enabled_modules = '[]'::jsonb, updated_at = NOW() "
-                        "WHERE id = :id"
-                    ),
-                    {"id": plan_row["id"]},
-                )
-                conn.execute(
-                    text(
-                        "UPDATE public.company_module_subscriptions "
-                        "SET status = 'purged', version_lock = version_lock + 1 "
-                        "WHERE company_id = :cid AND status <> 'purged'"
-                    ),
-                    {"cid": company_id},
-                )
-                conn.execute(
-                    text(
-                        "UPDATE public.companies "
-                        "SET status = 'purged', version_lock = version_lock + 1 "
-                        "WHERE id = :cid"
-                    ),
-                    {"cid": company_id},
-                )
+                mark_company_purged(company_id, sub_id, conn=conn)
                 post_purge_emails.append(
                     (
                         str(plan_row["owner_email"]),

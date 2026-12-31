@@ -68,10 +68,12 @@ DEFAULT_ACCOUNTS: tuple[tuple[str, str, str], ...] = (
 
 
 class SqlAlchemyAccountingRepository:
-    def seed_chart_of_accounts(self, ctx: CompanyContext) -> None:
-        with company_session(ctx) as conn:
+    def seed_chart_of_accounts(
+        self, ctx: CompanyContext, *, conn: Connection | None = None
+    ) -> None:
+        def _seed(active_conn: Connection) -> None:
             for code, name, acc_type in DEFAULT_ACCOUNTS:
-                conn.execute(
+                active_conn.execute(
                     text(
                         "INSERT INTO chart_of_accounts (id, company_id, code, name, account_type) "
                         "VALUES (:id, :cid, :code, :name, :atype) ON CONFLICT (code) DO NOTHING"
@@ -84,6 +86,12 @@ class SqlAlchemyAccountingRepository:
                         "atype": acc_type,
                     },
                 )
+
+        if conn is not None:
+            _seed(conn)
+            return
+        with company_session(ctx) as session_conn:
+            _seed(session_conn)
 
     def _query_account_sums(
         self,

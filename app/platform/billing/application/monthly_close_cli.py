@@ -1,26 +1,27 @@
 from __future__ import annotations
 
 import sys
+from uuid import UUID
 
 from app.platform.billing.infrastructure.repository import (
     SqlAlchemyBillingRepository,
     current_billing_month,
 )
-from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
+from app.platform.companies.public import list_companies_with_subscriptions
 
 
 def close_month_for_all_companies(billing_month: str | None = None) -> list[dict[str, object]]:
     """Run on the 1st of every month (Kubernetes CronJob: 0 0 1 * *)."""
     month = billing_month or current_billing_month()
     billing_repo = SqlAlchemyBillingRepository()
-    companies = SqlAlchemyCompanyRepository().list_companies()
+    companies = list_companies_with_subscriptions()
     issued: list[dict[str, object]] = []
     for c in companies:
         try:
+            raw_id = c["id"]
+            cid = raw_id if isinstance(raw_id, UUID) else UUID(str(raw_id))
             inv = billing_repo.generate_monthly_invoice(
-                company_id=c["id"]
-                if not isinstance(c["id"], str)
-                else __import__("uuid").UUID(c["id"]),
+                company_id=cid,
                 company_slug=str(c["slug"]),
                 billing_month=month,
             )

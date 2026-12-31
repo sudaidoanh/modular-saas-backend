@@ -3,122 +3,126 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import text
+from sqlalchemy import func, insert, or_, select, update
 
+from app.organization.identity.public import (
+    get_user_by_id,
+    get_users_by_ids,
+    list_platform_admins,
+)
+from app.platform.support.infrastructure.models import (
+    PlatformMessageModel,
+    SupportTicketMessageModel,
+    SupportTicketModel,
+)
 from app.shared_kernel.domain.constants import SupportTicketStatus
 from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError
-from app.shared_kernel.domain.value_objects import AuthPrincipal
+from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
+from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.session import control_session
 
-_TICKET_COLUMNS = (
-    "id, ticket_number, company_id, company_slug, company_name, "
-    "created_by_user_id, created_by_email, subject, description, "
-    "category, priority, module_code, status, assignee_user_id, "
-    "assignee_email, assignee_name, resolution_summary, version_lock, "
-    "created_at, updated_at"
-)
 
-
-def _serialize_platform_message(row: Any) -> dict[str, Any]:
+def _serialize_platform_message(
+    row: PlatformMessageModel,
+    users_by_id: dict[UUID, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    sender_info = users_by_id.get(row.sender_user_id) if users_by_id else None
+    sender_name = str(row.sender_name or "")
+    if not sender_name and sender_info is not None:
+        sender_name = str(sender_info.get("full_name") or "")
     return {
-        "id": str(row["id"]),
-        "room_key": str(row["room_key"]),
-        "sender_user_id": str(row["sender_user_id"]),
-        "sender_email": str(row["sender_email"]),
-        "sender_name": str(row["sender_name"] or ""),
+        "id": str(row.id),
+        "room_key": str(row.room_key),
+        "sender_user_id": str(row.sender_user_id),
+        "sender_email": str(row.sender_email),
+        "sender_name": sender_name,
         "recipient_user_id": (
-            str(row["recipient_user_id"]) if row["recipient_user_id"] is not None else None
+            str(row.recipient_user_id) if row.recipient_user_id is not None else None
         ),
-        "body": str(row["body"]),
-        "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+        "body": str(row.body),
+        "created_at": row.created_at.isoformat() if row.created_at else None,
     }
 
 
-def _serialize_ticket(row: Any) -> dict[str, Any]:
+def _serialize_ticket(
+    row: SupportTicketModel,
+    users_by_id: dict[UUID, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    assignee_email = str(row.assignee_email) if row.assignee_email else None
+    assignee_name = str(row.assignee_name) if row.assignee_name else None
+    if row.assignee_user_id is not None and users_by_id:
+        user_info = users_by_id.get(row.assignee_user_id)
+        if user_info is not None:
+            assignee_email = assignee_email or str(user_info["email"])
+            assignee_name = assignee_name or str(user_info["full_name"])
     return {
-        "id": str(row["id"]),
-        "ticket_number": str(row["ticket_number"]),
-        "company_id": str(row["company_id"]),
-        "company_slug": str(row["company_slug"]),
-        "company_name": str(row["company_name"]),
-        "created_by_user_id": str(row["created_by_user_id"]),
-        "created_by_email": str(row["created_by_email"]),
-        "subject": str(row["subject"]),
-        "description": str(row["description"] or ""),
-        "category": str(row["category"]),
-        "priority": str(row["priority"]),
-        "module_code": str(row["module_code"]),
-        "status": str(row["status"]),
+        "id": str(row.id),
+        "ticket_number": str(row.ticket_number),
+        "company_id": str(row.company_id),
+        "company_slug": str(row.company_slug),
+        "company_name": str(row.company_name),
+        "created_by_user_id": str(row.created_by_user_id),
+        "created_by_email": str(row.created_by_email),
+        "subject": str(row.subject),
+        "description": str(row.description or ""),
+        "category": str(row.category),
+        "priority": str(row.priority),
+        "module_code": str(row.module_code),
+        "status": str(row.status),
         "assignee_user_id": (
-            str(row["assignee_user_id"]) if row["assignee_user_id"] is not None else None
+            str(row.assignee_user_id) if row.assignee_user_id is not None else None
         ),
-        "assignee_email": str(row["assignee_email"]) if row["assignee_email"] else None,
-        "assignee_name": str(row["assignee_name"]) if row["assignee_name"] else None,
-        "resolution_summary": str(row["resolution_summary"] or ""),
-        "version_lock": int(row["version_lock"]),
-        "created_at": row["created_at"].isoformat() if row["created_at"] else None,
-        "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
+        "assignee_email": assignee_email,
+        "assignee_name": assignee_name,
+        "resolution_summary": str(row.resolution_summary or ""),
+        "version_lock": int(row.version_lock),
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
     }
 
 
-def _serialize_ticket_message(row: Any) -> dict[str, Any]:
+def _serialize_ticket_message(
+    row: SupportTicketMessageModel,
+    users_by_id: dict[UUID, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    sender_name = str(row.sender_name or "")
+    if not sender_name and users_by_id:
+        user_info = users_by_id.get(row.sender_user_id)
+        if user_info is not None:
+            sender_name = str(user_info.get("full_name") or "")
     return {
-        "id": str(row["id"]),
-        "ticket_id": str(row["ticket_id"]),
-        "sender_realm": str(row["sender_realm"]),
-        "sender_user_id": str(row["sender_user_id"]),
-        "sender_email": str(row["sender_email"]),
-        "sender_name": str(row["sender_name"] or ""),
-        "body": str(row["body"]),
-        "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+        "id": str(row.id),
+        "ticket_id": str(row.ticket_id),
+        "sender_realm": str(row.sender_realm),
+        "sender_user_id": str(row.sender_user_id),
+        "sender_email": str(row.sender_email),
+        "sender_name": sender_name,
+        "body": str(row.body),
+        "created_at": row.created_at.isoformat() if row.created_at else None,
     }
 
 
 class SqlAlchemyPlatformSupportRepository:
     def list_platform_contacts(self, *, current_user_id: UUID) -> list[dict[str, Any]]:
-        with control_session() as conn:
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT id AS user_id, email, full_name "
-                        "FROM public.users "
-                        "WHERE is_platform_admin = TRUE "
-                        "ORDER BY full_name ASC, email ASC"
-                    )
-                )
-                .mappings()
-                .all()
-            )
+        admins = list_platform_admins()
         return [
             {
-                "user_id": str(r["user_id"]),
-                "email": str(r["email"]),
-                "full_name": str(r["full_name"]),
-                "is_self": UUID(str(r["user_id"])) == current_user_id,
+                "user_id": str(a["id"]),
+                "email": str(a["email"]),
+                "full_name": str(a["full_name"]),
+                "is_self": UUID(str(a["id"])) == current_user_id,
             }
-            for r in rows
+            for a in admins
         ]
 
     def get_platform_admin(self, target_user_id: UUID) -> dict[str, Any] | None:
-        with control_session() as conn:
-            row = (
-                conn.execute(
-                    text(
-                        "SELECT id AS user_id, email, full_name "
-                        "FROM public.users "
-                        "WHERE id = :uid AND is_platform_admin = TRUE"
-                    ),
-                    {"uid": target_user_id},
-                )
-                .mappings()
-                .first()
-            )
-        if not row:
+        user = get_user_by_id(target_user_id)
+        if user is None or not bool(user.get("is_platform_admin", False)):
             return None
         return {
-            "user_id": str(row["user_id"]),
-            "email": str(row["email"]),
-            "full_name": str(row["full_name"]),
+            "user_id": str(user["id"]),
+            "email": str(user["email"]),
+            "full_name": str(user["full_name"]),
         }
 
     def list_platform_messages(
@@ -130,28 +134,25 @@ class SqlAlchemyPlatformSupportRepository:
     ) -> tuple[list[dict[str, Any]], int]:
         offset = (page - 1) * page_size
         with control_session() as conn:
+            db = orm_session(conn)
             total = int(
-                conn.execute(
-                    text("SELECT COUNT(*) FROM public.platform_messages WHERE room_key = :rk"),
-                    {"rk": room_key},
-                ).scalar_one()
-            )
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT id, room_key, sender_user_id, sender_email, sender_name, "
-                        "recipient_user_id, body, created_at "
-                        "FROM public.platform_messages "
-                        "WHERE room_key = :rk "
-                        "ORDER BY created_at DESC, id DESC "
-                        "LIMIT :limit_val OFFSET :offset_val"
-                    ),
-                    {"rk": room_key, "limit_val": page_size, "offset_val": offset},
+                db.scalar(
+                    select(func.count())
+                    .select_from(PlatformMessageModel)
+                    .where(PlatformMessageModel.room_key == room_key)
                 )
-                .mappings()
-                .all()
+                or 0
             )
-        return [_serialize_platform_message(r) for r in rows], total
+            rows = db.scalars(
+                select(PlatformMessageModel)
+                .where(PlatformMessageModel.room_key == room_key)
+                .order_by(PlatformMessageModel.created_at.desc(), PlatformMessageModel.id.desc())
+                .limit(page_size)
+                .offset(offset)
+            ).all()
+            sender_ids = [r.sender_user_id for r in rows if not r.sender_name]
+            users_map = get_users_by_ids(sender_ids, conn=conn) if sender_ids else {}
+            return [_serialize_platform_message(r, users_map) for r in rows], total
 
     def create_platform_message(
         self,
@@ -164,69 +165,60 @@ class SqlAlchemyPlatformSupportRepository:
         msg_id = uuid4()
         with control_session() as conn:
             row = (
-                conn.execute(
-                    text(
-                        "INSERT INTO public.platform_messages "
-                        "(id, room_key, sender_user_id, sender_email, sender_name, "
-                        "recipient_user_id, body) "
-                        "VALUES (:id, :rk, :suid, :semail, :sname, :ruid, :body) "
-                        "RETURNING id, room_key, sender_user_id, sender_email, sender_name, "
-                        "recipient_user_id, body, created_at"
-                    ),
-                    {
-                        "id": msg_id,
-                        "rk": room_key,
-                        "suid": principal.user_id,
-                        "semail": principal.email,
-                        "sname": principal.full_name,
-                        "ruid": recipient_user_id,
-                        "body": body,
-                    },
+                orm_session(conn)
+                .scalars(
+                    insert(PlatformMessageModel)
+                    .values(
+                        id=msg_id,
+                        room_key=room_key,
+                        sender_user_id=principal.user_id,
+                        sender_email=principal.email,
+                        sender_name=principal.full_name,
+                        recipient_user_id=recipient_user_id,
+                        body=body,
+                    )
+                    .returning(PlatformMessageModel)
                 )
-                .mappings()
                 .one()
             )
-        return _serialize_platform_message(row)
+            return _serialize_platform_message(row)
 
     @staticmethod
-    def _build_ticket_filter_sql(
+    def _build_ticket_conditions(
         *,
+        company_id: UUID | None = None,
         status: str | None = None,
         priority: str | None = None,
         company_slug: str | None = None,
         assignee_user_id: UUID | None = None,
         q: str | None = None,
-    ) -> tuple[str, dict[str, Any]]:
-        where_clauses = ["1=1"]
-        params: dict[str, Any] = {}
+    ) -> list[Any]:
+        conditions: list[Any] = []
+        if company_id is not None:
+            conditions.append(SupportTicketModel.company_id == company_id)
         if status:
-            where_clauses.append("status = :status_val")
-            params["status_val"] = status
+            conditions.append(SupportTicketModel.status == status)
         if priority:
-            where_clauses.append("priority = :priority_val")
-            params["priority_val"] = priority
+            conditions.append(SupportTicketModel.priority == priority)
         clean_slug = company_slug.strip().lower() if company_slug else ""
         if clean_slug:
-            where_clauses.append("lower(company_slug) = :cslug_val")
-            params["cslug_val"] = clean_slug
+            conditions.append(func.lower(SupportTicketModel.company_slug) == clean_slug)
         if assignee_user_id is not None:
-            where_clauses.append("assignee_user_id = :assignee_uid")
-            params["assignee_uid"] = assignee_user_id
+            conditions.append(SupportTicketModel.assignee_user_id == assignee_user_id)
         clean_q = q.strip() if q else ""
         if clean_q:
             pattern = f"%{clean_q}%"
-            where_clauses.append(
-                "(ticket_number ILIKE :q_num OR subject ILIKE :q_subj "
-                "OR description ILIKE :q_desc OR company_name ILIKE :q_cname "
-                "OR company_slug ILIKE :q_cslug OR created_by_email ILIKE :q_email)"
+            conditions.append(
+                or_(
+                    SupportTicketModel.ticket_number.ilike(pattern),
+                    SupportTicketModel.subject.ilike(pattern),
+                    SupportTicketModel.description.ilike(pattern),
+                    SupportTicketModel.company_name.ilike(pattern),
+                    SupportTicketModel.company_slug.ilike(pattern),
+                    SupportTicketModel.created_by_email.ilike(pattern),
+                )
             )
-            params["q_num"] = pattern
-            params["q_subj"] = pattern
-            params["q_desc"] = pattern
-            params["q_cname"] = pattern
-            params["q_cslug"] = pattern
-            params["q_email"] = pattern
-        return "WHERE " + " AND ".join(where_clauses), params
+        return conditions
 
     def list_tickets(
         self,
@@ -238,7 +230,7 @@ class SqlAlchemyPlatformSupportRepository:
         page: int = 1,
         page_size: int = 100,
     ) -> tuple[list[dict[str, Any]], int]:
-        where_sql, params = self._build_ticket_filter_sql(
+        conditions = self._build_ticket_conditions(
             status=status,
             priority=priority,
             company_slug=company_slug,
@@ -246,25 +238,61 @@ class SqlAlchemyPlatformSupportRepository:
         )
         offset = (page - 1) * page_size
         with control_session() as conn:
+            db = orm_session(conn)
             total = int(
-                conn.execute(
-                    text(f"SELECT COUNT(*) FROM public.support_tickets {where_sql}"),
-                    params,
-                ).scalar_one()
+                db.scalar(select(func.count()).select_from(SupportTicketModel).where(*conditions))
+                or 0
             )
-            rows = (
-                conn.execute(
-                    text(
-                        f"SELECT {_TICKET_COLUMNS} FROM public.support_tickets {where_sql} "
-                        "ORDER BY updated_at DESC, created_at DESC, id DESC "
-                        "LIMIT :limit_val OFFSET :offset_val"
-                    ),
-                    {**params, "limit_val": page_size, "offset_val": offset},
+            rows = db.scalars(
+                select(SupportTicketModel)
+                .where(*conditions)
+                .order_by(
+                    SupportTicketModel.updated_at.desc(),
+                    SupportTicketModel.created_at.desc(),
+                    SupportTicketModel.id.desc(),
                 )
-                .mappings()
-                .all()
+                .limit(page_size)
+                .offset(offset)
+            ).all()
+            assignee_ids = [r.assignee_user_id for r in rows if r.assignee_user_id is not None]
+            users_map = get_users_by_ids(assignee_ids, conn=conn) if assignee_ids else {}
+            return [_serialize_ticket(r, users_map) for r in rows], total
+
+    def list_company_tickets(
+        self,
+        company_id: UUID,
+        *,
+        status: str | None = None,
+        priority: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        conditions = self._build_ticket_conditions(
+            company_id=company_id,
+            status=status,
+            priority=priority,
+        )
+        offset = (page - 1) * page_size
+        with control_session() as conn:
+            db = orm_session(conn)
+            total = int(
+                db.scalar(select(func.count()).select_from(SupportTicketModel).where(*conditions))
+                or 0
             )
-        return [_serialize_ticket(r) for r in rows], total
+            rows = db.scalars(
+                select(SupportTicketModel)
+                .where(*conditions)
+                .order_by(
+                    SupportTicketModel.updated_at.desc(),
+                    SupportTicketModel.created_at.desc(),
+                    SupportTicketModel.id.desc(),
+                )
+                .limit(page_size)
+                .offset(offset)
+            ).all()
+            assignee_ids = [r.assignee_user_id for r in rows if r.assignee_user_id is not None]
+            users_map = get_users_by_ids(assignee_ids, conn=conn) if assignee_ids else {}
+            return [_serialize_ticket(r, users_map) for r in rows], total
 
     def get_kanban_board(
         self,
@@ -275,26 +303,27 @@ class SqlAlchemyPlatformSupportRepository:
         assignee_user_id: UUID | None = None,
         q: str | None = None,
     ) -> dict[str, Any]:
-        where_sql, params = self._build_ticket_filter_sql(
+        conditions = self._build_ticket_conditions(
             priority=priority,
             company_slug=company_slug,
             assignee_user_id=assignee_user_id,
             q=q,
         )
         with control_session() as conn:
-            rows = (
-                conn.execute(
-                    text(
-                        f"SELECT {_TICKET_COLUMNS} FROM public.support_tickets {where_sql} "
-                        "ORDER BY updated_at DESC, created_at DESC, id DESC "
-                        "LIMIT 500"
-                    ),
-                    params,
+            db = orm_session(conn)
+            rows = db.scalars(
+                select(SupportTicketModel)
+                .where(*conditions)
+                .order_by(
+                    SupportTicketModel.updated_at.desc(),
+                    SupportTicketModel.created_at.desc(),
+                    SupportTicketModel.id.desc(),
                 )
-                .mappings()
-                .all()
-            )
-        tickets = [_serialize_ticket(r) for r in rows]
+                .limit(500)
+            ).all()
+            assignee_ids = [r.assignee_user_id for r in rows if r.assignee_user_id is not None]
+            users_map = get_users_by_ids(assignee_ids, conn=conn) if assignee_ids else {}
+            tickets = [_serialize_ticket(r, users_map) for r in rows]
         columns: dict[str, list[dict[str, Any]]] = {s.value: [] for s in SupportTicketStatus}
         for ticket in tickets:
             st = ticket["status"]
@@ -312,36 +341,82 @@ class SqlAlchemyPlatformSupportRepository:
             "total": len(tickets),
         }
 
-    def get_ticket_detail(self, ticket_id: UUID) -> dict[str, Any]:
+    def get_ticket_detail(
+        self, ticket_id: UUID, *, company_id: UUID | None = None
+    ) -> dict[str, Any]:
         with control_session() as conn:
-            ticket_row = (
-                conn.execute(
-                    text(f"SELECT {_TICKET_COLUMNS} FROM public.support_tickets WHERE id = :tid"),
-                    {"tid": ticket_id},
-                )
-                .mappings()
-                .first()
-            )
-            if not ticket_row:
+            db = orm_session(conn)
+            stmt = select(SupportTicketModel).where(SupportTicketModel.id == ticket_id)
+            if company_id is not None:
+                stmt = stmt.where(SupportTicketModel.company_id == company_id)
+            ticket_row = db.scalar(stmt)
+            if ticket_row is None:
                 raise NotFoundError(f"Support ticket '{ticket_id}' not found")
-            msg_rows = (
-                conn.execute(
-                    text(
-                        "SELECT id, ticket_id, sender_realm, sender_user_id, "
-                        "sender_email, sender_name, body, created_at "
-                        "FROM public.support_ticket_messages "
-                        "WHERE ticket_id = :tid "
-                        "ORDER BY created_at ASC, id ASC"
-                    ),
-                    {"tid": ticket_id},
+            msg_rows = db.scalars(
+                select(SupportTicketMessageModel)
+                .where(SupportTicketMessageModel.ticket_id == ticket_id)
+                .order_by(
+                    SupportTicketMessageModel.created_at.asc(),
+                    SupportTicketMessageModel.id.asc(),
                 )
-                .mappings()
-                .all()
-            )
-        return {
-            "ticket": _serialize_ticket(ticket_row),
-            "messages": [_serialize_ticket_message(r) for r in msg_rows],
-        }
+            ).all()
+            user_ids: list[UUID] = []
+            if ticket_row.assignee_user_id is not None:
+                user_ids.append(ticket_row.assignee_user_id)
+            user_ids.extend(m.sender_user_id for m in msg_rows if not m.sender_name)
+            users_map = get_users_by_ids(user_ids, conn=conn) if user_ids else {}
+            return {
+                "ticket": _serialize_ticket(ticket_row, users_map),
+                "messages": [_serialize_ticket_message(r, users_map) for r in msg_rows],
+            }
+
+    def create_company_ticket(
+        self,
+        ctx: CompanyContext,
+        *,
+        principal: AuthPrincipal,
+        subject: str,
+        description: str,
+        category: str,
+        priority: str,
+        module_code: str,
+    ) -> dict[str, Any]:
+        ticket_id = uuid4()
+        ticket_number = f"TKT-{uuid4().hex[:8].upper()}"
+        with control_session() as conn:
+            db = orm_session(conn)
+            row = db.scalars(
+                insert(SupportTicketModel)
+                .values(
+                    id=ticket_id,
+                    ticket_number=ticket_number,
+                    company_id=ctx.company_id,
+                    company_slug=ctx.slug,
+                    company_name=ctx.name,
+                    created_by_user_id=principal.user_id,
+                    created_by_email=principal.email,
+                    subject=subject,
+                    description=description,
+                    category=category,
+                    priority=priority,
+                    module_code=module_code,
+                    status=SupportTicketStatus.NEW.value,
+                )
+                .returning(SupportTicketModel)
+            ).one()
+            if description:
+                db.execute(
+                    insert(SupportTicketMessageModel).values(
+                        id=uuid4(),
+                        ticket_id=ticket_id,
+                        sender_realm="tenant",
+                        sender_user_id=principal.user_id,
+                        sender_email=principal.email,
+                        sender_name=principal.full_name,
+                        body=description,
+                    )
+                )
+            return _serialize_ticket(row)
 
     def update_ticket(
         self,
@@ -357,74 +432,90 @@ class SqlAlchemyPlatformSupportRepository:
         expected_version_lock: int | None = None,
     ) -> dict[str, Any]:
         with control_session() as conn:
-            existing = (
-                conn.execute(
-                    text(f"SELECT {_TICKET_COLUMNS} FROM public.support_tickets WHERE id = :tid"),
-                    {"tid": ticket_id},
-                )
-                .mappings()
-                .first()
+            db = orm_session(conn)
+            existing = db.scalar(
+                select(SupportTicketModel).where(SupportTicketModel.id == ticket_id)
             )
-            if not existing:
+            if existing is None:
                 raise NotFoundError(f"Support ticket '{ticket_id}' not found")
 
-            current_version = int(existing["version_lock"])
+            current_version = int(existing.version_lock)
             if expected_version_lock is not None and current_version != int(expected_version_lock):
                 raise ConflictError(
                     f"Stale ticket version: expected v{expected_version_lock}, "
                     f"current v{current_version} — reload and retry"
                 )
 
-            set_clauses: list[str] = []
-            params: dict[str, Any] = {"tid": ticket_id}
-
+            updates: dict[str, Any] = {}
             if status is not None:
-                set_clauses.append("status = :status_set")
-                params["status_set"] = status
+                updates["status"] = status
             if priority is not None:
-                set_clauses.append("priority = :priority_set")
-                params["priority_set"] = priority
+                updates["priority"] = priority
             if assignee_provided:
                 if assignee_user_id is None:
-                    set_clauses.append("assignee_user_id = NULL")
-                    set_clauses.append("assignee_email = NULL")
-                    set_clauses.append("assignee_name = NULL")
+                    updates["assignee_user_id"] = None
+                    updates["assignee_email"] = None
+                    updates["assignee_name"] = None
                 else:
-                    set_clauses.append("assignee_user_id = :assignee_uid_set")
-                    set_clauses.append("assignee_email = :assignee_email_set")
-                    set_clauses.append("assignee_name = :assignee_name_set")
-                    params["assignee_uid_set"] = assignee_user_id
-                    params["assignee_email_set"] = assignee_email
-                    params["assignee_name_set"] = assignee_name
+                    updates["assignee_user_id"] = assignee_user_id
+                    updates["assignee_email"] = assignee_email
+                    updates["assignee_name"] = assignee_name
             if resolution_summary is not None:
-                set_clauses.append("resolution_summary = :summary_set")
-                params["summary_set"] = resolution_summary
+                updates["resolution_summary"] = resolution_summary
 
-            if not set_clauses:
+            if not updates:
                 return _serialize_ticket(existing)
 
-            set_clauses.append("version_lock = version_lock + 1")
-            set_clauses.append("updated_at = NOW()")
+            updates["version_lock"] = SupportTicketModel.version_lock + 1
+            updates["updated_at"] = func.now()
 
-            where_sql = "WHERE id = :tid"
+            stmt = update(SupportTicketModel).where(SupportTicketModel.id == ticket_id)
             if expected_version_lock is not None:
-                where_sql += " AND version_lock = :expected_ver"
-                params["expected_ver"] = int(expected_version_lock)
-
-            updated = (
-                conn.execute(
-                    text(
-                        f"UPDATE public.support_tickets SET {', '.join(set_clauses)} "
-                        f"{where_sql} RETURNING {_TICKET_COLUMNS}"
-                    ),
-                    params,
-                )
-                .mappings()
-                .first()
-            )
-            if not updated:
+                stmt = stmt.where(SupportTicketModel.version_lock == int(expected_version_lock))
+            updated = db.scalar(stmt.values(**updates).returning(SupportTicketModel))
+            if updated is None:
                 raise ConflictError("Concurrent ticket update detected — reload and retry")
-        return _serialize_ticket(updated)
+            return _serialize_ticket(updated)
+
+    def append_ticket_message(
+        self,
+        ticket_id: UUID,
+        *,
+        principal: AuthPrincipal,
+        body: str,
+        sender_realm: str = "platform",
+        company_id: UUID | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        msg_id = uuid4()
+        with control_session() as conn:
+            db = orm_session(conn)
+            stmt = select(SupportTicketModel).where(SupportTicketModel.id == ticket_id)
+            if company_id is not None:
+                stmt = stmt.where(SupportTicketModel.company_id == company_id)
+            ticket_row = db.scalar(stmt)
+            if ticket_row is None:
+                raise NotFoundError(f"Support ticket '{ticket_id}' not found")
+
+            msg_row = db.scalars(
+                insert(SupportTicketMessageModel)
+                .values(
+                    id=msg_id,
+                    ticket_id=ticket_id,
+                    sender_realm=sender_realm,
+                    sender_user_id=principal.user_id,
+                    sender_email=principal.email,
+                    sender_name=principal.full_name,
+                    body=body,
+                )
+                .returning(SupportTicketMessageModel)
+            ).one()
+            updated_ticket = db.scalars(
+                update(SupportTicketModel)
+                .where(SupportTicketModel.id == ticket_id)
+                .values(updated_at=func.now())
+                .returning(SupportTicketModel)
+            ).one()
+            return _serialize_ticket(updated_ticket), _serialize_ticket_message(msg_row)
 
     def append_platform_ticket_message(
         self,
@@ -433,43 +524,27 @@ class SqlAlchemyPlatformSupportRepository:
         principal: AuthPrincipal,
         body: str,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        msg_id = uuid4()
-        with control_session() as conn:
-            ticket_row = (
-                conn.execute(
-                    text(f"SELECT {_TICKET_COLUMNS} FROM public.support_tickets WHERE id = :tid"),
-                    {"tid": ticket_id},
-                )
-                .mappings()
-                .first()
-            )
-            if not ticket_row:
-                raise NotFoundError(f"Support ticket '{ticket_id}' not found")
+        return self.append_ticket_message(
+            ticket_id,
+            principal=principal,
+            body=body,
+            sender_realm="platform",
+            company_id=None,
+        )
 
-            msg_row = (
-                conn.execute(
-                    text(
-                        "INSERT INTO public.support_ticket_messages "
-                        "(id, ticket_id, sender_realm, sender_user_id, sender_email, "
-                        "sender_name, body) "
-                        "VALUES (:mid, :tid, 'platform', :uid, :uemail, :uname, :body) "
-                        "RETURNING id, ticket_id, sender_realm, sender_user_id, "
-                        "sender_email, sender_name, body, created_at"
-                    ),
-                    {
-                        "mid": msg_id,
-                        "tid": ticket_id,
-                        "uid": principal.user_id,
-                        "uemail": principal.email,
-                        "uname": principal.full_name,
-                        "body": body,
-                    },
-                )
-                .mappings()
-                .one()
+    def count_open_tickets(self, *, company_id: UUID | None = None) -> int:
+        open_statuses = (
+            SupportTicketStatus.NEW.value,
+            SupportTicketStatus.TRIAGING.value,
+            SupportTicketStatus.INVESTIGATING.value,
+            SupportTicketStatus.WAITING_TENANT.value,
+        )
+        with control_session() as conn:
+            stmt = (
+                select(func.count())
+                .select_from(SupportTicketModel)
+                .where(SupportTicketModel.status.in_(open_statuses))
             )
-            conn.execute(
-                text("UPDATE public.support_tickets SET updated_at = NOW() WHERE id = :tid"),
-                {"tid": ticket_id},
-            )
-        return _serialize_ticket(ticket_row), _serialize_ticket_message(msg_row)
+            if company_id is not None:
+                stmt = stmt.where(SupportTicketModel.company_id == company_id)
+            return int(orm_session(conn).scalar(stmt) or 0)

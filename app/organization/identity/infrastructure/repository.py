@@ -874,3 +874,25 @@ class SqlAlchemyIdentityRepository:
             return _query(conn)
         with control_session() as session_conn:
             return _query(session_conn)
+
+    def list_platform_admins(
+        self,
+        *,
+        conn: Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        def _query(active_conn: Connection) -> list[dict[str, Any]]:
+            users = (
+                orm_session(active_conn)
+                .scalars(
+                    select(UserModel)
+                    .where(UserModel.is_platform_admin.is_(True))
+                    .order_by(UserModel.full_name.asc(), UserModel.email.asc())
+                )
+                .all()
+            )
+            return [_serialize_user_brief(u) for u in users]
+
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)

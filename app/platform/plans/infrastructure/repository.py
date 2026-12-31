@@ -1,13 +1,14 @@
 from __future__ import annotations
 
-import json
 from typing import Any
 
-from sqlalchemy import text
+from sqlalchemy import Connection, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
+from app.platform.plans.infrastructure.models import ModuleCatalogModel, PlanModel
 from app.shared_kernel.domain.constants import ModuleKey, PlanCode
 from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError, ValidationError
-from app.shared_kernel.domain.rules import calculate_discounted_module_price
+from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.session import control_session
 
 DEFAULT_PLANS: tuple[dict[str, Any], ...] = (
@@ -122,180 +123,178 @@ DEFAULT_MODULE_CATALOG: tuple[dict[str, Any], ...] = (
 )
 
 
+def _serialize_plan(plan: PlanModel) -> dict[str, Any]:
+    return {
+        "code": str(plan.code),
+        "name": str(plan.name),
+        "monthly_price_cents": int(plan.monthly_price_cents),
+        "commission_rate_bps": int(plan.commission_rate_bps),
+        "max_branches": int(plan.max_branches),
+        "module_discount_pct": int(plan.module_discount_pct),
+        "default_modules": list(plan.default_modules or []),
+        "included_modules": list(plan.included_modules or []),
+        "description": str(plan.description or ""),
+        "version_lock": int(plan.version_lock),
+    }
+
+
+def _serialize_module_catalog_item(item: ModuleCatalogModel) -> dict[str, Any]:
+    return {
+        "code": str(item.code),
+        "name": str(item.name),
+        "description": str(item.description or ""),
+        "base_monthly_price_cents": int(item.base_monthly_price_cents),
+        "depends_on": list(item.depends_on or []),
+        "is_default_free": bool(item.is_default_free),
+        "sort_order": int(item.sort_order),
+    }
+
+
 class SqlAlchemyPlanRepository:
-    def seed_default_plans(self) -> None:
-        with control_session() as conn:
+    def seed_default_plans(self, *, conn: Connection | None = None) -> None:
+        def _seed(active_conn: Connection) -> None:
+            db = orm_session(active_conn)
             for plan in DEFAULT_PLANS:
-                conn.execute(
-                    text(
-                        "INSERT INTO public.plans (code, name, monthly_price_cents, "
-                        "commission_rate_bps, max_branches, module_discount_pct, "
-                        "default_modules, included_modules, description) "
-                        "VALUES (:code, :name, :price, :bps, :max_b, :disc, "
-                        "CAST(:def_mods AS jsonb), CAST(:mods AS jsonb), :desc) "
-                        "ON CONFLICT (code) DO UPDATE SET "
-                        "name = EXCLUDED.name, "
-                        "monthly_price_cents = EXCLUDED.monthly_price_cents, "
-                        "max_branches = EXCLUDED.max_branches, "
-                        "module_discount_pct = EXCLUDED.module_discount_pct, "
-                        "default_modules = EXCLUDED.default_modules, "
-                        "included_modules = EXCLUDED.included_modules, "
-                        "description = EXCLUDED.description"
-                    ),
-                    {
-                        "code": plan["code"],
-                        "name": plan["name"],
-                        "price": plan["monthly_price_cents"],
-                        "bps": plan["commission_rate_bps"],
-                        "max_b": plan["max_branches"],
-                        "disc": plan["module_discount_pct"],
-                        "def_mods": json.dumps(plan["default_modules"]),
-                        "mods": json.dumps(plan["included_modules"]),
-                        "desc": plan["description"],
-                    },
+                stmt = pg_insert(PlanModel).values(
+                    code=plan["code"],
+                    name=plan["name"],
+                    monthly_price_cents=plan["monthly_price_cents"],
+                    commission_rate_bps=plan["commission_rate_bps"],
+                    max_branches=plan["max_branches"],
+                    module_discount_pct=plan["module_discount_pct"],
+                    default_modules=list(plan["default_modules"]),
+                    included_modules=list(plan["included_modules"]),
+                    description=plan["description"],
+                )
+                db.execute(
+                    stmt.on_conflict_do_update(
+                        index_elements=[PlanModel.code],
+                        set_={
+                            "name": stmt.excluded.name,
+                            "monthly_price_cents": stmt.excluded.monthly_price_cents,
+                            "max_branches": stmt.excluded.max_branches,
+                            "module_discount_pct": stmt.excluded.module_discount_pct,
+                            "default_modules": stmt.excluded.default_modules,
+                            "included_modules": stmt.excluded.included_modules,
+                            "description": stmt.excluded.description,
+                        },
+                    )
                 )
 
-    def seed_default_modules(self) -> None:
-        with control_session() as conn:
+        if conn is not None:
+            _seed(conn)
+            return
+        with control_session() as session_conn:
+            _seed(session_conn)
+
+    def seed_default_modules(self, *, conn: Connection | None = None) -> None:
+        def _seed(active_conn: Connection) -> None:
+            db = orm_session(active_conn)
             for mod in DEFAULT_MODULE_CATALOG:
-                conn.execute(
-                    text(
-                        "INSERT INTO public.module_catalog "
-                        "(code, name, description, base_monthly_price_cents, depends_on, "
-                        "is_default_free, sort_order) "
-                        "VALUES (:code, :name, :desc, :price, CAST(:deps AS jsonb), "
-                        ":is_free, :sort_ord) "
-                        "ON CONFLICT (code) DO UPDATE SET "
-                        "name = EXCLUDED.name, "
-                        "description = EXCLUDED.description, "
-                        "base_monthly_price_cents = EXCLUDED.base_monthly_price_cents, "
-                        "depends_on = EXCLUDED.depends_on, "
-                        "is_default_free = EXCLUDED.is_default_free, "
-                        "sort_order = EXCLUDED.sort_order"
-                    ),
-                    {
-                        "code": mod["code"],
-                        "name": mod["name"],
-                        "desc": mod["description"],
-                        "price": mod["base_monthly_price_cents"],
-                        "deps": json.dumps(mod["depends_on"]),
-                        "is_free": mod["is_default_free"],
-                        "sort_ord": mod["sort_order"],
-                    },
+                stmt = pg_insert(ModuleCatalogModel).values(
+                    code=mod["code"],
+                    name=mod["name"],
+                    description=mod["description"],
+                    base_monthly_price_cents=mod["base_monthly_price_cents"],
+                    depends_on=list(mod["depends_on"]),
+                    is_default_free=bool(mod["is_default_free"]),
+                    sort_order=int(mod["sort_order"]),
                 )
-
-    def list_plans(self) -> list[dict[str, Any]]:
-        with control_session() as conn:
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT code, name, monthly_price_cents, commission_rate_bps, "
-                        "max_branches, module_discount_pct, default_modules, included_modules, "
-                        "description, version_lock "
-                        "FROM public.plans ORDER BY monthly_price_cents ASC"
+                db.execute(
+                    stmt.on_conflict_do_update(
+                        index_elements=[ModuleCatalogModel.code],
+                        set_={
+                            "name": stmt.excluded.name,
+                            "description": stmt.excluded.description,
+                            "base_monthly_price_cents": stmt.excluded.base_monthly_price_cents,
+                            "depends_on": stmt.excluded.depends_on,
+                            "is_default_free": stmt.excluded.is_default_free,
+                            "sort_order": stmt.excluded.sort_order,
+                        },
                     )
                 )
-                .mappings()
+
+        if conn is not None:
+            _seed(conn)
+            return
+        with control_session() as session_conn:
+            _seed(session_conn)
+
+    def list_plans(self, *, conn: Connection | None = None) -> list[dict[str, Any]]:
+        def _query(active_conn: Connection) -> list[dict[str, Any]]:
+            rows = (
+                orm_session(active_conn)
+                .scalars(select(PlanModel).order_by(PlanModel.monthly_price_cents.asc()))
                 .all()
             )
-            return [
-                {
-                    **dict(r),
-                    "module_discount_pct": int(r["module_discount_pct"]),
-                    "default_modules": list(r["default_modules"] or []),
-                    "included_modules": list(r["included_modules"] or []),
-                    "version_lock": int(r["version_lock"]),
-                }
-                for r in rows
-            ]
+            return [_serialize_plan(p) for p in rows]
 
-    def get_plan(self, code: str) -> dict[str, Any] | None:
-        with control_session() as conn:
-            row = (
-                conn.execute(
-                    text(
-                        "SELECT code, name, monthly_price_cents, commission_rate_bps, "
-                        "max_branches, module_discount_pct, default_modules, included_modules, "
-                        "description, version_lock "
-                        "FROM public.plans WHERE code = :code"
-                    ),
-                    {"code": code},
-                )
-                .mappings()
-                .first()
-            )
-            if not row:
-                return None
-            return {
-                **dict(row),
-                "module_discount_pct": int(row["module_discount_pct"]),
-                "default_modules": list(row["default_modules"] or []),
-                "included_modules": list(row["included_modules"] or []),
-                "version_lock": int(row["version_lock"]),
-            }
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)
 
-    def list_module_catalog(self) -> list[dict[str, Any]]:
-        with control_session() as conn:
+    def get_plan(self, code: str, *, conn: Connection | None = None) -> dict[str, Any] | None:
+        def _query(active_conn: Connection) -> dict[str, Any] | None:
+            plan = orm_session(active_conn).scalar(select(PlanModel).where(PlanModel.code == code))
+            return _serialize_plan(plan) if plan is not None else None
+
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)
+
+    def get_plans_map(self, *, conn: Connection | None = None) -> dict[str, dict[str, Any]]:
+        return {str(p["code"]): p for p in self.list_plans(conn=conn)}
+
+    def list_module_catalog(self, *, conn: Connection | None = None) -> list[dict[str, Any]]:
+        def _query(active_conn: Connection) -> list[dict[str, Any]]:
             rows = (
-                conn.execute(
-                    text(
-                        "SELECT code, name, description, base_monthly_price_cents, depends_on, "
-                        "is_default_free, sort_order "
-                        "FROM public.module_catalog ORDER BY sort_order ASC, code ASC"
+                orm_session(active_conn)
+                .scalars(
+                    select(ModuleCatalogModel).order_by(
+                        ModuleCatalogModel.sort_order.asc(),
+                        ModuleCatalogModel.code.asc(),
                     )
                 )
-                .mappings()
                 .all()
             )
-            return [
-                {
-                    "code": str(r["code"]),
-                    "name": str(r["name"]),
-                    "description": str(r["description"]),
-                    "base_monthly_price_cents": int(r["base_monthly_price_cents"]),
-                    "depends_on": list(r["depends_on"] or []),
-                    "is_default_free": bool(r["is_default_free"]),
-                    "sort_order": int(r["sort_order"]),
-                }
-                for r in rows
-            ]
+            return [_serialize_module_catalog_item(item) for item in rows]
 
-    def get_module_catalog_item(self, code: str) -> dict[str, Any] | None:
-        with control_session() as conn:
-            row = (
-                conn.execute(
-                    text(
-                        "SELECT code, name, description, base_monthly_price_cents, depends_on, "
-                        "is_default_free, sort_order "
-                        "FROM public.module_catalog WHERE code = :code"
-                    ),
-                    {"code": code.strip().lower()},
-                )
-                .mappings()
-                .first()
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)
+
+    def get_module_catalog_item(
+        self, code: str, *, conn: Connection | None = None
+    ) -> dict[str, Any] | None:
+        clean = code.strip().lower()
+
+        def _query(active_conn: Connection) -> dict[str, Any] | None:
+            item = orm_session(active_conn).scalar(
+                select(ModuleCatalogModel).where(ModuleCatalogModel.code == clean)
             )
-            if not row:
-                return None
-            return {
-                "code": str(row["code"]),
-                "name": str(row["name"]),
-                "description": str(row["description"]),
-                "base_monthly_price_cents": int(row["base_monthly_price_cents"]),
-                "depends_on": list(row["depends_on"] or []),
-                "is_default_free": bool(row["is_default_free"]),
-                "sort_order": int(row["sort_order"]),
-            }
+            return _serialize_module_catalog_item(item) if item is not None else None
+
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)
+
+    def get_module_catalog_map(
+        self, *, conn: Connection | None = None
+    ) -> dict[str, dict[str, Any]]:
+        return {str(item["code"]): item for item in self.list_module_catalog(conn=conn)}
 
     def update_plan(self, plan_code: str, data: dict[str, Any]) -> dict[str, Any]:
-        set_clauses: list[str] = []
-        params: dict[str, Any] = {"code": plan_code}
+        updates: dict[str, Any] = {}
 
         if "monthly_price_cents" in data and data["monthly_price_cents"] is not None:
             price = data["monthly_price_cents"]
             if isinstance(price, bool) or not isinstance(price, int) or price < 0:
                 raise ValidationError("monthly_price_cents must be an integer >= 0")
-            set_clauses.append("monthly_price_cents = :monthly_price_cents")
-            params["monthly_price_cents"] = price
+            updates["monthly_price_cents"] = price
 
         if "max_branches" in data and data["max_branches"] is not None:
             max_branches = data["max_branches"]
@@ -305,8 +304,7 @@ class SqlAlchemyPlanRepository:
                 or max_branches < 1
             ):
                 raise ValidationError("max_branches must be an integer >= 1")
-            set_clauses.append("max_branches = :max_branches")
-            params["max_branches"] = max_branches
+            updates["max_branches"] = max_branches
 
         if "module_discount_pct" in data and data["module_discount_pct"] is not None:
             discount_pct = data["module_discount_pct"]
@@ -317,18 +315,16 @@ class SqlAlchemyPlanRepository:
                 or discount_pct > 90
             ):
                 raise ValidationError("module_discount_pct must be an integer between 0 and 90")
-            set_clauses.append("module_discount_pct = :module_discount_pct")
-            params["module_discount_pct"] = discount_pct
+            updates["module_discount_pct"] = discount_pct
 
         if "description" in data and data["description"] is not None:
             description = data["description"]
             if not isinstance(description, str) or not description.strip():
                 raise ValidationError("description must be a non-empty string")
-            set_clauses.append("description = :description")
-            params["description"] = description.strip()
+            updates["description"] = description.strip()
 
         expected_version = data.get("version_lock")
-        if not set_clauses:
+        if not updates:
             existing = self.get_plan(plan_code)
             if not existing:
                 raise NotFoundError(f"Plan '{plan_code}' not found")
@@ -341,83 +337,34 @@ class SqlAlchemyPlanRepository:
                 )
             return existing
 
-        set_clauses.append("version_lock = version_lock + 1")
-        where_sql = "WHERE code = :code"
-        if expected_version is not None:
-            where_sql += " AND version_lock = :expected_version"
-            params["expected_version"] = int(expected_version)
+        updates["version_lock"] = PlanModel.version_lock + 1
 
         with control_session() as conn:
-            row = (
-                conn.execute(
-                    text(
-                        f"UPDATE public.plans SET {', '.join(set_clauses)} "
-                        f"{where_sql} "
-                        "RETURNING code, name, monthly_price_cents, commission_rate_bps, "
-                        "max_branches, module_discount_pct, default_modules, included_modules, "
-                        "description, version_lock"
-                    ),
-                    params,
+            db = orm_session(conn)
+            stmt = update(PlanModel).where(PlanModel.code == plan_code)
+            if expected_version is not None:
+                stmt = stmt.where(PlanModel.version_lock == int(expected_version))
+            updated = db.scalar(stmt.values(**updates).returning(PlanModel))
+            if updated is None:
+                cur_ver = db.scalar(
+                    select(PlanModel.version_lock).where(PlanModel.code == plan_code)
                 )
-                .mappings()
-                .first()
-            )
-            if not row:
-                cur = (
-                    conn.execute(
-                        text("SELECT version_lock FROM public.plans WHERE code = :code"),
-                        {"code": plan_code},
-                    )
-                    .mappings()
-                    .first()
-                )
-                if cur:
+                if cur_ver is not None:
                     raise ConflictError(
                         f"Stale record version: expected v{expected_version}, "
-                        f"current v{int(cur['version_lock'])} — reload and retry"
+                        f"current v{int(cur_ver)} — reload and retry"
                     )
                 raise NotFoundError(f"Plan '{plan_code}' not found")
 
-            if "module_discount_pct" in params:
-                new_discount_pct = int(row["module_discount_pct"])
-                active_mod_rows = (
-                    conn.execute(
-                        text(
-                            "SELECT cms.id, mc.base_monthly_price_cents, mc.is_default_free "
-                            "FROM public.company_module_subscriptions cms "
-                            "JOIN public.company_subscriptions cs "
-                            "  ON cs.company_id = cms.company_id "
-                            "JOIN public.module_catalog mc "
-                            "  ON mc.code = cms.module_code "
-                            "WHERE cs.plan_code = :pcode AND cms.status = 'active'"
-                        ),
-                        {"pcode": plan_code},
-                    )
-                    .mappings()
-                    .all()
-                )
-                for mod in active_mod_rows:
-                    new_price = (
-                        0
-                        if bool(mod["is_default_free"])
-                        else calculate_discounted_module_price(
-                            int(mod["base_monthly_price_cents"]), new_discount_pct
-                        )
-                    )
-                    conn.execute(
-                        text(
-                            "UPDATE public.company_module_subscriptions "
-                            "SET effective_price_cents = :price, "
-                            "version_lock = version_lock + 1 "
-                            "WHERE id = :id"
-                        ),
-                        {"price": new_price, "id": mod["id"]},
-                    )
+            if "module_discount_pct" in updates:
+                from app.platform.companies.public import recalculate_module_prices_for_plan
 
-            return {
-                **dict(row),
-                "module_discount_pct": int(row["module_discount_pct"]),
-                "default_modules": list(row["default_modules"] or []),
-                "included_modules": list(row["included_modules"] or []),
-                "version_lock": int(row["version_lock"]),
-            }
+                catalog_map = self.get_module_catalog_map(conn=conn)
+                recalculate_module_prices_for_plan(
+                    plan_code,
+                    int(updated.module_discount_pct),
+                    catalog_map,
+                    conn=conn,
+                )
+
+            return _serialize_plan(updated)
