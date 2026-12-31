@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -47,13 +48,22 @@ class SqlAlchemyBlogRepository:
             "published_at": row["published_at"].isoformat(),
         }
 
-    def list_posts(self, ctx: CompanyContext, published_only: bool = True) -> list[dict[str, Any]]:
+    def list_posts(
+        self,
+        ctx: CompanyContext,
+        published_only: bool = True,
+        *,
+        conn: Connection | None = None,
+    ) -> list[dict[str, Any]]:
         query = f"SELECT {_BLOG_COLUMNS} FROM blog_posts "
         if published_only:
             query += "WHERE is_published = TRUE "
         query += "ORDER BY published_at DESC"
-        with company_session(ctx) as conn:
-            rows = conn.execute(text(query)).mappings().all()
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
+            if not table_exists(active_conn, ctx.schema_name, "blog_posts"):
+                return []
+            rows = active_conn.execute(text(query)).mappings().all()
             return [self._serialize_post(r) for r in rows]
 
     def list_posts_paginated(
@@ -65,6 +75,7 @@ class SqlAlchemyBlogRepository:
         q: str | None = None,
         page: int = 1,
         page_size: int = 50,
+        conn: Connection | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         where_clauses = ["1=1"]
         params: dict[str, Any] = {}
@@ -85,14 +96,17 @@ class SqlAlchemyBlogRepository:
 
         where_sql = "WHERE " + " AND ".join(where_clauses)
         offset = (page - 1) * page_size
-        with company_session(ctx) as conn:
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
+            if not table_exists(active_conn, ctx.schema_name, "blog_posts"):
+                return [], 0
             total_count = int(
-                conn.execute(
+                active_conn.execute(
                     text(f"SELECT COUNT(*) FROM blog_posts {where_sql}"), params
                 ).scalar_one()
             )
             rows = (
-                conn.execute(
+                active_conn.execute(
                     text(
                         f"SELECT {_BLOG_COLUMNS} FROM blog_posts {where_sql} "
                         "ORDER BY published_at DESC NULLS LAST, id ASC "

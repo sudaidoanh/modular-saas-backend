@@ -35,11 +35,11 @@ def list_public_lookup_records_brief(
     locale: str | None = None,
     conn: Connection | None = None,
 ) -> list[dict[str, Any]]:
-    _ = conn
     items, _total = SqlAlchemyLookupRepository().list_public_previews_paginated(
         ctx,
         page=1,
         page_size=max(1, min(50, int(limit))),
+        conn=conn,
     )
     if locale:
         return [apply_localized_fields(r, locale, _LOOKUP_FIELDS) for r in items]
@@ -52,15 +52,15 @@ def list_public_lookup_records_for_portal(
     limit: int | None = None,
     conn: Connection | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    _ = conn
     repo = SqlAlchemyLookupRepository()
     if limit is not None:
         return repo.list_public_previews_paginated(
             ctx,
             page=1,
             page_size=max(1, min(24, int(limit))),
+            conn=conn,
         )
-    items = repo.list_public_previews(ctx)
+    items = repo.list_public_previews(ctx, conn=conn)
     return items, len(items)
 
 

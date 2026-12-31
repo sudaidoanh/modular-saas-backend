@@ -12,7 +12,7 @@ from app.organization.customer_portal.infrastructure.models import CustomerOtpCo
 from app.shared_kernel.domain.constants import ModuleKey
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
-from app.shared_kernel.infrastructure.db.session import control_session
+from app.shared_kernel.infrastructure.db.session import company_session, control_session
 
 
 class SqlAlchemyCustomerPortalRepository:
@@ -155,19 +155,21 @@ class SqlAlchemyCustomerPortalRepository:
     ) -> tuple[list[dict[str, Any]], int]:
         if not ctx.has_module(ModuleKey.COMMERCE):
             return [], 0
-        raw_orders, total_count = list_customer_orders_with_items_and_refunds_paginated(
-            ctx,
-            customer_email=customer_email,
-            page=page,
-            page_size=page_size,
-        )
-        if not raw_orders:
-            return [], total_count
+        with company_session(ctx) as conn:
+            raw_orders, total_count = list_customer_orders_with_items_and_refunds_paginated(
+                ctx,
+                customer_email=customer_email,
+                page=page,
+                page_size=page_size,
+                conn=conn,
+            )
+            if not raw_orders:
+                return [], total_count
 
-        branch_ids = [
-            UUID(str(o["branch_id"])) for o in raw_orders if o.get("branch_id") is not None
-        ]
-        branch_map = get_branches_by_ids(ctx, branch_ids) if branch_ids else {}
+            branch_ids = [
+                UUID(str(o["branch_id"])) for o in raw_orders if o.get("branch_id") is not None
+            ]
+            branch_map = get_branches_by_ids(ctx, branch_ids, conn=conn) if branch_ids else {}
 
         result: list[dict[str, Any]] = []
         for order in raw_orders:

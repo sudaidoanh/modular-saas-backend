@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -61,10 +62,18 @@ class SqlAlchemyLookupRepository:
             "created_at": row["created_at"].isoformat(),
         }
 
-    def list_public_previews(self, ctx: CompanyContext) -> list[dict[str, Any]]:
-        with company_session(ctx) as conn:
+    def list_public_previews(
+        self,
+        ctx: CompanyContext,
+        *,
+        conn: Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
+            if not table_exists(active_conn, ctx.schema_name, "lookup_records"):
+                return []
             rows = (
-                conn.execute(
+                active_conn.execute(
                     text(
                         "SELECT record_code, category, subject_name, status_badge, summary, "
                         "description, translations_json, query_fee_cents "
@@ -103,17 +112,21 @@ class SqlAlchemyLookupRepository:
         category: str | None = None,
         page: int = 1,
         page_size: int = 20,
+        conn: Connection | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         where_sql, params = self._build_lookup_filters(q, category)
         offset = (page - 1) * page_size
-        with company_session(ctx) as conn:
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
+            if not table_exists(active_conn, ctx.schema_name, "lookup_records"):
+                return [], 0
             total_count = int(
-                conn.execute(
+                active_conn.execute(
                     text(f"SELECT COUNT(*) FROM lookup_records {where_sql}"), params
                 ).scalar_one()
             )
             rows = (
-                conn.execute(
+                active_conn.execute(
                     text(
                         "SELECT record_code, category, subject_name, status_badge, summary, "
                         "description, translations_json, query_fee_cents "

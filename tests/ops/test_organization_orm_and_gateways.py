@@ -101,7 +101,9 @@ def _ephemeral_starter_company() -> Iterator[CompanyContext]:
             )
 
 
-def test_kanban_atomic_rollback_reverts_task_comment_and_audit() -> None:
+def test_kanban_atomic_rollback_reverts_task_comment_and_audit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Raising inside a kanban transaction rolls back task, comment, and audit.public write."""
     ctx = _kuro_ctx()
     task_id = uuid4()
@@ -171,8 +173,41 @@ def test_kanban_atomic_rollback_reverts_task_comment_and_audit() -> None:
         )
         assert audit_hits == []
 
-    # Also verify repository + public gateway count and board batch enrichment
+    # Real repository path: if record_audit_event fails inside create_task, the task rolls back!
     repo = SqlAlchemyTenantKanbanRepository()
+    rollback_title = f"CreateTask Rollback Probe {uuid4().hex[:8]}"
+
+    def _fail_audit(*_args: object, **_kwargs: object) -> dict[str, object]:
+        raise RuntimeError("audit-gateway-boom")
+
+    monkeypatch.setattr(
+        "app.organization.kanban.infrastructure.repository.record_audit_event",
+        _fail_audit,
+    )
+    with pytest.raises(RuntimeError, match="audit-gateway-boom"):
+        repo.create_task(
+            ctx,
+            actor_email="owner@kuro.dev",
+            actor_role=Role.COMPANY_OWNER.value,
+            title=rollback_title,
+            description="Must not persist when audit fails",
+            status="todo",
+            priority="medium",
+            assignee_user_id=None,
+            assignee_name="",
+            assignee_email="",
+            branch_id=None,
+            due_date=None,
+            tags=["atomic"],
+        )
+
+    with company_session(ctx) as conn:
+        persisted = orm_session(conn).scalar(
+            select(KanbanTaskModel).where(KanbanTaskModel.title == rollback_title)
+        )
+        assert persisted is None
+
+    # Also verify repository + public gateway count and board batch enrichment
     board = repo.get_board(ctx)
     assert board["total"] == kanban_public.count_kanban_tasks(ctx)
     assert isinstance(board["branches"], list)
@@ -517,3 +552,80 @@ def test_arch_rules_for_organization_contexts_wave3(tmp_path: Path) -> None:
     )
     assert classify_file(bad_pub_rel) == "module_public_gateway"
     assert "ARCH905" in _rules(scan_file(bad_pub_path, bad_pub_rel))
+
+
+def test_module_read_bridges_thread_conn_and_guard_missing_tables(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blog/commerce/lookup read bridges reuse caller conn and guard absent module tables."""
+    kuro = _kuro_ctx()
+
+    def _forbid_new_session(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("Bridge method opened a second company_session instead of using conn")
+
+    # 1. With an active conn, none of the 7 read bridges may open a nested company_session
+    with company_session(kuro) as conn:
+        monkeypatch.setattr(
+            "app.modules.blog.infrastructure.repository.company_session",
+            _forbid_new_session,
+        )
+        monkeypatch.setattr(
+            "app.modules.commerce.infrastructure.catalog_repository.company_session",
+            _forbid_new_session,
+        )
+        monkeypatch.setattr(
+            "app.modules.lookup.infrastructure.repository.company_session",
+            _forbid_new_session,
+        )
+
+        blog_brief = blog_public.list_published_blog_posts_brief(kuro, limit=2, conn=conn)
+        blog_portal, blog_total = blog_public.list_published_blog_posts_for_portal(
+            kuro, limit=2, conn=conn
+        )
+        blog_all, blog_all_total = blog_public.list_published_blog_posts_for_portal(kuro, conn=conn)
+        assert len(blog_brief) <= 2
+        assert len(blog_portal) <= 2 and blog_total >= len(blog_portal)
+        assert blog_all_total == len(blog_all)
+
+        cats = commerce_public.list_public_categories(kuro, conn=conn)
+        featured = commerce_public.list_public_featured_products(kuro, limit=2, conn=conn)
+        prod_lim, prod_lim_total = commerce_public.list_public_products_for_portal(
+            kuro, active_only=True, limit=2, conn=conn
+        )
+        prod_all, prod_all_total = commerce_public.list_public_products_for_portal(kuro, conn=conn)
+        assert len(cats) >= 1
+        assert len(featured) <= 2
+        assert len(prod_lim) <= 2 and prod_lim_total >= len(prod_lim)
+        assert prod_all_total == len(prod_all)
+
+        lkp_brief = lookup_public.list_public_lookup_records_brief(kuro, limit=2, conn=conn)
+        lkp_lim, lkp_lim_total = lookup_public.list_public_lookup_records_for_portal(
+            kuro, limit=2, conn=conn
+        )
+        lkp_all, lkp_all_total = lookup_public.list_public_lookup_records_for_portal(
+            kuro, conn=conn
+        )
+        assert len(lkp_brief) <= 2
+        assert len(lkp_lim) <= 2 and lkp_lim_total >= len(lkp_lim)
+        assert lkp_all_total == len(lkp_all)
+
+    monkeypatch.undo()
+
+    # 2. On a starter tenant without commerce/lookup tables (and with blog dropped),
+    # all 7 read bridges cleanly return empty results without UndefinedTable errors
+    with _ephemeral_starter_company() as starter_ctx:
+        with owner_transaction() as owner_conn:
+            owner_conn.execute(text(f"DROP TABLE IF EXISTS {starter_ctx.schema_name}.blog_posts"))
+
+        assert blog_public.list_published_blog_posts_brief(starter_ctx, limit=3) == []
+        assert blog_public.list_published_blog_posts_for_portal(starter_ctx, limit=3) == ([], 0)
+        assert blog_public.list_published_blog_posts_for_portal(starter_ctx) == ([], 0)
+
+        assert commerce_public.list_public_categories(starter_ctx) == []
+        assert commerce_public.list_public_featured_products(starter_ctx, limit=4) == []
+        assert commerce_public.list_public_products_for_portal(starter_ctx, limit=4) == ([], 0)
+        assert commerce_public.list_public_products_for_portal(starter_ctx) == ([], 0)
+
+        assert lookup_public.list_public_lookup_records_brief(starter_ctx, limit=3) == []
+        assert lookup_public.list_public_lookup_records_for_portal(starter_ctx, limit=3) == ([], 0)
+        assert lookup_public.list_public_lookup_records_for_portal(starter_ctx) == ([], 0)

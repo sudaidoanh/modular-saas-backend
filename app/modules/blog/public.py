@@ -16,12 +16,12 @@ def list_published_blog_posts_brief(
     locale: str | None = None,
     conn: Connection | None = None,
 ) -> list[dict[str, Any]]:
-    _ = conn
     posts, _total = SqlAlchemyBlogRepository().list_posts_paginated(
         ctx,
         published_only=True,
         page=1,
         page_size=max(1, min(50, int(limit))),
+        conn=conn,
     )
     if locale:
         return [apply_localized_blog_post(p, locale) for p in posts]
@@ -34,7 +34,6 @@ def list_published_blog_posts_for_portal(
     limit: int | None = None,
     conn: Connection | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    _ = conn
     repo = SqlAlchemyBlogRepository()
     if limit is not None:
         return repo.list_posts_paginated(
@@ -42,8 +41,9 @@ def list_published_blog_posts_for_portal(
             published_only=True,
             page=1,
             page_size=max(1, min(24, int(limit))),
+            conn=conn,
         )
-    posts = repo.list_posts(ctx, published_only=True)
+    posts = repo.list_posts(ctx, published_only=True, conn=conn)
     return posts, len(posts)
 
 

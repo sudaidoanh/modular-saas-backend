@@ -68,8 +68,7 @@ def list_public_categories(
     *,
     conn: Connection | None = None,
 ) -> list[dict[str, Any]]:
-    _ = conn
-    return SqlAlchemyCatalogRepository().list_categories(ctx)
+    return SqlAlchemyCatalogRepository().list_categories(ctx, conn=conn)
 
 
 def list_public_featured_products(
@@ -81,7 +80,6 @@ def list_public_featured_products(
     branch_id: str | None = None,
     conn: Connection | None = None,
 ) -> list[dict[str, Any]]:
-    _ = conn
     products, _total = SqlAlchemyCatalogRepository().list_products_paginated(
         ctx,
         category_slug=category_slug,
@@ -89,6 +87,7 @@ def list_public_featured_products(
         active_only=True,
         page=1,
         page_size=max(1, min(50, int(limit))),
+        conn=conn,
     )
     if locale:
         return [apply_localized_fields(p, locale, _PRODUCT_FIELDS) for p in products]
@@ -104,7 +103,6 @@ def list_public_products_for_portal(
     limit: int | None = None,
     conn: Connection | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    _ = conn
     repo = SqlAlchemyCatalogRepository()
     if limit is not None:
         return repo.list_products_paginated(
@@ -114,8 +112,14 @@ def list_public_products_for_portal(
             active_only=active_only,
             page=1,
             page_size=max(1, min(24, int(limit))),
+            conn=conn,
         )
-    products = repo.list_products(ctx, category_slug=category_slug, branch_id=branch_id)
+    products = repo.list_products(
+        ctx,
+        category_slug=category_slug,
+        branch_id=branch_id,
+        conn=conn,
+    )
     if active_only:
         products = [p for p in products if p.get("is_active", True) is True]
     return products, len(products)
