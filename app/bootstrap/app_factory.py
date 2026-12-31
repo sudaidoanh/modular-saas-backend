@@ -68,7 +68,6 @@ _CORS_ALLOW_HEADERS = [
     "Idempotency-Key",
     "X-Sandbox-Signature",
     "X-Customer-Token",
-    "X-Request-ID",
 ]
 _CORS_EXPOSE_HEADERS = ["X-Total-Count", "Idempotency-Replayed", "X-Request-ID"]
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Any
@@ -13,6 +14,7 @@ from app.bootstrap.app_factory import create_app
 from app.organization.audit import public as audit_public
 from app.platform.companies import public as companies_public
 from app.platform.payments import public as payments_public
+from app.shared_kernel.infrastructure.config import Settings
 from app.shared_kernel.infrastructure.db.alembic_runner import (
     downgrade_schema,
     get_alembic_revisions,
@@ -30,7 +32,11 @@ from app.shared_kernel.infrastructure.observability.logging_config import (
     StructuredTextFormatter,
     configure_logging,
 )
-from app.shared_kernel.infrastructure.observability.middleware import _infer_company_slug
+from app.shared_kernel.infrastructure.observability.middleware import (
+    RequestIdMiddleware,
+    _infer_company_slug,
+    _is_trusted_gateway_peer,
+)
 from app.shared_kernel.infrastructure.observability.request_context import (
     REQUEST_ID_HEADER,
     bind_request_context,
@@ -276,18 +282,20 @@ def test_error_responses_include_request_id_header_and_json_body(client: TestCli
     assert "detail" in r413.json()
 
 
-def test_cors_preflight_allows_and_exposes_request_id(client: TestClient) -> None:
+def test_cors_exposes_request_id_without_allowing_browser_forged_header(
+    client: TestClient,
+) -> None:
     preflight = client.options(
         "/api/portal",
         headers={
             "Origin": "http://kuro-group.localhost:3000",
             "Access-Control-Request-Method": "GET",
-            "Access-Control-Request-Headers": "Authorization, X-Company-Slug, X-Request-ID",
+            "Access-Control-Request-Headers": "Authorization, X-Company-Slug",
         },
     )
     assert preflight.status_code == 200, preflight.text
     allowed = preflight.headers.get("access-control-allow-headers", "").lower()
-    assert "x-request-id" in allowed
+    assert "x-request-id" not in allowed
 
     actual = client.get(
         "/api/health/live",
@@ -296,6 +304,130 @@ def test_cors_preflight_allows_and_exposes_request_id(client: TestClient) -> Non
     assert actual.status_code == 200
     exposed = actual.headers.get("access-control-expose-headers", "").lower()
     assert "x-request-id" in exposed
+
+
+def test_gateway_owned_request_id_priority_and_untrusted_peer_fail_closed(
+    client: TestClient,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Peer allowlist validation (exact IP, CIDR, testclient, wildcard, fail-closed)
+    default_spec = "127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,testclient"
+    assert _is_trusted_gateway_peer({"client": ("127.0.0.1", 1234)}, default_spec) is True
+    assert _is_trusted_gateway_peer({"client": ("::1", 1234)}, default_spec) is True
+    assert _is_trusted_gateway_peer({"client": ("10.24.0.9", 1234)}, default_spec) is True
+    assert _is_trusted_gateway_peer({"client": ("testclient", 50000)}, default_spec) is True
+    assert _is_trusted_gateway_peer({"client": ("203.0.113.50", 443)}, default_spec) is False
+    assert _is_trusted_gateway_peer({"client": None}, default_spec) is False
+    assert _is_trusted_gateway_peer({}, default_spec) is False
+    assert _is_trusted_gateway_peer({"client": ("203.0.113.50", 443)}, "*") is True
+
+    # 2. Gateway header priority order from trusted peer:
+    #    X-Request-ID > X-Correlation-ID > CF-Ray > X-Amzn-Trace-Id
+    with caplog.at_level(logging.INFO, logger="app.http.access"):
+        r_prio = client.get(
+            "/api/health/live",
+            headers={
+                "X-Request-ID": "gw-primary-01",
+                "X-Correlation-ID": "gw-corr-02",
+                "CF-Ray": "8f1a2b3c4d5e6f7a-SIN",
+            },
+        )
+        assert r_prio.headers[REQUEST_ID_HEADER] == "gw-primary-01"
+
+        r_corr = client.get(
+            "/api/health/live",
+            headers={"X-Correlation-ID": "gw-corr-only-02", "CF-Ray": "8f1a2b3c-SIN"},
+        )
+        assert r_corr.headers[REQUEST_ID_HEADER] == "gw-corr-only-02"
+
+        r_cf = client.get(
+            "/api/health/live",
+            headers={"CF-Ray": "8f1a2b3c4d5e6f7a-SIN"},
+        )
+        assert r_cf.headers[REQUEST_ID_HEADER] == "8f1a2b3c4d5e6f7a-SIN"
+
+        r_amzn = client.get(
+            "/api/health/live",
+            headers={
+                "X-Amzn-Trace-Id": "Root=1-67890abc-1234567890abcdef12345678;Self=1-00000000-00"
+            },
+        )
+        assert r_amzn.headers[REQUEST_ID_HEADER] == "1-67890abc-1234567890abcdef12345678"
+
+    gw_records = [r for r in caplog.records if getattr(r, "request_id", None) == "gw-primary-01"]
+    assert gw_records
+    assert getattr(gw_records[-1], "request_id_source", None) == "gateway"
+
+    # 3. Direct ASGI check: untrusted peer IP 203.0.113.50 with spoofed X-Request-ID is IGNORED
+    captured_states: list[dict[str, Any]] = []
+    sent_messages: list[dict[str, Any]] = []
+
+    async def _dummy_app(scope: dict[str, Any], _receive: Any, send: Any) -> None:
+        captured_states.append(dict(scope.get("state", {})))
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    async def _dummy_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def _capture_send(message: dict[str, Any]) -> None:
+        sent_messages.append(dict(message))
+
+    mw = RequestIdMiddleware(
+        _dummy_app,
+        trust_gateway_request_id=True,
+        trusted_gateway_ips="10.0.0.0/8,127.0.0.1",
+    )
+    untrusted_scope: dict[str, Any] = {
+        "type": "http",
+        "method": "GET",
+        "path": "/api/health/live",
+        "client": ("203.0.113.50", 54321),
+        "headers": [(b"x-request-id", b"spoofed-browser-id-999")],
+    }
+    asyncio.run(mw(untrusted_scope, _dummy_receive, _capture_send))
+    assert len(captured_states) == 1
+    assert captured_states[0]["request_id"] != "spoofed-browser-id-999"
+    assert _is_valid_uuid4(captured_states[0]["request_id"])
+    assert captured_states[0]["request_id_source"] == "generated"
+
+    # 4. Untrusted WebSocket ?request_id= query param is NEVER accepted
+    ws_states: list[dict[str, Any]] = []
+
+    async def _dummy_ws(scope: dict[str, Any], _receive: Any, _send: Any) -> None:
+        ws_states.append(dict(scope.get("state", {})))
+
+    ws_mw = RequestIdMiddleware(_dummy_ws, trust_gateway_request_id=True, trusted_gateway_ips="*")
+    ws_scope: dict[str, Any] = {
+        "type": "websocket",
+        "path": "/api/ws/tenant/kuro-group",
+        "query_string": b"request_id=spoofed-ws-query-id",
+        "client": ("127.0.0.1", 55555),
+        "headers": [],
+    }
+    asyncio.run(ws_mw(ws_scope, _dummy_receive, _capture_send))
+    assert ws_states[0]["request_id"] != "spoofed-ws-query-id"
+    assert _is_valid_uuid4(ws_states[0]["request_id"])
+    assert ws_states[0]["request_id_source"] == "generated"
+
+    # 5. trust_gateway_request_id=False ignores even trusted peer headers
+    monkeypatch.setattr(
+        "app.shared_kernel.infrastructure.observability.middleware.get_settings",
+        lambda: Settings(trust_gateway_request_id=False),
+    )
+    with caplog.at_level(logging.INFO, logger="app.http.access"):
+        r_disabled = client.get(
+            "/api/health/live",
+            headers={REQUEST_ID_HEADER: "spoofed-when-disabled"},
+        )
+    assert r_disabled.status_code == 200
+    gen_id = r_disabled.headers[REQUEST_ID_HEADER]
+    assert gen_id != "spoofed-when-disabled"
+    assert _is_valid_uuid4(gen_id)
+    gen_records = [r for r in caplog.records if getattr(r, "request_id", None) == gen_id]
+    assert gen_records
+    assert getattr(gen_records[-1], "request_id_source", None) == "generated"
 
 
 def test_end_to_end_request_id_persistence_filtering_and_trace_endpoint(

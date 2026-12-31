@@ -1,21 +1,23 @@
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
 import time
-from urllib.parse import parse_qs
+import uuid
 
 from starlette.datastructures import MutableHeaders
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.shared_kernel.infrastructure.config import get_settings
 from app.shared_kernel.infrastructure.observability.request_context import (
     REQUEST_ID_HEADER,
+    SAFE_REQUEST_ID_RE,
     bind_request_context,
     get_actor_email,
     get_company_slug,
     get_request_id,
-    sanitize_or_generate_request_id,
 )
 
 logger = logging.getLogger("app.http.access")
@@ -34,16 +36,70 @@ def _extract_header(scope: Scope, target_name: bytes) -> str | None:
     return None
 
 
-def _extract_query_param(scope: Scope, name: str) -> str | None:
-    raw_qs = scope.get("query_string", b"")
-    if not raw_qs:
-        return None
+def _is_trusted_gateway_peer(scope: Scope, trusted_spec: str) -> bool:
+    """Return True iff the ASGI peer address matches an allowlisted gateway IP/CIDR."""
+    client = scope.get("client")
+    if not isinstance(client, (tuple, list)) or len(client) < 1:
+        return False
+    raw_host = client[0]
+    if not isinstance(raw_host, str) or not raw_host.strip():
+        return False
+    peer_host = raw_host.strip().lower()
+
+    tokens = [tok.strip() for tok in trusted_spec.split(",") if tok.strip()]
+    if not tokens:
+        return False
+
+    for token in tokens:
+        if token == "*":
+            return True
+        if token.lower() == "testclient" and peer_host == "testclient":
+            return True
+
     try:
-        parsed = parse_qs(raw_qs.decode("latin-1"), keep_blank_values=False)
-    except UnicodeDecodeError:
-        return None
-    values = parsed.get(name)
-    return values[0] if values else None
+        peer_ip = ipaddress.ip_address(peer_host)
+    except ValueError:
+        return False
+
+    candidate_ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [peer_ip]
+    if isinstance(peer_ip, ipaddress.IPv6Address) and peer_ip.ipv4_mapped is not None:
+        candidate_ips.append(peer_ip.ipv4_mapped)
+
+    for token in tokens:
+        if token.lower() == "testclient":
+            continue
+        try:
+            network = ipaddress.ip_network(token, strict=False)
+        except ValueError:
+            continue
+        for candidate in candidate_ips:
+            if candidate.version == network.version and candidate in network:
+                return True
+
+    return False
+
+
+def _extract_gateway_request_id(scope: Scope, header_spec: str) -> str | None:
+    """Extract the first valid sanitized request ID from priority-ordered gateway headers."""
+    header_names = [h.strip().lower() for h in header_spec.split(",") if h.strip()]
+    for header_name in header_names:
+        try:
+            header_bytes = header_name.encode("ascii")
+        except UnicodeEncodeError:
+            continue
+        raw = _extract_header(scope, header_bytes)
+        if raw is None:
+            continue
+        candidate = raw.strip()
+        if header_name == "x-amzn-trace-id":
+            for segment in candidate.split(";"):
+                part = segment.strip()
+                if part.lower().startswith("root="):
+                    candidate = part.split("=", 1)[1].strip()
+                    break
+        if SAFE_REQUEST_ID_RE.match(candidate):
+            return candidate
+    return None
 
 
 def _validate_company_slug(raw: str | None) -> str | None:
@@ -122,10 +178,20 @@ class UnhandledExceptionMiddleware:
 
 
 class RequestIdMiddleware:
-    """Pure ASGI middleware propagating X-Request-ID across HTTP and WebSocket scopes."""
+    """Pure ASGI middleware extracting Gateway-owned request IDs (fail-closed) or minting UUID4."""
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        trust_gateway_request_id: bool | None = None,
+        trusted_gateway_ips: str | None = None,
+        gateway_request_id_headers: str | None = None,
+    ) -> None:
         self.app = app
+        self._trust_gateway_request_id = trust_gateway_request_id
+        self._trusted_gateway_ips = trusted_gateway_ips
+        self._gateway_request_id_headers = gateway_request_id_headers
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         scope_type = scope.get("type")
@@ -133,14 +199,38 @@ class RequestIdMiddleware:
             await self.app(scope, receive, send)
             return
 
-        raw_req_id = _extract_header(scope, b"x-request-id")
-        if raw_req_id is None and scope_type == "websocket":
-            raw_req_id = _extract_query_param(scope, "request_id")
+        settings = get_settings()
+        trust_enabled = (
+            self._trust_gateway_request_id
+            if self._trust_gateway_request_id is not None
+            else settings.trust_gateway_request_id
+        )
+        trusted_ips = (
+            self._trusted_gateway_ips
+            if self._trusted_gateway_ips is not None
+            else settings.trusted_gateway_ips
+        )
+        header_spec = (
+            self._gateway_request_id_headers
+            if self._gateway_request_id_headers is not None
+            else settings.gateway_request_id_headers
+        )
 
-        request_id = sanitize_or_generate_request_id(raw_req_id)
+        gateway_id: str | None = None
+        if trust_enabled and _is_trusted_gateway_peer(scope, trusted_ips):
+            gateway_id = _extract_gateway_request_id(scope, header_spec)
+
+        if gateway_id is not None:
+            request_id = gateway_id
+            request_id_source = "gateway"
+        else:
+            request_id = str(uuid.uuid4())
+            request_id_source = "generated"
+
         company_slug = _infer_company_slug(scope)
         state = scope.setdefault("state", {})
         state["request_id"] = request_id
+        state["request_id_source"] = request_id_source
         if company_slug is not None:
             state["company_slug"] = company_slug
 
@@ -176,6 +266,7 @@ class RequestIdMiddleware:
                         "status_code": status_code,
                         "duration_ms": duration_ms,
                         "request_id": request_id,
+                        "request_id_source": request_id_source,
                         "company_slug": effective_slug,
                         "actor_email": effective_actor,
                     },

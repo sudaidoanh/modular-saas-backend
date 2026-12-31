@@ -13,7 +13,7 @@ from app.shared_kernel.infrastructure.observability.request_context import (
 )
 
 _STRUCTURED_HANDLER_ATTR = "_modular_saas_structured_handler"
-_OPTIONAL_HTTP_FIELDS = ("method", "path", "status_code", "duration_ms")
+_OPTIONAL_HTTP_FIELDS = ("request_id_source", "method", "path", "status_code", "duration_ms")
 
 
 def _resolve_level(level: str) -> int:
