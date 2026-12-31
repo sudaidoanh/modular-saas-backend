@@ -642,12 +642,12 @@ class SqlAlchemyCatalogRepository:
                     stock_map = inventory_public.get_branch_stock_map(
                         ctx, product_ids=[product_id], conn=conn
                     )
-                    total_stock = stock_map.get(product_id, 0)
-                    db.execute(
-                        update(ProductModel)
-                        .where(ProductModel.id == product_id)
-                        .values(stock_qty=total_stock)
-                    )
+                    if product_id in stock_map:
+                        db.execute(
+                            update(ProductModel)
+                            .where(ProductModel.id == product_id)
+                            .values(stock_qty=stock_map[product_id])
+                        )
 
                 return self._fetch_product_by_id(ctx, conn, product_id)
         except IntegrityError as exc:
@@ -779,6 +779,34 @@ class SqlAlchemyCatalogRepository:
             .values(stock_qty=max(0, int(total_stock_qty)))
         )
 
+    def search_product_ids(
+        self,
+        ctx: CompanyContext,
+        *,
+        q: str,
+        conn: Connection | None = None,
+    ) -> list[UUID]:
+        clean_q = q.strip()
+        if not clean_q:
+            return []
+        pattern = f"%{clean_q}%"
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
+            if not table_exists(active_conn, ctx.schema_name, "products"):
+                return []
+            return list(
+                orm_session(active_conn)
+                .scalars(
+                    select(ProductModel.id).where(
+                        or_(
+                            ProductModel.sku.ilike(pattern),
+                            ProductModel.name.ilike(pattern),
+                        )
+                    )
+                )
+                .all()
+            )
+
     def bulk_upsert_products_from_csv(
         self,
         ctx: CompanyContext,
@@ -791,6 +819,8 @@ class SqlAlchemyCatalogRepository:
         cm = nullcontext(conn) if conn is not None else company_session(ctx)
         imported = 0
         with cm as active_conn:
+            if not table_exists(active_conn, ctx.schema_name, "products"):
+                return {"imported_rows": 0}
             db = orm_session(active_conn)
             for item in rows:
                 stmt = pg_insert(ProductModel).values(

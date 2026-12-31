@@ -224,6 +224,15 @@ def list_active_products_brief(
     return _catalog_repo().list_active_products_brief(ctx, conn=conn)
 
 
+def search_product_ids(
+    ctx: CompanyContext,
+    *,
+    q: str,
+    conn: Connection | None = None,
+) -> list[UUID]:
+    return _catalog_repo().search_product_ids(ctx, q=q, conn=conn)
+
+
 def sync_product_total_stock(
     ctx: CompanyContext,
     *,

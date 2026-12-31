@@ -134,6 +134,7 @@ class SqlAlchemyOrderRepository:
                     ctx,
                     branch_id=resolved_branch,
                     items=[(pid, qty_by_product[pid]) for pid in sorted_pids],
+                    product_names={pid: str(prod_by_id[pid].name) for pid in sorted_pids},
                     conn=conn,
                 )
 

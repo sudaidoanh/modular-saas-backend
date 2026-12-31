@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import Connection, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.modules.commerce import public as commerce_public
 from app.modules.inventory.infrastructure.models import (
@@ -63,34 +64,52 @@ class SqlAlchemyInventoryRepository:
             totals[pid] = int(total)
         return totals
 
-    def _query_enriched_inventory(
-        self,
+    @staticmethod
+    def _build_inventory_conditions(
         ctx: CompanyContext,
         conn: Connection,
         *,
         branch_id: str | None = None,
         product_id: str | None = None,
         q: str | None = None,
-    ) -> list[dict[str, Any]]:
-        stmt = select(BranchInventoryModel)
+    ) -> list[ColumnElement[bool]] | None:
+        conditions: list[ColumnElement[bool]] = []
         if branch_id:
-            stmt = stmt.where(BranchInventoryModel.branch_id == _parse_uuid(branch_id, "branch_id"))
+            conditions.append(BranchInventoryModel.branch_id == _parse_uuid(branch_id, "branch_id"))
         if product_id:
-            stmt = stmt.where(
+            conditions.append(
                 BranchInventoryModel.product_id == _parse_uuid(product_id, "product_id")
             )
+        clean_q = q.strip() if q else ""
+        if clean_q:
+            matching_pids = commerce_public.search_product_ids(ctx, q=clean_q, conn=conn)
+            matching_bids = branches_public.search_branch_ids(ctx, q=clean_q, conn=conn)
+            q_clauses: list[ColumnElement[bool]] = []
+            if matching_pids:
+                q_clauses.append(BranchInventoryModel.product_id.in_(matching_pids))
+            if matching_bids:
+                q_clauses.append(BranchInventoryModel.branch_id.in_(matching_bids))
+            if not q_clauses:
+                return None
+            conditions.append(or_(*q_clauses))
+        return conditions
 
-        models = orm_session(conn).scalars(stmt).all()
+    @staticmethod
+    def _enrich_inventory_rows(
+        ctx: CompanyContext,
+        conn: Connection,
+        models: list[BranchInventoryModel],
+        *,
+        sort_by_sku_and_branch: bool = False,
+    ) -> list[dict[str, Any]]:
         if not models:
             return []
-
         branch_ids = [m.branch_id for m in models]
         product_ids = [m.product_id for m in models]
         branches_by_id = branches_public.get_branches_by_ids(ctx, branch_ids, conn=conn)
         products_by_id = commerce_public.get_products_by_ids(ctx, product_ids, conn=conn)
 
-        clean_q = q.strip().lower() if q else ""
-        sortable: list[tuple[tuple[str, int, str, str], dict[str, Any]]] = []
+        enriched: list[tuple[tuple[str, int, str, str], dict[str, Any]]] = []
         for m in models:
             branch = branches_by_id.get(m.branch_id)
             product = products_by_id.get(m.product_id)
@@ -99,12 +118,6 @@ class SqlAlchemyInventoryRepository:
             sku = str(product["sku"])
             product_name = str(product["name"])
             branch_name = str(branch["name"])
-            if clean_q and not (
-                clean_q in sku.lower()
-                or clean_q in product_name.lower()
-                or clean_q in branch_name.lower()
-            ):
-                continue
             is_hq_rank = 0 if bool(branch.get("is_headquarters")) else 1
             item = {
                 "id": str(m.id),
@@ -117,10 +130,11 @@ class SqlAlchemyInventoryRepository:
                 "stock_qty": int(m.stock_qty),
                 "updated_at": m.updated_at.isoformat(),
             }
-            sortable.append(((sku, is_hq_rank, branch_name, str(m.id)), item))
+            enriched.append(((sku, is_hq_rank, branch_name, str(m.id)), item))
 
-        sortable.sort(key=lambda pair: pair[0])
-        return [item for _key, item in sortable]
+        if sort_by_sku_and_branch:
+            enriched.sort(key=lambda pair: pair[0])
+        return [item for _key, item in enriched]
 
     def list_inventory(
         self,
@@ -130,13 +144,19 @@ class SqlAlchemyInventoryRepository:
         q: str | None = None,
     ) -> list[dict[str, Any]]:
         with company_session(ctx) as conn:
-            return self._query_enriched_inventory(
+            conditions = self._build_inventory_conditions(
                 ctx,
                 conn,
                 branch_id=branch_id,
                 product_id=product_id,
                 q=q,
             )
+            if conditions is None:
+                return []
+            models = list(
+                orm_session(conn).scalars(select(BranchInventoryModel).where(*conditions)).all()
+            )
+            return self._enrich_inventory_rows(ctx, conn, models, sort_by_sku_and_branch=True)
 
     def list_inventory_paginated(
         self,
@@ -150,14 +170,35 @@ class SqlAlchemyInventoryRepository:
     ) -> tuple[list[dict[str, Any]], int]:
         offset = (page - 1) * page_size
         with company_session(ctx) as conn:
-            items = self._query_enriched_inventory(
+            conditions = self._build_inventory_conditions(
                 ctx,
                 conn,
                 branch_id=branch_id,
                 product_id=product_id,
                 q=q,
             )
-            return items[offset : offset + page_size], len(items)
+            if conditions is None:
+                return [], 0
+            db = orm_session(conn)
+            total_count = int(
+                db.scalar(select(func.count()).select_from(BranchInventoryModel).where(*conditions))
+                or 0
+            )
+            if total_count == 0:
+                return [], 0
+            models = list(
+                db.scalars(
+                    select(BranchInventoryModel)
+                    .where(*conditions)
+                    .order_by(
+                        BranchInventoryModel.updated_at.desc(),
+                        BranchInventoryModel.id.asc(),
+                    )
+                    .limit(page_size)
+                    .offset(offset)
+                ).all()
+            )
+            return self._enrich_inventory_rows(ctx, conn, models), total_count
 
     def upsert_stock(
         self,
@@ -600,6 +641,7 @@ class SqlAlchemyInventoryRepository:
         branch_id: UUID,
         items: list[tuple[UUID, int]],
         conn: Connection,
+        product_names: dict[UUID, str] | None = None,
     ) -> dict[UUID, int]:
         if not items or not table_exists(conn, ctx.schema_name, "branch_inventory"):
             return {}
@@ -622,7 +664,8 @@ class SqlAlchemyInventoryRepository:
             if row is None:
                 continue
             if int(row.stock_qty) < needed_qty:
-                raise ValidationError(f"Insufficient branch stock for product {pid}")
+                label = product_names.get(pid, str(pid)) if product_names else str(pid)
+                raise ValidationError(f"Insufficient branch stock for {label}")
             db.execute(
                 update(BranchInventoryModel)
                 .where(BranchInventoryModel.id == row.id)

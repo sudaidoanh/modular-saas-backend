@@ -43,6 +43,7 @@ from app.organization.branches import public as branches_public
 from app.organization.workspace import public as workspace_public
 from app.platform.companies import public as companies_public
 from app.shared_kernel.domain.constants import JobStatus, PaymentEventType, Role
+from app.shared_kernel.domain.exceptions import ValidationError
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.company_ddl import (
     MODULE_TABLE_GROUPS,
@@ -273,6 +274,26 @@ def test_commerce_create_order_and_refund_atomic_cross_module_rollback(
             )
             assert bi_after is not None
             assert int(bi_after.stock_qty) == 7
+            refund_journal = db.scalar(
+                select(JournalEntryModel).where(
+                    JournalEntryModel.reference_type == "commerce_order_refund",
+                    JournalEntryModel.description.ilike(f"%{ok_order['order_number']}%"),
+                )
+            )
+            assert refund_journal is None
+
+        # 3. Insufficient branch stock error surfaces human-readable product name
+        with (
+            pytest.raises(ValidationError, match="Wave4 Atomic Order Probe"),
+            company_session(ctx) as conn,
+        ):
+            inventory_public.reserve_branch_stock(
+                ctx,
+                branch_id=branch_uuid,
+                items=[(product_id, 999)],
+                product_names={product_id: "Wave4 Atomic Order Probe"},
+                conn=conn,
+            )
     finally:
         with company_session(ctx) as conn:
             if created_order_id is not None:
@@ -557,10 +578,143 @@ def test_async_jobs_commerce_gateway_import_export_and_optional_guards() -> None
             assert commerce_public.get_products_by_ids(starter_ctx, [uuid4()]) == {}
             assert commerce_public.list_active_products_brief(starter_ctx) == []
             assert commerce_public.export_orders_rows(starter_ctx) == []
+            assert commerce_public.search_product_ids(starter_ctx, q="anything") == []
+            assert commerce_public.bulk_upsert_products_from_csv(
+                starter_ctx,
+                rows=[
+                    {
+                        "sku": "NO-TBL-1",
+                        "name": "No Table Item",
+                        "description": "",
+                        "price_cents": 100,
+                        "stock_qty": 1,
+                    }
+                ],
+                actor_email="owner@example.test",
+            ) == {"imported_rows": 0}
     finally:
         with company_session(ctx) as conn:
             conn.execute(text("DELETE FROM products WHERE sku = :sku"), {"sku": sku})
             conn.execute(text("DELETE FROM async_jobs WHERE id = :jid"), {"jid": job_id})
+
+
+def test_update_product_preserves_stock_when_branch_inventory_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Updating stock_qty must NOT wipe products.stock_qty to 0 if branch_inventory is absent."""
+    ctx = _kuro_ctx()
+    branches = branches_public.list_active_branches(ctx)
+    branch_id = str(branches[0]["id"])
+    catalog = SqlAlchemyCatalogRepository()
+
+    sku = f"W4NOINV-{uuid4().hex[:6].upper()}"
+    created = catalog.create_product(
+        ctx,
+        {
+            "sku": sku,
+            "name": "Wave4 No-Inventory Preserve Probe",
+            "branch_id": branch_id,
+            "price_cents": 1990,
+            "stock_qty": 5,
+        },
+    )
+    product_id = UUID(created["id"])
+
+    try:
+        # Simulate absent/unprovisioned branch_inventory (ensure_initial_stock no-ops, map is {})
+        with monkeypatch.context() as mp:
+            mp.setattr(inventory_public, "ensure_initial_stock", lambda *_a, **_kw: None)
+            mp.setattr(inventory_public, "get_branch_stock_map", lambda *_a, **_kw: {})
+            updated = catalog.update_product(
+                ctx,
+                product_id,
+                {"stock_qty": 42, "version_lock": 1},
+            )
+            assert updated["stock_qty"] == 42
+
+        persisted = commerce_public.get_product_by_id(ctx, product_id)
+        assert persisted is not None
+        assert persisted["stock_qty"] == 42
+    finally:
+        with company_session(ctx) as conn:
+            conn.execute(text("DELETE FROM products WHERE id = :pid"), {"pid": product_id})
+
+
+def test_list_inventory_paginated_sql_filtering_and_paging() -> None:
+    """list_inventory_paginated executes SQL COUNT/LIMIT/OFFSET and q filtering via gateways."""
+    ctx = _kuro_ctx()
+    branches = branches_public.list_active_branches(ctx)
+    assert len(branches) >= 2
+    branch_a = branches[0]
+    branch_b = branches[1]
+    branch_a_id = str(branch_a["id"])
+    branch_b_id = str(branch_b["id"])
+
+    catalog = SqlAlchemyCatalogRepository()
+    inv = SqlAlchemyInventoryRepository()
+    tag = uuid4().hex[:6].upper()
+    sku = f"W4PG-{tag}"
+    prod_name = f"Paginated Widget {tag}"
+    created = catalog.create_product(
+        ctx,
+        {
+            "sku": sku,
+            "name": prod_name,
+            "branch_id": branch_a_id,
+            "price_cents": 2500,
+            "stock_qty": 10,
+        },
+    )
+    product_id = str(created["id"])
+
+    try:
+        inv.upsert_stock(ctx, branch_b_id, product_id, 6)
+
+        # 1. Paginate without q (filtered by product_id -> 2 rows across 2 pages of size 1)
+        page1, total1 = inv.list_inventory_paginated(
+            ctx, product_id=product_id, page=1, page_size=1
+        )
+        page2, total2 = inv.list_inventory_paginated(
+            ctx, product_id=product_id, page=2, page_size=1
+        )
+        assert total1 == 2 and total2 == 2
+        assert len(page1) == 1 and len(page2) == 1
+        assert page1[0]["id"] != page2[0]["id"]
+        assert {page1[0]["branch_id"], page2[0]["branch_id"]} == {branch_a_id, branch_b_id}
+
+        # 2. q matching SKU (case-insensitive)
+        by_sku, sku_total = inv.list_inventory_paginated(ctx, q=sku.lower(), page=1, page_size=10)
+        assert sku_total == 2
+        assert len(by_sku) == 2
+        assert all(r["sku"] == sku for r in by_sku)
+
+        # 3. q matching product name
+        by_name, name_total = inv.list_inventory_paginated(
+            ctx, q=f"widget {tag.lower()}", page=1, page_size=10
+        )
+        assert name_total == 2
+        assert len(by_name) == 2
+
+        # 4. q matching branch name (scoped to our product_id)
+        by_branch, br_total = inv.list_inventory_paginated(
+            ctx,
+            product_id=product_id,
+            q=str(branch_b["name"]),
+            page=1,
+            page_size=10,
+        )
+        assert br_total == 1
+        assert len(by_branch) == 1
+        assert by_branch[0]["branch_id"] == branch_b_id
+
+        # 5. Non-matching q short-circuits cleanly to ([], 0)
+        empty, empty_total = inv.list_inventory_paginated(
+            ctx, q=f"nonexistent-{uuid4().hex}", page=1, page_size=10
+        )
+        assert empty == [] and empty_total == 0
+    finally:
+        with company_session(ctx) as conn:
+            conn.execute(text("DELETE FROM products WHERE id = :pid"), {"pid": UUID(product_id)})
 
 
 def test_arch_rules_for_all_business_modules_wave4(tmp_path: Path) -> None:

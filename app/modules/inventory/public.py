@@ -69,12 +69,14 @@ def reserve_branch_stock(
     branch_id: UUID,
     items: list[tuple[UUID, int]],
     conn: Connection,
+    product_names: dict[UUID, str] | None = None,
 ) -> dict[UUID, int]:
     return _inventory_repo().reserve_branch_stock(
         ctx,
         branch_id=branch_id,
         items=items,
         conn=conn,
+        product_names=product_names,
     )
 
 
