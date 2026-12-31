@@ -21,21 +21,44 @@ from app.shared_kernel.infrastructure.db.engine import (
 logger = logging.getLogger(__name__)
 
 
+def _flush_pending_cache_invalidations(pending: list[tuple[str, str, str]]) -> None:
+    if not pending:
+        return
+    from app.shared_kernel.infrastructure.cache.cache_service import flush_cache_invalidations
+
+    try:
+        flush_cache_invalidations(pending)
+    except Exception:
+        logger.warning("Post-commit cache invalidation failed", exc_info=True)
+
+
 @contextmanager
 def admin_transaction() -> Iterator[Connection]:
     """Control-plane & DDL transaction (msb_admin). Never use for runtime company queries."""
+    pending_cache_invalidations: list[tuple[str, str, str]] = []
     with get_admin_engine().begin() as conn:
-        yield conn
+        conn.info["pending_cache_invalidations"] = pending_cache_invalidations
+        try:
+            yield conn
+        finally:
+            conn.info.pop("pending_cache_invalidations", None)
+    _flush_pending_cache_invalidations(pending_cache_invalidations)
 
 
 @contextmanager
 def owner_transaction() -> Iterator[Connection]:
     """Fail-closed DB-owner transaction (msb_owner) for tenant DDL, retention & billing workers."""
+    pending_cache_invalidations: list[tuple[str, str, str]] = []
     with get_owner_engine().begin() as conn:
         db_user = str(conn.execute(text("SELECT current_user")).scalar_one())
         if db_user != DB_OWNER_ROLE:
             raise TenantIsolationError(f"Fail-closed: expected role {DB_OWNER_ROLE}, got {db_user}")
-        yield conn
+        conn.info["pending_cache_invalidations"] = pending_cache_invalidations
+        try:
+            yield conn
+        finally:
+            conn.info.pop("pending_cache_invalidations", None)
+    _flush_pending_cache_invalidations(pending_cache_invalidations)
 
 
 @contextmanager
@@ -115,9 +138,15 @@ def owner_company_read_session(company_ctx: CompanyContext) -> Iterator[Connecti
 @contextmanager
 def control_session() -> Iterator[Connection]:
     """Public schema write transaction using restricted app_runtime role on primary."""
+    pending_cache_invalidations: list[tuple[str, str, str]] = []
     with get_app_engine().begin() as conn:
         conn.execute(text("SET LOCAL search_path TO public"))
-        yield conn
+        conn.info["pending_cache_invalidations"] = pending_cache_invalidations
+        try:
+            yield conn
+        finally:
+            conn.info.pop("pending_cache_invalidations", None)
+    _flush_pending_cache_invalidations(pending_cache_invalidations)
 
 
 @contextmanager
@@ -198,6 +227,7 @@ def company_session(company_ctx: CompanyContext) -> Iterator[Connection]:
     """Fail-closed 3-layer isolated company transaction (schema-per-company + FORCE RLS)."""
     safe_schema = assert_safe_schema_name(company_ctx.schema_name)
     pending_dispatches: list[tuple[str, str]] = []
+    pending_cache_invalidations: list[tuple[str, str, str]] = []
 
     with get_app_engine().begin() as conn:
         conn.execute(text(f"SET LOCAL search_path TO {safe_schema}, public"))
@@ -230,10 +260,14 @@ def company_session(company_ctx: CompanyContext) -> Iterator[Connection]:
 
         translated_conn = conn.execution_options(schema_translate_map={"tenant": safe_schema})
         translated_conn.info["pending_outbox_dispatches"] = pending_dispatches
+        translated_conn.info["pending_cache_invalidations"] = pending_cache_invalidations
         try:
             yield translated_conn
         finally:
             translated_conn.info.pop("pending_outbox_dispatches", None)
+            translated_conn.info.pop("pending_cache_invalidations", None)
+
+    _flush_pending_cache_invalidations(pending_cache_invalidations)
 
     if pending_dispatches:
         from app.shared_kernel.infrastructure.realtime.dynamic_outbox_queue import (

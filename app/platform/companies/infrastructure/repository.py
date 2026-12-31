@@ -31,6 +31,11 @@ from app.shared_kernel.domain.rules import (
     days_remaining_until,
 )
 from app.shared_kernel.domain.value_objects import CompanyContext, schema_name_for_company
+from app.shared_kernel.infrastructure.cache.cache_service import (
+    cache_service,
+    invalidate_after_commit,
+)
+from app.shared_kernel.infrastructure.config import get_settings
 from app.shared_kernel.infrastructure.db.alembic_runner import (
     upgrade_company_core,
     upgrade_company_module,
@@ -101,10 +106,62 @@ def _serialize_company_brief(company: CompanyModel) -> dict[str, Any]:
     }
 
 
+def _serialize_company_context(ctx: CompanyContext) -> dict[str, Any]:
+    return {
+        "company_id": str(ctx.company_id),
+        "slug": ctx.slug,
+        "name": ctx.name,
+        "industry": ctx.industry,
+        "schema_name": ctx.schema_name,
+        "plan_code": ctx.plan_code,
+        "max_branches": ctx.max_branches,
+        "enabled_modules": sorted(m.value for m in ctx.enabled_modules),
+        "owner_email": ctx.owner_email,
+    }
+
+
+def _deserialize_company_context(data: Any) -> CompanyContext | None:
+    if not isinstance(data, dict):
+        return None
+    try:
+        return CompanyContext(
+            company_id=UUID(str(data["company_id"])),
+            slug=str(data["slug"]),
+            name=str(data["name"]),
+            industry=str(data["industry"]),
+            schema_name=str(data["schema_name"]),
+            plan_code=str(data["plan_code"]),
+            max_branches=int(data["max_branches"]),
+            enabled_modules=frozenset(
+                ModuleKey(str(m)) for m in (data.get("enabled_modules") or [])
+            ),
+            owner_email=str(data["owner_email"]),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _invalidate_company_caches(
+    slug: str | None,
+    company_id: UUID | None = None,
+    *,
+    invalidate_principals: bool = False,
+    conn: Connection | None = None,
+) -> None:
+    if slug:
+        invalidate_after_commit(conn, delete=("company_ctx", slug.strip().lower()))
+    if company_id is not None:
+        invalidate_after_commit(conn, delete_pattern=("public_portal", f"{company_id}:*"))
+    if invalidate_principals:
+        invalidate_after_commit(conn, delete_pattern=("principal", "*"))
+
+
 class SqlAlchemyCompanyRepository:
     def get_active_company_by_slug(
         self, slug: str, *, conn: Connection | None = None
     ) -> CompanyContext:
+        cache_key = slug.strip().lower()
+
         def _query(active_conn: Connection) -> CompanyContext:
             row = (
                 orm_session(active_conn)
@@ -139,8 +196,18 @@ class SqlAlchemyCompanyRepository:
 
         if conn is not None:
             return _query(conn)
+        cached = _deserialize_company_context(cache_service.get_json("company_ctx", cache_key))
+        if cached is not None:
+            return cached
         with control_read_session() as session_conn:
-            return _query(session_conn)
+            ctx = _query(session_conn)
+        cache_service.set_json(
+            "company_ctx",
+            cache_key,
+            _serialize_company_context(ctx),
+            ttl_seconds=get_settings().cache_ttl_company_seconds,
+        )
+        return ctx
 
     def get_company_by_id(
         self,
@@ -354,6 +421,7 @@ class SqlAlchemyCompanyRepository:
                     )
                 )
 
+        _invalidate_company_caches(clean_slug, company_id)
         return CompanyContext(
             company_id=company_id,
             slug=clean_slug,
@@ -372,8 +440,11 @@ class SqlAlchemyCompanyRepository:
             raise ValidationError(f"Unknown subscription plan '{plan_code}'")
         discount_pct = int(plan["module_discount_pct"])
 
+        company_slug: str | None = None
         with control_session() as conn:
             db = orm_session(conn)
+            raw_slug = db.scalar(select(CompanyModel.slug).where(CompanyModel.id == company_id))
+            company_slug = str(raw_slug) if raw_slug is not None else None
             db.execute(
                 update(CompanySubscriptionModel)
                 .where(CompanySubscriptionModel.company_id == company_id)
@@ -410,6 +481,7 @@ class SqlAlchemyCompanyRepository:
                         version_lock=CompanyModuleSubscriptionModel.version_lock + 1,
                     )
                 )
+        _invalidate_company_caches(company_slug, company_id)
         return plan
 
     def recalculate_module_prices_for_plan(
@@ -773,6 +845,8 @@ class SqlAlchemyCompanyRepository:
             )
             enabled_modules = _sync_enabled_modules(conn, ctx.company_id)
 
+        _invalidate_company_caches(ctx.slug, ctx.company_id)
+
         if module_key == ModuleKey.ACCOUNTING:
             updated_ctx = replace(
                 ctx, enabled_modules=frozenset(ModuleKey(m) for m in enabled_modules)
@@ -856,6 +930,8 @@ class SqlAlchemyCompanyRepository:
             )
             enabled_modules = _sync_enabled_modules(conn, ctx.company_id)
 
+        _invalidate_company_caches(ctx.slug, ctx.company_id)
+
         return {
             "module_code": clean_code,
             "name": catalog_item["name"],
@@ -932,6 +1008,8 @@ class SqlAlchemyCompanyRepository:
             )
             enabled_modules = _sync_enabled_modules(conn, ctx.company_id)
 
+        _invalidate_company_caches(ctx.slug, ctx.company_id)
+
         return {
             "module_code": clean_code,
             "name": catalog_item["name"],
@@ -972,6 +1050,7 @@ class SqlAlchemyCompanyRepository:
                     updated_at=func.now(),
                 )
             )
+        _invalidate_company_caches(ctx.slug, ctx.company_id)
         return {
             "plan_code": ctx.plan_code,
             "status": "pending_deletion",
@@ -1005,6 +1084,7 @@ class SqlAlchemyCompanyRepository:
                     updated_at=func.now(),
                 )
             )
+        _invalidate_company_caches(ctx.slug, ctx.company_id)
         return {
             "plan_code": ctx.plan_code,
             "status": "active",
@@ -1045,7 +1125,7 @@ class SqlAlchemyCompanyRepository:
                         f"current v{int(cur_ver)} — reload and retry"
                     )
                 raise NotFoundError(f"Company '{company_id}' not found")
-            return {
+            result = {
                 "id": str(updated.id),
                 "slug": str(updated.slug),
                 "name": str(updated.name),
@@ -1055,6 +1135,12 @@ class SqlAlchemyCompanyRepository:
                 "status": str(updated.status),
                 "version_lock": int(updated.version_lock),
             }
+        _invalidate_company_caches(
+            str(result["slug"]),
+            company_id,
+            invalidate_principals=True,
+        )
+        return result
 
     # ── Gateway helpers for billing, anniversary & retention workers ──────
 
@@ -1306,8 +1392,10 @@ class SqlAlchemyCompanyRepository:
         *,
         conn: Connection | None = None,
     ) -> list[str]:
-        def _mark(active_conn: Connection) -> list[str]:
-            orm_session(active_conn).execute(
+        def _mark(active_conn: Connection) -> tuple[list[str], str | None]:
+            db = orm_session(active_conn)
+            raw_slug = db.scalar(select(CompanyModel.slug).where(CompanyModel.id == company_id))
+            db.execute(
                 update(CompanyModuleSubscriptionModel)
                 .where(CompanyModuleSubscriptionModel.id == module_sub_id)
                 .values(
@@ -1315,12 +1403,19 @@ class SqlAlchemyCompanyRepository:
                     version_lock=CompanyModuleSubscriptionModel.version_lock + 1,
                 )
             )
-            return _sync_enabled_modules(active_conn, company_id)
+            return (
+                _sync_enabled_modules(active_conn, company_id),
+                str(raw_slug) if raw_slug is not None else None,
+            )
 
         if conn is not None:
-            return _mark(conn)
+            enabled, slug = _mark(conn)
+            _invalidate_company_caches(slug, company_id, conn=conn)
+            return enabled
         with control_session() as session_conn:
-            return _mark(session_conn)
+            enabled, slug = _mark(session_conn)
+        _invalidate_company_caches(slug, company_id)
+        return enabled
 
     def list_pending_company_warnings(
         self,
@@ -1456,8 +1551,9 @@ class SqlAlchemyCompanyRepository:
         *,
         conn: Connection | None = None,
     ) -> None:
-        def _mark(active_conn: Connection) -> None:
+        def _mark(active_conn: Connection) -> str | None:
             db = orm_session(active_conn)
+            raw_slug = db.scalar(select(CompanyModel.slug).where(CompanyModel.id == company_id))
             db.execute(
                 update(CompanySubscriptionModel)
                 .where(CompanySubscriptionModel.id == sub_id)
@@ -1482,12 +1578,15 @@ class SqlAlchemyCompanyRepository:
                     version_lock=CompanyModel.version_lock + 1,
                 )
             )
+            return str(raw_slug) if raw_slug is not None else None
 
         if conn is not None:
-            _mark(conn)
+            slug = _mark(conn)
+            _invalidate_company_caches(slug, company_id, invalidate_principals=True, conn=conn)
             return
         with control_session() as session_conn:
-            _mark(session_conn)
+            slug = _mark(session_conn)
+        _invalidate_company_caches(slug, company_id, invalidate_principals=True)
 
     def count_subscriptions_by_plan(
         self,

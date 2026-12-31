@@ -8,6 +8,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from app.platform.plans.infrastructure.models import ModuleCatalogModel, PlanModel
 from app.shared_kernel.domain.constants import ModuleKey, PlanCode
 from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError, ValidationError
+from app.shared_kernel.infrastructure.cache.cache_service import cache_service
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.session import control_read_session, control_session
 
@@ -367,4 +368,7 @@ class SqlAlchemyPlanRepository:
                     conn=conn,
                 )
 
-            return _serialize_plan(updated)
+            result = _serialize_plan(updated)
+
+        cache_service.delete_pattern("company_ctx", "*")
+        return result

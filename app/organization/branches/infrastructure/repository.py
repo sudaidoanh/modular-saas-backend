@@ -16,6 +16,10 @@ from app.shared_kernel.domain.rules import (
     parse_translations_json,
 )
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.cache.cache_service import (
+    cache_service,
+    invalidate_after_commit,
+)
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.session import (
     company_read_only_session,
@@ -286,6 +290,7 @@ class SqlAlchemyBranchRepository:
                 )
         except IntegrityError as exc:
             raise ConflictError(f"Branch code '{data['code']}' already exists") from exc
+        cache_service.delete_pattern("public_portal", f"{ctx.company_id}:*")
         return {
             **data,
             "id": str(bid),
@@ -370,7 +375,9 @@ class SqlAlchemyBranchRepository:
                         f"current v{int(current_version)} — reload and retry"
                     )
                 raise NotFoundError(f"Branch '{branch_id}' not found")
-            return self._serialize_branch(updated)
+            result = self._serialize_branch(updated)
+        cache_service.delete_pattern("public_portal", f"{ctx.company_id}:*")
+        return result
 
     def archive_branch(self, ctx: CompanyContext, branch_id: UUID) -> dict[str, Any]:
         with company_session(ctx) as conn:
@@ -386,7 +393,9 @@ class SqlAlchemyBranchRepository:
                 )
                 .one()
             )
-            return self._serialize_branch(archived)
+            result = self._serialize_branch(archived)
+        cache_service.delete_pattern("public_portal", f"{ctx.company_id}:*")
+        return result
 
     def get_default_branch(
         self,
@@ -443,9 +452,13 @@ class SqlAlchemyBranchRepository:
             return ensured
 
         if conn is not None:
-            return _ensure(conn)
+            result = _ensure(conn)
+            invalidate_after_commit(conn, delete_pattern=("public_portal", f"{ctx.company_id}:*"))
+            return result
         with company_session(ctx) as session_conn:
-            return _ensure(session_conn)
+            result = _ensure(session_conn)
+        cache_service.delete_pattern("public_portal", f"{ctx.company_id}:*")
+        return result
 
     def get_default_branch_id(self, ctx: CompanyContext) -> UUID:
         default = self.get_default_branch(ctx)

@@ -43,6 +43,13 @@ class Settings(BaseSettings):
     app_read_database_url: str | None = None
     owner_read_database_url: str | None = None
     redis_url: str | None = None
+    redis_key_prefix: str = "msb"
+    redis_max_connections: int = 50
+    redis_socket_timeout_seconds: float = 1.0
+    cache_ttl_company_seconds: int = 60
+    cache_ttl_principal_seconds: int = 30
+    cache_ttl_workspace_seconds: int = 60
+    cache_ttl_portal_seconds: int = 30
 
     db_pool_size: int = 15
     db_max_overflow: int = 25

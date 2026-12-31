@@ -238,11 +238,13 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     wire_shared_kernel_gateways()
     bootstrap_and_seed()
     notification_hub.bind_loop(asyncio.get_running_loop())
+    notification_hub.start_pubsub()
     dynamic_outbox_queue.start()
     try:
         yield
     finally:
         dynamic_outbox_queue.stop()
+        notification_hub.stop_pubsub()
         notification_hub.bind_loop(None)
 
 

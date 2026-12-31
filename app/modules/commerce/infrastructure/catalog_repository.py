@@ -26,6 +26,10 @@ from app.shared_kernel.domain.rules import (
     parse_translations_json,
 )
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.cache.cache_service import (
+    cache_service,
+    invalidate_after_commit,
+)
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
 from app.shared_kernel.infrastructure.db.session import (
@@ -195,6 +199,7 @@ class SqlAlchemyCatalogRepository:
                 db.flush()
         except IntegrityError as exc:
             raise ConflictError(f"Category slug '{data['slug']}' already exists") from exc
+        cache_service.delete_pattern("public_portal", f"{ctx.company_id}:*")
         return {
             **data,
             "id": str(cid),
@@ -269,9 +274,11 @@ class SqlAlchemyCatalogRepository:
                             f"current v{int(cur_ver)} — reload and retry"
                         )
                     raise NotFoundError("Category not found")
-                return self._serialize_category(updated)
+                result = self._serialize_category(updated)
         except IntegrityError as exc:
             raise ConflictError(f"Category slug '{data.get('slug')}' already exists") from exc
+        cache_service.delete_pattern("public_portal", f"{ctx.company_id}:*")
+        return result
 
     def delete_category(self, ctx: CompanyContext, category_id: UUID) -> None:
         with company_session(ctx) as conn:
@@ -282,6 +289,7 @@ class SqlAlchemyCatalogRepository:
             )
             if deleted is None:
                 raise NotFoundError("Category not found")
+        cache_service.delete_pattern("public_portal", f"{ctx.company_id}:*")
 
     def _enrich_product_rows(
         self,
@@ -531,6 +539,7 @@ class SqlAlchemyCatalogRepository:
                         )
         except IntegrityError as exc:
             raise ConflictError(f"SKU '{data['sku']}' already exists") from exc
+        cache_service.delete_pattern("public_portal", f"{ctx.company_id}:*")
         return {
             **data,
             "id": str(pid),
@@ -652,9 +661,11 @@ class SqlAlchemyCatalogRepository:
                             .values(stock_qty=stock_map[product_id])
                         )
 
-                return self._fetch_product_by_id(ctx, conn, product_id)
+                result = self._fetch_product_by_id(ctx, conn, product_id)
         except IntegrityError as exc:
             raise ValidationError("Invalid branch_id or category_id reference") from exc
+        cache_service.delete_pattern("public_portal", f"{ctx.company_id}:*")
+        return result
 
     def delete_product(self, ctx: CompanyContext, product_id: UUID) -> None:
         with company_session(ctx) as conn:
@@ -663,6 +674,7 @@ class SqlAlchemyCatalogRepository:
             )
             if deleted is None:
                 raise NotFoundError("Product not found")
+        cache_service.delete_pattern("public_portal", f"{ctx.company_id}:*")
 
     def list_public_sitemap_products(
         self,
@@ -846,4 +858,6 @@ class SqlAlchemyCatalogRepository:
                     )
                 )
                 imported += 1
+        if imported > 0:
+            invalidate_after_commit(conn, delete_pattern=("public_portal", f"{ctx.company_id}:*"))
         return {"imported_rows": imported}

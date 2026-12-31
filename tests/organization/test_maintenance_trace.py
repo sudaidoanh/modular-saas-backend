@@ -13,6 +13,7 @@ from app.organization.maintenance.infrastructure.repository import (
     SqlAlchemyMaintenanceRepository,
 )
 from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
+from app.shared_kernel.infrastructure.cache.cache_service import cache_service
 from app.shared_kernel.infrastructure.db.session import (
     company_read_only_session,
     company_session,
@@ -452,6 +453,7 @@ def test_technician_strict_read_only_and_jit_trace_workflow(client: TestClient) 
                 ),
                 {"uid": tech_info["user_id"]},
             )
+        cache_service.delete("principal", str(tech_info["user_id"]))
         assert client.get("/api/auth/me", headers=tech_headers).status_code == 401
         assert (
             client.post(

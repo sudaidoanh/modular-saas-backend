@@ -8,6 +8,7 @@ from sqlalchemy import text
 
 from app.main import app
 from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
+from app.shared_kernel.infrastructure.cache.cache_service import cache_service
 from app.shared_kernel.infrastructure.db.session import company_session, control_session
 from app.shared_kernel.infrastructure.realtime.dynamic_outbox_queue import dynamic_outbox_queue
 from app.shared_kernel.presentation.dependencies import get_mail_adapter
@@ -15,11 +16,15 @@ from tests.conftest import login_as
 
 
 def _cleanup_user_by_email(email: str) -> None:
+    deleted_ids: list[str] = []
     with control_session() as conn:
-        conn.execute(
-            text("DELETE FROM public.users WHERE lower(email) = lower(:email)"),
+        rows = conn.execute(
+            text("DELETE FROM public.users WHERE lower(email) = lower(:email) RETURNING id"),
             {"email": email},
-        )
+        ).all()
+        deleted_ids = [str(r[0]) for r in rows]
+    for uid in deleted_ids:
+        cache_service.delete("principal", uid)
 
 
 def test_team_invite_list_password_change_update_guards_and_revoke(client: TestClient) -> None:

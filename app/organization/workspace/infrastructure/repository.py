@@ -22,6 +22,11 @@ from app.shared_kernel.domain.rules import (
     parse_translations_json,
 )
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.cache.cache_service import (
+    cache_service,
+    invalidate_after_commit,
+)
+from app.shared_kernel.infrastructure.config import get_settings
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.session import (
     company_read_only_session,
@@ -84,8 +89,19 @@ class SqlAlchemyWorkspaceRepository:
 
         if conn is not None:
             return _query(conn)
+        cache_key = str(ctx.company_id)
+        cached = cache_service.get_json("workspace", cache_key)
+        if isinstance(cached, dict):
+            return cached
         with company_read_only_session(ctx) as session_conn:
-            return _query(session_conn)
+            result = _query(session_conn)
+        cache_service.set_json(
+            "workspace",
+            cache_key,
+            result,
+            ttl_seconds=get_settings().cache_ttl_workspace_seconds,
+        )
+        return result
 
     def get_ui_config(self, ctx: CompanyContext) -> dict[str, Any]:
         return self.get_config(ctx)
@@ -196,7 +212,10 @@ class SqlAlchemyWorkspaceRepository:
                 branch_id=None,
                 conn=conn,
             )
-            return self._serialize_config(ctx, updated)
+            result = self._serialize_config(ctx, updated)
+        cache_service.delete("workspace", str(ctx.company_id))
+        cache_service.delete_pattern("public_portal", f"{ctx.company_id}:*")
+        return result
 
     def update_logo_url(
         self,
@@ -230,7 +249,10 @@ class SqlAlchemyWorkspaceRepository:
                 branch_id=None,
                 conn=conn,
             )
-            return int(new_version)
+            version = int(new_version)
+        cache_service.delete("workspace", str(ctx.company_id))
+        cache_service.delete_pattern("public_portal", f"{ctx.company_id}:*")
+        return version
 
     def ensure_default_workspace_config(
         self,
@@ -430,6 +452,15 @@ class SqlAlchemyWorkspaceRepository:
             }
 
         if conn is not None:
-            return _ensure(conn)
+            result = _ensure(conn)
+            invalidate_after_commit(
+                conn,
+                delete=("workspace", str(ctx.company_id)),
+                delete_pattern=("public_portal", f"{ctx.company_id}:*"),
+            )
+            return result
         with company_session(ctx) as session_conn:
-            return _ensure(session_conn)
+            result = _ensure(session_conn)
+        cache_service.delete("workspace", str(ctx.company_id))
+        cache_service.delete_pattern("public_portal", f"{ctx.company_id}:*")
+        return result
