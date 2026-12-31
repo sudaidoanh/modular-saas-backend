@@ -460,50 +460,60 @@ class DynamicOutboxQueueManager:
             dead_lettered = 0
             with bind_request_context(request_id=job_request_id, company_slug=company_slug):
                 try:
-                    result = processor(company_slug, event_id)
-                    relayed = int(result.get("relayed_count", 0))
-                    failed = int(result.get("failed_count", 0))
-                    dead_lettered = int(result.get("dead_lettered_count", 0))
-                    if relayed > 0:
-                        notification_hub.publish_tenant(
+                    try:
+                        result = processor(company_slug, event_id)
+                        relayed = int(result.get("relayed_count", 0))
+                        failed = int(result.get("failed_count", 0))
+                        dead_lettered = int(result.get("dead_lettered_count", 0))
+                    except Exception:
+                        failed = 1
+                        logger.warning(
+                            "Outbox worker %s failed processing event for company=%s",
+                            partition.queue_id,
                             company_slug,
-                            "outbox.relayed",
-                            "Outbox Event Delivered",
-                            (
-                                f"Relayed {relayed} transactional outbox event(s) "
-                                f"via {partition.queue_id}."
-                            ),
-                            severity="success",
-                            metadata={
-                                "relayed_count": relayed,
-                                "queue_id": partition.queue_id,
-                                "event_id": event_id,
-                            },
+                            exc_info=True,
                         )
-                    if dead_lettered > 0:
-                        notification_hub.publish_tenant(
-                            company_slug,
-                            "outbox.dead_lettered",
-                            "Outbox Event Dead-Lettered",
-                            (
-                                f"{dead_lettered} outbox event(s) exhausted retry attempts and "
-                                "moved to dead-letter queue."
-                            ),
-                            severity="error",
-                            metadata={
-                                "dead_lettered_count": dead_lettered,
-                                "queue_id": partition.queue_id,
-                                "event_id": event_id,
-                            },
-                        )
-                except Exception:
-                    failed = 1
-                    logger.warning(
-                        "Outbox worker %s failed processing event for company=%s",
-                        partition.queue_id,
-                        company_slug,
-                        exc_info=True,
-                    )
+                    else:
+                        try:
+                            if relayed > 0:
+                                notification_hub.publish_tenant(
+                                    company_slug,
+                                    "outbox.relayed",
+                                    "Outbox Event Delivered",
+                                    (
+                                        f"Relayed {relayed} transactional outbox event(s) "
+                                        f"via {partition.queue_id}."
+                                    ),
+                                    severity="success",
+                                    metadata={
+                                        "relayed_count": relayed,
+                                        "queue_id": partition.queue_id,
+                                        "event_id": event_id,
+                                    },
+                                )
+                            if dead_lettered > 0:
+                                notification_hub.publish_tenant(
+                                    company_slug,
+                                    "outbox.dead_lettered",
+                                    "Outbox Event Dead-Lettered",
+                                    (
+                                        f"{dead_lettered} outbox event(s) exhausted retry attempts "
+                                        "and moved to dead-letter queue."
+                                    ),
+                                    severity="error",
+                                    metadata={
+                                        "dead_lettered_count": dead_lettered,
+                                        "queue_id": partition.queue_id,
+                                        "event_id": event_id,
+                                    },
+                                )
+                        except Exception:
+                            logger.warning(
+                                "Outbox worker %s notification publish failed for company=%s",
+                                partition.queue_id,
+                                company_slug,
+                                exc_info=True,
+                            )
                 finally:
                     finished = time.monotonic()
                     latency_ms = max(0.0, (finished - enqueued_monotonic) * 1000.0)

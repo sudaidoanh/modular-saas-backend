@@ -5,6 +5,7 @@ import logging
 from typing import Any
 from uuid import UUID, uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
@@ -20,6 +21,7 @@ from app.shared_kernel.infrastructure.db.alembic_runner import (
     upgrade_company_module,
 )
 from app.shared_kernel.infrastructure.db.session import (
+    admin_transaction,
     company_session,
     owner_transaction,
 )
@@ -28,6 +30,7 @@ from app.shared_kernel.infrastructure.observability.logging_config import (
     StructuredTextFormatter,
     configure_logging,
 )
+from app.shared_kernel.infrastructure.observability.middleware import _infer_company_slug
 from app.shared_kernel.infrastructure.observability.request_context import (
     REQUEST_ID_HEADER,
     bind_request_context,
@@ -35,9 +38,12 @@ from app.shared_kernel.infrastructure.observability.request_context import (
     get_company_slug,
     get_request_id,
     sanitize_or_generate_request_id,
+    set_actor_email,
+    set_company_slug,
 )
 from app.shared_kernel.infrastructure.realtime.dynamic_outbox_queue import (
     DynamicOutboxQueueManager,
+    dynamic_outbox_queue,
 )
 from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
 from tests.conftest import login_as
@@ -72,6 +78,30 @@ def test_request_id_context_and_sanitization() -> None:
     assert get_request_id() is None
     assert get_company_slug() is None
     assert get_actor_email() is None
+
+    # Inner ContextVar mutations MUST be reset when bind_request_context exits
+    with bind_request_context(request_id="req-ctx-02"):
+        set_company_slug("volt-labs")
+        set_actor_email("owner@volt.dev")
+        assert get_company_slug() == "volt-labs"
+        assert get_actor_email() == "owner@volt.dev"
+    assert get_request_id() is None
+    assert get_company_slug() is None
+    assert get_actor_email() is None
+
+    # _infer_company_slug validates strictly against safe slug regex
+    assert (
+        _infer_company_slug({"type": "http", "headers": [(b"x-company-slug", b"kuro-group")]})
+        == "kuro-group"
+    )
+    assert (
+        _infer_company_slug({"type": "http", "headers": [(b"x-company-slug", b"evil\r\nFAKE LOG")]})
+        is None
+    )
+    assert (
+        _infer_company_slug({"type": "websocket", "path": "/api/ws/tenant/bad$slug", "headers": []})
+        is None
+    )
 
 
 def test_structured_formatters_and_idempotent_logging_config() -> None:
@@ -109,6 +139,25 @@ def test_structured_formatters_and_idempotent_logging_config() -> None:
         assert "[req=fmt-trace-99]" in rendered_text
         assert "[tenant=kuro-group]" in rendered_text
         assert "hello world" in rendered_text
+
+    # Text formatter neutralizes CRLF & control-char log injection
+    injected_rec = logging.LogRecord(
+        name="app.test.inject",
+        level=logging.WARNING,
+        pathname=__file__,
+        lineno=20,
+        msg="user input\r\n2026-01-01 INFO forged",
+        args=(),
+        exc_info=None,
+    )
+    injected_rec.company_slug = "evil\ntenant"
+    injected_rec.method = "GET\r"
+    injected_rec.path = "/api/test\nforged\x00path"
+    rendered_injected = text_fmt.format(injected_rec)
+    assert "\n" not in rendered_injected
+    assert "\r" not in rendered_injected
+    assert "\\r\\n" in rendered_injected
+    assert "\\x00" in rendered_injected
 
     root_logger = logging.getLogger()
     configure_logging("INFO", "json")
@@ -187,7 +236,7 @@ def test_error_responses_include_request_id_header_and_json_body(client: TestCli
     assert r422.json()["request_id"] == req_422
     assert isinstance(r422.json()["detail"], list)
 
-    # 500 unhandled exception on isolated app instance
+    # 500 unhandled exception on isolated app (cross-origin checks CORS + security + trace)
     isolated_app = create_app()
 
     @isolated_app.get("/api/_test/boom")
@@ -196,9 +245,18 @@ def test_error_responses_include_request_id_header_and_json_body(client: TestCli
 
     req_500 = f"err-500-{uuid4().hex[:8]}"
     with TestClient(isolated_app, raise_server_exceptions=False) as isolated_client:
-        r500 = isolated_client.get("/api/_test/boom", headers={REQUEST_ID_HEADER: req_500})
+        r500 = isolated_client.get(
+            "/api/_test/boom",
+            headers={
+                "Origin": "http://kuro-group.localhost:3000",
+                REQUEST_ID_HEADER: req_500,
+            },
+        )
     assert r500.status_code == 500
     assert r500.headers.get(REQUEST_ID_HEADER) == req_500
+    assert r500.headers.get("access-control-allow-origin") == "http://kuro-group.localhost:3000"
+    assert "x-request-id" in r500.headers.get("access-control-expose-headers", "").lower()
+    assert r500.headers.get("x-content-type-options") == "nosniff"
     assert r500.json() == {"detail": "Internal server error", "request_id": req_500}
     assert "boom-secret-internal" not in r500.text
 
@@ -413,66 +471,75 @@ def test_outbox_relay_and_ws_hub_propagate_originating_request_id(
             observed_in_mail.append(get_request_id())
             return {"delivered": True, "to": to_email, "subject": subject}
 
-    # Enqueue outbox event under origin_req_id (using repo directly with auto-dispatch paused)
-    with bind_request_context(request_id=origin_req_id, company_slug="kuro-group"):
-        ev = audit_public.enqueue_outbox_event(
-            kuro_ctx,
-            aggregate_type="order",
-            aggregate_id=str(uuid4()),
-            event_type="email.trace_relay_test",
-            payload={
-                "to_email": "buyer@example.test",
-                "subject": "Trace test",
-                "body_text": "Body",
-            },
-        )
-
+    # Enqueue outbox event under origin_req_id with global auto-dispatch paused to prevent race
+    dynamic_outbox_queue.pause_auto_dispatch()
     try:
-        # Relay from a DIFFERENT ambient context (None) — must re-bind originating event.request_id!
-        assert get_request_id() is None
-        res = audit_public.relay_outbox_events(
-            kuro_ctx,
-            max_batch=1,
-            retry_backoff_seconds=0,
-            target_event_id=str(ev["id"]),
-            mail=_CapturingMail(),
-        )
-        assert res["relayed_count"] == 1
-        assert observed_in_mail == [origin_req_id]
-
-        # Test DynamicOutboxQueueManager + notification_hub propagation
-        queue_req_id = f"queue-trace-{uuid4().hex[:10]}"
-        observed_in_worker: list[str | None] = []
-
-        def _fake_processor(company_slug: str, event_id: str | None) -> dict[str, int]:
-            observed_in_worker.append(get_request_id())
-            return {"relayed_count": 1, "failed_count": 0, "dead_lettered_count": 0}
-
-        mgr = DynamicOutboxQueueManager(
-            min_queues=1,
-            max_queues=2,
-            auto_dispatch_enabled=True,
-            processor=_fake_processor,
-        )
-        mgr.start()
-        try:
-            with bind_request_context(request_id=queue_req_id, company_slug="kuro-group"):
-                mgr.enqueue("kuro-group", str(ev["id"]))
-            assert mgr.wait_until_idle(timeout=3.0)
-        finally:
-            mgr.stop()
-
-        assert observed_in_worker == [queue_req_id]
-        recent_notifs = notification_hub.list_notifications("tenant:kuro-group", limit=10)
-        matched = [n for n in recent_notifs if n.get("request_id") == queue_req_id]
-        assert matched, f"Expected notification with request_id={queue_req_id}, got {recent_notifs}"
-        assert matched[0]["metadata"].get("request_id") == queue_req_id
-    finally:
-        with company_session(kuro_ctx) as conn:
-            conn.execute(
-                text("DELETE FROM outbox_events WHERE id = :eid"),
-                {"eid": UUID(str(ev["id"]))},
+        with bind_request_context(request_id=origin_req_id, company_slug="kuro-group"):
+            ev = audit_public.enqueue_outbox_event(
+                kuro_ctx,
+                aggregate_type="order",
+                aggregate_id=str(uuid4()),
+                event_type="email.trace_relay_test",
+                payload={
+                    "to_email": "buyer@example.test",
+                    "subject": "Trace test",
+                    "body_text": "Body",
+                },
             )
+
+        try:
+            # Relay from ambient None context — must re-bind originating event.request_id!
+            assert get_request_id() is None
+            res = audit_public.relay_outbox_events(
+                kuro_ctx,
+                max_batch=1,
+                retry_backoff_seconds=0,
+                target_event_id=str(ev["id"]),
+                mail=_CapturingMail(),
+            )
+            assert res["relayed_count"] == 1
+            assert observed_in_mail == [origin_req_id]
+
+            # Test DynamicOutboxQueueManager + notification_hub propagation
+            queue_req_id = f"queue-trace-{uuid4().hex[:10]}"
+            observed_in_worker: list[str | None] = []
+
+            def _fake_processor(company_slug: str, event_id: str | None) -> dict[str, int]:
+                observed_in_worker.append(get_request_id())
+                return {"relayed_count": 1, "failed_count": 0, "dead_lettered_count": 0}
+
+            mgr = DynamicOutboxQueueManager(
+                min_queues=1,
+                max_queues=2,
+                auto_dispatch_enabled=True,
+                processor=_fake_processor,
+            )
+            mgr.start()
+            try:
+                with bind_request_context(request_id=queue_req_id, company_slug="kuro-group"):
+                    mgr.enqueue("kuro-group", str(ev["id"]))
+                assert mgr.wait_until_idle(timeout=3.0)
+                metrics = mgr.get_metrics()
+                assert metrics["total_relayed"] == 1
+                assert metrics["total_failed"] == 0
+            finally:
+                mgr.stop()
+
+            assert observed_in_worker == [queue_req_id]
+            recent_notifs = notification_hub.list_notifications("tenant:kuro-group", limit=10)
+            matched = [n for n in recent_notifs if n.get("request_id") == queue_req_id]
+            assert matched, (
+                f"Expected notification with request_id={queue_req_id}, got {recent_notifs}"
+            )
+            assert matched[0]["metadata"].get("request_id") == queue_req_id
+        finally:
+            with company_session(kuro_ctx) as conn:
+                conn.execute(
+                    text("DELETE FROM outbox_events WHERE id = :eid"),
+                    {"eid": UUID(str(ev["id"]))},
+                )
+    finally:
+        dynamic_outbox_queue.resume_auto_dispatch()
 
 
 def test_alembic_0002_request_id_migrations_upgrade_and_downgrade(client: TestClient) -> None:
@@ -481,6 +548,30 @@ def test_alembic_0002_request_id_migrations_upgrade_and_downgrade(client: TestCl
     assert heads["control"] == "ctrl_0002"
     assert heads["company"] == "comp_0002"
     assert heads["module_async_jobs"] == "mod_async_jobs_0002"
+
+    # Verify ctrl_0002 columns and indexes on public control-plane tables
+    with admin_transaction() as conn:
+        for tbl, idx in (
+            ("payment_webhook_events", "idx_payment_webhook_events_request_id"),
+            ("platform_idempotency_keys", "idx_platform_idempotency_keys_request_id"),
+        ):
+            col = conn.execute(
+                text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = 'public' AND table_name = :t "
+                    "AND column_name = 'request_id'"
+                ),
+                {"t": tbl},
+            ).scalar_one_or_none()
+            assert col == "request_id", f"Missing request_id on public.{tbl}"
+            idx_row = conn.execute(
+                text(
+                    "SELECT indexname FROM pg_indexes "
+                    "WHERE schemaname = 'public' AND tablename = :t AND indexname = :idx"
+                ),
+                {"t": tbl, "idx": idx},
+            ).scalar_one_or_none()
+            assert idx_row == idx, f"Missing index {idx} on public.{tbl}"
 
     disposable = "company_reqid_mig_test"
     with owner_transaction() as conn:
@@ -531,3 +622,48 @@ def test_alembic_0002_request_id_migrations_upgrade_and_downgrade(client: TestCl
     finally:
         with owner_transaction() as conn:
             conn.execute(text(f"DROP SCHEMA IF EXISTS {disposable} CASCADE"))
+
+
+def test_access_log_captures_actor_and_tenant_from_sync_dependencies_and_notif_isolation(
+    client: TestClient,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner_token = login_as(client, "owner@kuro.dev")
+    trace_id = f"sync-dep-{uuid4().hex[:10]}"
+    with caplog.at_level(logging.INFO, logger="app.http.access"):
+        resp = client.get(
+            "/api/admin/dashboard",
+            headers={
+                "Authorization": f"Bearer {owner_token}",
+                "Origin": "http://kuro-group.localhost:3000",
+                REQUEST_ID_HEADER: trace_id,
+            },
+        )
+    assert resp.status_code == 200, resp.text
+    access_records = [r for r in caplog.records if getattr(r, "request_id", None) == trace_id]
+    assert access_records
+    rec = access_records[-1]
+    assert getattr(rec, "company_slug", None) == "kuro-group"
+    assert getattr(rec, "actor_email", None) == "owner@kuro.dev"
+
+    # Notification failure in outbox worker must NOT increment total_failed
+    def _boom_publish(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("ws hub unavailable")
+
+    monkeypatch.setattr(notification_hub, "publish_tenant", _boom_publish)
+    mgr = DynamicOutboxQueueManager(
+        min_queues=1,
+        max_queues=1,
+        auto_dispatch_enabled=True,
+        processor=lambda _s, _e: {"relayed_count": 1, "failed_count": 0, "dead_lettered_count": 0},
+    )
+    mgr.start()
+    try:
+        mgr.enqueue("kuro-group", str(uuid4()))
+        assert mgr.wait_until_idle(timeout=3.0)
+        metrics = mgr.get_metrics()
+        assert metrics["total_relayed"] == 1
+        assert metrics["total_failed"] == 0
+    finally:
+        mgr.stop()

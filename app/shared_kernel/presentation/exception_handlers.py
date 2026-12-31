@@ -23,6 +23,7 @@ from app.shared_kernel.domain.exceptions import (
 )
 from app.shared_kernel.infrastructure.observability.request_context import (
     REQUEST_ID_HEADER,
+    get_company_slug,
     get_request_id,
 )
 
@@ -76,10 +77,12 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(Exception)
     async def _unhandled_exception_handler(request: Request, _exc: Exception) -> JSONResponse:
         req_id, headers = _headers_with_request_id(request)
+        company_slug = get_company_slug() or getattr(request.state, "company_slug", None)
         logger.exception(
             "unhandled_exception",
             extra={
                 "request_id": req_id,
+                "company_slug": company_slug,
                 "method": request.method,
                 "path": request.url.path,
             },

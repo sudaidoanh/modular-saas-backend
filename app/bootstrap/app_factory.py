@@ -43,7 +43,10 @@ from app.shared_kernel.domain.gateway_registry import (
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.config import get_settings, validate_production_security
 from app.shared_kernel.infrastructure.observability.logging_config import configure_logging
-from app.shared_kernel.infrastructure.observability.middleware import RequestIdMiddleware
+from app.shared_kernel.infrastructure.observability.middleware import (
+    RequestIdMiddleware,
+    UnhandledExceptionMiddleware,
+)
 from app.shared_kernel.infrastructure.observability.request_context import get_request_id
 from app.shared_kernel.infrastructure.realtime.dynamic_outbox_queue import dynamic_outbox_queue
 from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
@@ -268,6 +271,7 @@ def create_app() -> FastAPI:
     register_exception_handlers(app)
 
     app.add_middleware(MaxBodySizeMiddleware)
+    app.add_middleware(UnhandledExceptionMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origin_regex=r"^http://([a-z0-9-]+\.)?localhost(:\d+)?$",

@@ -66,18 +66,20 @@ def bind_request_context(
         )
 
     req_token = _request_id_var.set(effective_request_id)
-    slug_token: Token[str | None] | None = None
-    actor_token: Token[str | None] | None = None
-    if company_slug is not None:
-        slug_token = set_company_slug(company_slug)
-    if actor_email is not None:
-        actor_token = set_actor_email(actor_email)
+    slug_token = (
+        set_company_slug(company_slug)
+        if company_slug is not None
+        else _company_slug_var.set(_company_slug_var.get())
+    )
+    actor_token = (
+        set_actor_email(actor_email)
+        if actor_email is not None
+        else _actor_email_var.set(_actor_email_var.get())
+    )
 
     try:
         yield effective_request_id
     finally:
-        if actor_token is not None:
-            _actor_email_var.reset(actor_token)
-        if slug_token is not None:
-            _company_slug_var.reset(slug_token)
+        _actor_email_var.reset(actor_token)
+        _company_slug_var.reset(slug_token)
         _request_id_var.reset(req_token)

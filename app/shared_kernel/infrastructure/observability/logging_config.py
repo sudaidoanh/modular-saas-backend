@@ -52,25 +52,33 @@ class StructuredJsonFormatter(logging.Formatter):
         return json.dumps(payload, separators=(",", ":"), default=str)
 
 
+def _sanitize_text_field(value: Any) -> str:
+    raw = str(value).replace("\r", "\\r").replace("\n", "\\n")
+    return "".join(ch if ord(ch) >= 0x20 and ord(ch) != 0x7F else f"\\x{ord(ch):02x}" for ch in raw)
+
+
 class StructuredTextFormatter(logging.Formatter):
     """Human-readable single-line structured log formatter including request_id and tenant."""
 
     def format(self, record: logging.LogRecord) -> str:
         ts = datetime.fromtimestamp(record.created, tz=UTC).isoformat()
-        req_id = getattr(record, "request_id", None) or get_request_id() or "-"
-        company_slug = getattr(record, "company_slug", None) or get_company_slug()
-        tenant_part = f" [tenant={company_slug}]" if company_slug else ""
+        req_id = _sanitize_text_field(
+            getattr(record, "request_id", None) or get_request_id() or "-"
+        )
+        raw_slug = getattr(record, "company_slug", None) or get_company_slug()
+        tenant_part = f" [tenant={_sanitize_text_field(raw_slug)}]" if raw_slug else ""
 
         extras: list[str] = []
         for field_name in _OPTIONAL_HTTP_FIELDS:
             val = getattr(record, field_name, None)
             if val is not None:
-                extras.append(f"{field_name}={val}")
+                extras.append(f"{field_name}={_sanitize_text_field(val)}")
         extra_suffix = f" ({' '.join(extras)})" if extras else ""
 
+        safe_msg = _sanitize_text_field(record.getMessage())
         line = (
             f"{ts} {record.levelname} {record.name} "
-            f"[req={req_id}]{tenant_part} {record.getMessage()}{extra_suffix}"
+            f"[req={req_id}]{tenant_part} {safe_msg}{extra_suffix}"
         )
         if record.exc_info:
             line = f"{line}\n{self.formatException(record.exc_info)}"

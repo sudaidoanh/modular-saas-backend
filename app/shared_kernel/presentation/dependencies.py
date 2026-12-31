@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import cast
 from urllib.parse import urlparse
 
 from fastapi import Depends, Header, HTTPException, Query, Request
@@ -64,7 +65,7 @@ def resolve_company_slug(
     )
 
 
-def _load_company_context(slug: str) -> CompanyContext:
+def _load_company_context(slug: str, request: Request | None = None) -> CompanyContext:
     try:
         ctx = get_company_context_resolver().get_company_by_slug(slug)
     except NotFoundError as exc:
@@ -72,11 +73,16 @@ def _load_company_context(slug: str) -> CompanyContext:
     if ctx is None:
         raise HTTPException(status_code=404, detail=f"Company '{slug}' not found")
     set_company_slug(ctx.slug)
+    if request is not None:
+        request.state.company_slug = ctx.slug
     return ctx
 
 
-def get_company_context(slug: str = Depends(resolve_company_slug)) -> CompanyContext:
-    return _load_company_context(slug)
+def get_company_context(
+    slug: str = Depends(resolve_company_slug),
+    request: Request = cast(Request, None),
+) -> CompanyContext:
+    return _load_company_context(slug, request)
 
 
 def resolve_company_slug_with_query(
@@ -91,11 +97,15 @@ def resolve_company_slug_with_query(
 
 def get_company_context_with_query(
     slug: str = Depends(resolve_company_slug_with_query),
+    request: Request = cast(Request, None),
 ) -> CompanyContext:
-    return _load_company_context(slug)
+    return _load_company_context(slug, request)
 
 
-def get_current_principal(authorization: str | None = Header(default=None)) -> AuthPrincipal:
+def get_current_principal(
+    authorization: str | None = Header(default=None),
+    request: Request = cast(Request, None),
+) -> AuthPrincipal:
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="Missing Bearer authentication token")
     token = authorization.split(" ", 1)[1].strip()
@@ -110,6 +120,8 @@ def get_current_principal(authorization: str | None = Header(default=None)) -> A
     if decoded.realm != principal.realm:
         raise HTTPException(status_code=401, detail="Token realm no longer matches account")
     set_actor_email(principal.email)
+    if request is not None:
+        request.state.actor_email = principal.email
     return principal
 
 
@@ -117,13 +129,11 @@ def require_platform_admin(
     principal: AuthPrincipal = Depends(get_current_principal),
 ) -> AuthPrincipal:
     if not (principal.is_platform_admin and principal.realm == AuthRealm.PLATFORM):
-        raise HTTPException(
-            status_code=403,
-            detail=(
-                "Platform Super-Admin permission required "
-                "(tenant accounts are isolated from platform console)"
-            ),
+        msg = (
+            "Platform Super-Admin permission required "
+            "(tenant accounts are isolated from platform console)"
         )
+        raise HTTPException(status_code=403, detail=msg)
     return principal
 
 
@@ -133,30 +143,21 @@ def require_company_permission(permission: Permission) -> Callable[..., AuthPrin
         principal: AuthPrincipal = Depends(get_current_principal),
     ) -> AuthPrincipal:
         if principal.is_platform_admin or principal.realm != AuthRealm.TENANT:
-            raise HTTPException(
-                status_code=403,
-                detail=(
-                    "Platform accounts are isolated from tenant workspaces "
-                    "and cannot access tenant data"
-                ),
+            msg = (
+                "Platform accounts are isolated from tenant workspaces "
+                "and cannot access tenant data"
             )
+            raise HTTPException(status_code=403, detail=msg)
         if not principal.memberships:
-            raise HTTPException(
-                status_code=403,
-                detail=(
-                    "Forbidden: no active company membership "
-                    "(account may have expired or been revoked)"
-                ),
+            msg = (
+                "Forbidden: no active company membership (account may have expired or been revoked)"
             )
+            raise HTTPException(status_code=403, detail=msg)
         if not principal.can(ctx.slug, permission):
             role = principal.role_for_company(ctx.slug)
-            raise HTTPException(
-                status_code=403,
-                detail=(
-                    f"Forbidden: role '{role.value if role else 'none'}' lacks "
-                    f"'{permission.value}' on company '{ctx.slug}'"
-                ),
-            )
+            role_val = role.value if role else "none"
+            msg = f"Forbidden: role '{role_val}' lacks '{permission.value}' on company '{ctx.slug}'"
+            raise HTTPException(status_code=403, detail=msg)
         return principal
 
     return _checker
@@ -167,41 +168,32 @@ def require_module_enabled(module: ModuleKey) -> Callable[..., CompanyContext]:
 
     def _checker(ctx: CompanyContext = Depends(get_company_context)) -> CompanyContext:
         if not ctx.has_module(module):
-            raise HTTPException(
-                status_code=402,
-                detail=(
-                    f"Module '{module.value}' is not enabled on plan '{ctx.plan_code}'. "
-                    "Upgrade your company subscription to unlock this module."
-                ),
+            msg = (
+                f"Module '{module.value}' is not enabled on plan '{ctx.plan_code}'. "
+                "Upgrade your company subscription to unlock this module."
             )
+            raise HTTPException(status_code=402, detail=msg)
         return ctx
 
     return _checker
 
 
 def enforce_branch_scope(
-    principal: AuthPrincipal,
-    company_slug: str,
-    target_branch_id: str | None,
+    principal: AuthPrincipal, company_slug: str, target_branch_id: str | None
 ) -> str | None:
     if principal.is_platform_admin:
-        raise HTTPException(
-            status_code=403,
-            detail="Platform accounts are isolated from tenant workspaces",
-        )
+        raise HTTPException(403, detail="Platform accounts are isolated from tenant workspaces")
     scope = principal.branch_scope_for(company_slug)
     if scope is None:
         return target_branch_id
     if target_branch_id is None:
         return scope
     if str(target_branch_id) != str(scope):
-        raise HTTPException(
-            status_code=403,
-            detail=(
-                f"Forbidden: user is scoped to branch '{scope}' and "
-                f"cannot access branch '{target_branch_id}'"
-            ),
+        msg = (
+            f"Forbidden: user is scoped to branch '{scope}' "
+            f"and cannot access branch '{target_branch_id}'"
         )
+        raise HTTPException(status_code=403, detail=msg)
     return scope
 
 
