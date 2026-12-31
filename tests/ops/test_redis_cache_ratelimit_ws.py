@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 from datetime import UTC, datetime, timedelta
@@ -16,12 +17,17 @@ from app.organization.workspace.application.service import WorkspaceApplicationS
 from app.organization.workspace.infrastructure.repository import SqlAlchemyWorkspaceRepository
 from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
 from app.shared_kernel.domain.exceptions import NotFoundError
-from app.shared_kernel.infrastructure.cache.cache_service import CacheService, cache_service
+from app.shared_kernel.infrastructure.cache.cache_service import (
+    CacheService,
+    cache_service,
+    invalidate_after_commit,
+)
 from app.shared_kernel.infrastructure.cache.redis_client import (
     clear_redis_client,
     get_redis_client,
     ping_redis,
 )
+from app.shared_kernel.infrastructure.db.session import company_session, owner_transaction
 from app.shared_kernel.infrastructure.realtime.ws_hub import RealtimeNotificationHub
 from app.shared_kernel.infrastructure.security.rate_limiter import SlidingWindowRateLimiter
 
@@ -560,5 +566,150 @@ def test_health_ready_exposes_redis_and_db_pool_telemetry(
             assert r_info["rate_limiter_backend"] == "redis"
             assert r_info["cache"]["enabled"] is True
             assert r_info["cache"]["connected"] is True
+    finally:
+        clear_redis_client()
+
+
+@requires_redis
+def test_post_commit_cache_invalidation_discards_on_rollback_and_flushes_on_commit(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _ = client
+    company_repo = SqlAlchemyCompanyRepository()
+    ws_repo = SqlAlchemyWorkspaceRepository()
+    ctx = company_repo.get_active_company_by_slug("kuro-group")
+    ns = f"txtest_{uuid4().hex[:8]}"
+
+    try:
+        monkeypatch.setenv("REDIS_URL", LOCAL_REDIS_URL)
+        clear_redis_client()
+
+        # 1. Rolled-back owner_transaction() MUST NOT invalidate cached Redis keys
+        assert cache_service.set_json(ns, "owner_key", {"state": "cached"}, ttl_seconds=60) is True
+        with pytest.raises(RuntimeError, match="force owner rollback"), owner_transaction() as conn:
+            invalidate_after_commit(conn, delete=(ns, "owner_key"))
+            # Must remain cached BEFORE commit as well
+            assert cache_service.get_json(ns, "owner_key") == {"state": "cached"}
+            raise RuntimeError("force owner rollback")
+        assert cache_service.get_json(ns, "owner_key") == {"state": "cached"}
+
+        # 2. Committed owner_transaction() invalidates strictly AFTER commit
+        with owner_transaction() as conn:
+            invalidate_after_commit(conn, delete=(ns, "owner_key"))
+            assert cache_service.get_json(ns, "owner_key") == {"state": "cached"}
+        assert cache_service.get_json(ns, "owner_key") is None
+
+        # 3. Rolled-back company_session() with real repository call (conn=conn) preserves cache
+        cache_service.delete("workspace", str(ctx.company_id))
+        ws_before = ws_repo.get_config(ctx)
+        assert cache_service.get_json("workspace", str(ctx.company_id)) is not None
+
+        with (
+            pytest.raises(RuntimeError, match="force company rollback"),
+            company_session(ctx) as conn,
+        ):
+            ws_repo.ensure_default_workspace_config(
+                ctx,
+                brand_name=ws_before["brand_name"],
+                conn=conn,
+            )
+            assert cache_service.get_json("workspace", str(ctx.company_id)) is not None
+            raise RuntimeError("force company rollback")
+        assert cache_service.get_json("workspace", str(ctx.company_id)) is not None
+
+        # 4. Committed company_session() flushes queued invalidation after commit
+        with company_session(ctx) as conn:
+            ws_repo.ensure_default_workspace_config(
+                ctx,
+                brand_name=ws_before["brand_name"],
+                conn=conn,
+            )
+            assert cache_service.get_json("workspace", str(ctx.company_id)) is not None
+        assert cache_service.get_json("workspace", str(ctx.company_id)) is None
+    finally:
+        cache_service.delete_pattern(ns, "*")
+        clear_redis_client()
+
+
+@requires_redis
+def test_ws_hub_pubsub_survives_malformed_evict_payload_and_keeps_delivering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _run() -> None:
+        node_a = RealtimeNotificationHub()
+        node_b = RealtimeNotificationHub()
+        loop = asyncio.get_running_loop()
+        node_a.bind_loop(loop)
+        node_b.bind_loop(loop)
+
+        ws_b = _FakeWebSocket()
+        uid_b = f"user-b-{uuid4().hex[:6]}"
+        channel = f"tenant:malformed-{uuid4().hex[:8]}"
+
+        try:
+            node_a.start_pubsub()
+            node_b.start_pubsub()
+            await node_b.register(channel, ws_b, user_id=uid_b, role="seller")
+
+            redis_client = get_redis_client()
+            assert redis_client is not None
+            pubsub_ch = node_b._pubsub_channel()
+
+            # Inject malformed payloads directly onto the Redis Pub/Sub broadcast channel
+            redis_client.publish(pubsub_ch, "not-valid-json{")
+            redis_client.publish(
+                pubsub_ch,
+                json.dumps(
+                    {
+                        "type": "evict_user",
+                        "origin_node": "rogue-node",
+                        "user_id": "someone-else",
+                        "code": "not-an-int",
+                    }
+                ),
+            )
+            redis_client.publish(
+                pubsub_ch,
+                json.dumps(
+                    {
+                        "type": "notification",
+                        "origin_node": "rogue-node",
+                        "channel": channel,
+                        "notification": "not-a-dict",
+                    }
+                ),
+            )
+
+            await asyncio.sleep(0.15)
+            # Listener thread MUST still be alive and active
+            assert node_b.get_pubsub_status()["active"] is True
+            assert ws_b.closed is False
+
+            # Subsequent valid broadcast from node_a MUST still deliver to ws_b
+            node_a.publish(
+                channel,
+                "order.paid",
+                "Still Alive After Malformed Payload",
+                "Pub/Sub listener survived malformed evict_user payload",
+            )
+            deadline = time.monotonic() + 3.0
+            while len(ws_b.messages) < 1 and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+
+            assert len(ws_b.messages) == 1
+            assert ws_b.messages[0]["notification"]["title"] == (
+                "Still Alive After Malformed Payload"
+            )
+        finally:
+            node_a.stop_pubsub()
+            node_b.stop_pubsub()
+            node_a.reset(clear_loop=True)
+            node_b.reset(clear_loop=True)
+
+    try:
+        monkeypatch.setenv("REDIS_URL", LOCAL_REDIS_URL)
+        clear_redis_client()
+        asyncio.run(_run())
     finally:
         clear_redis_client()

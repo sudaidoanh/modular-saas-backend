@@ -24,7 +24,10 @@ from app.shared_kernel.domain.exceptions import (
     ValidationError,
 )
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext, MembershipClaim
-from app.shared_kernel.infrastructure.cache.cache_service import cache_service
+from app.shared_kernel.infrastructure.cache.cache_service import (
+    cache_service,
+    invalidate_after_commit,
+)
 from app.shared_kernel.infrastructure.config import get_settings
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.session import (
@@ -955,7 +958,7 @@ class SqlAlchemyIdentityRepository:
 
         if conn is not None:
             result = _upsert(conn)
-            cache_service.delete("principal", str(result["user_id"]))
+            invalidate_after_commit(conn, delete=("principal", str(result["user_id"])))
             return result
         with control_session() as session_conn:
             result = _upsert(session_conn)
@@ -992,7 +995,7 @@ class SqlAlchemyIdentityRepository:
 
         if conn is not None:
             result = _revoke(conn)
-            cache_service.delete("principal", str(user_id))
+            invalidate_after_commit(conn, delete=("principal", str(user_id)))
             return result
         with control_session() as session_conn:
             result = _revoke(session_conn)
@@ -1148,7 +1151,7 @@ class SqlAlchemyIdentityRepository:
 
         if conn is not None:
             result = _update(conn)
-            cache_service.delete("principal", str(user_id))
+            invalidate_after_commit(conn, delete=("principal", str(user_id)))
             return result
         with control_session() as session_conn:
             result = _update(session_conn)

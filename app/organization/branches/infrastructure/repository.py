@@ -16,7 +16,10 @@ from app.shared_kernel.domain.rules import (
     parse_translations_json,
 )
 from app.shared_kernel.domain.value_objects import CompanyContext
-from app.shared_kernel.infrastructure.cache.cache_service import cache_service
+from app.shared_kernel.infrastructure.cache.cache_service import (
+    cache_service,
+    invalidate_after_commit,
+)
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.session import (
     company_read_only_session,
@@ -450,7 +453,7 @@ class SqlAlchemyBranchRepository:
 
         if conn is not None:
             result = _ensure(conn)
-            cache_service.delete_pattern("public_portal", f"{ctx.company_id}:*")
+            invalidate_after_commit(conn, delete_pattern=("public_portal", f"{ctx.company_id}:*"))
             return result
         with company_session(ctx) as session_conn:
             result = _ensure(session_conn)

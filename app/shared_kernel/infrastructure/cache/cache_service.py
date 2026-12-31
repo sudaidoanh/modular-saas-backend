@@ -4,10 +4,13 @@ import json
 import logging
 import re
 import threading
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from app.shared_kernel.infrastructure.cache.redis_client import get_redis_client, ping_redis
 from app.shared_kernel.infrastructure.config import get_settings
+
+if TYPE_CHECKING:
+    from sqlalchemy import Connection
 
 logger = logging.getLogger(__name__)
 
@@ -125,9 +128,11 @@ class CacheService:
             )
             return deleted
 
-    def get_metrics(self) -> dict[str, Any]:
+    def get_metrics(self, *, connected: bool | None = None) -> dict[str, Any]:
         enabled = get_redis_client() is not None
-        connected = ping_redis() if enabled else False
+        is_connected = (
+            bool(connected) if connected is not None else (ping_redis() if enabled else False)
+        )
         with self._lock:
             hits = self._hits
             misses = self._misses
@@ -137,7 +142,7 @@ class CacheService:
         hit_ratio_pct = round((hits / total) * 100.0, 2) if total > 0 else 0.0
         return {
             "enabled": enabled,
-            "connected": connected,
+            "connected": is_connected,
             "hits": hits,
             "misses": misses,
             "hit_ratio_pct": hit_ratio_pct,
@@ -154,3 +159,43 @@ class CacheService:
 
 
 cache_service = CacheService()
+
+
+def flush_cache_invalidations(ops: list[tuple[str, str, str]]) -> None:
+    """Execute queued cache invalidation operations safely after transaction commit."""
+    for kind, namespace, key_or_pattern in ops:
+        if kind == "delete":
+            cache_service.delete(namespace, key_or_pattern)
+        elif kind == "delete_pattern":
+            cache_service.delete_pattern(namespace, key_or_pattern)
+
+
+def invalidate_after_commit(
+    conn: Connection | None,
+    *,
+    delete: tuple[str, str] | None = None,
+    delete_pattern: tuple[str, str] | None = None,
+) -> None:
+    """Queue cache invalidation until DB commit when inside a managed transaction.
+
+    When conn is None (standalone post-commit call), invalidates immediately.
+    When conn has conn.info["pending_cache_invalidations"], appends entries so they
+    execute strictly AFTER the transaction commits (and are discarded on rollback).
+    """
+    ops: list[tuple[str, str, str]] = []
+    if delete is not None:
+        ops.append(("delete", delete[0], delete[1]))
+    if delete_pattern is not None:
+        ops.append(("delete_pattern", delete_pattern[0], delete_pattern[1]))
+    if not ops:
+        return
+
+    if conn is not None:
+        conn_info = getattr(conn, "info", None)
+        if isinstance(conn_info, dict):
+            pending = conn_info.get("pending_cache_invalidations")
+            if isinstance(pending, list):
+                pending.extend(ops)
+                return
+
+    flush_cache_invalidations(ops)

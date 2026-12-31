@@ -31,7 +31,10 @@ from app.shared_kernel.domain.rules import (
     days_remaining_until,
 )
 from app.shared_kernel.domain.value_objects import CompanyContext, schema_name_for_company
-from app.shared_kernel.infrastructure.cache.cache_service import cache_service
+from app.shared_kernel.infrastructure.cache.cache_service import (
+    cache_service,
+    invalidate_after_commit,
+)
 from app.shared_kernel.infrastructure.config import get_settings
 from app.shared_kernel.infrastructure.db.alembic_runner import (
     upgrade_company_core,
@@ -143,13 +146,14 @@ def _invalidate_company_caches(
     company_id: UUID | None = None,
     *,
     invalidate_principals: bool = False,
+    conn: Connection | None = None,
 ) -> None:
     if slug:
-        cache_service.delete("company_ctx", slug.strip().lower())
+        invalidate_after_commit(conn, delete=("company_ctx", slug.strip().lower()))
     if company_id is not None:
-        cache_service.delete_pattern("public_portal", f"{company_id}:*")
+        invalidate_after_commit(conn, delete_pattern=("public_portal", f"{company_id}:*"))
     if invalidate_principals:
-        cache_service.delete_pattern("principal", "*")
+        invalidate_after_commit(conn, delete_pattern=("principal", "*"))
 
 
 class SqlAlchemyCompanyRepository:
@@ -1406,7 +1410,7 @@ class SqlAlchemyCompanyRepository:
 
         if conn is not None:
             enabled, slug = _mark(conn)
-            _invalidate_company_caches(slug, company_id)
+            _invalidate_company_caches(slug, company_id, conn=conn)
             return enabled
         with control_session() as session_conn:
             enabled, slug = _mark(session_conn)
@@ -1578,7 +1582,7 @@ class SqlAlchemyCompanyRepository:
 
         if conn is not None:
             slug = _mark(conn)
-            _invalidate_company_caches(slug, company_id, invalidate_principals=True)
+            _invalidate_company_caches(slug, company_id, invalidate_principals=True, conn=conn)
             return
         with control_session() as session_conn:
             slug = _mark(session_conn)

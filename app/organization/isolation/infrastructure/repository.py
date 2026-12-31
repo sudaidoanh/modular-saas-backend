@@ -45,7 +45,7 @@ class SqlAlchemyIsolationRepository:
             "configured": configured,
             "connected": connected,
             "rate_limiter_backend": (security_rate_limiter.backend_name if connected else "memory"),
-            "cache": cache_service.get_metrics(),
+            "cache": cache_service.get_metrics(connected=connected),
             "ws_pubsub": notification_hub.get_pubsub_status(),
         }
 

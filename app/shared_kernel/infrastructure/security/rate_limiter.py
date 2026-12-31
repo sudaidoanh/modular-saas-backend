@@ -58,6 +58,8 @@ class SlidingWindowRateLimiter:
         self._ops_since_prune = 0
         self._lock = threading.Lock()
         self._windows: OrderedDict[tuple[str, str], tuple[deque[float], int]] = OrderedDict()
+        self._script_client_id: int | None = None
+        self._lua_script: Any = None
 
     @property
     def backend_name(self) -> str:
@@ -157,6 +159,14 @@ class SlidingWindowRateLimiter:
             self._windows[composite] = (dq, window_seconds)
             return True, 0
 
+    def _get_lua_script(self, client: Any) -> Any:
+        client_id = id(client)
+        with self._lock:
+            if self._lua_script is None or self._script_client_id != client_id:
+                self._lua_script = client.register_script(_SLIDING_WINDOW_LUA)
+                self._script_client_id = client_id
+            return self._lua_script
+
     def _check_and_record_redis(
         self,
         client: Any,
@@ -169,14 +179,10 @@ class SlidingWindowRateLimiter:
         window_ms = max(1, int(window_seconds)) * 1000
         member = f"{now_ms}:{uuid4().hex[:12]}"
         redis_key = self._redis_key(bucket, key)
-        raw_result: Any = client.eval(
-            _SLIDING_WINDOW_LUA,
-            1,
-            redis_key,
-            now_ms,
-            window_ms,
-            int(limit),
-            member,
+        script = self._get_lua_script(client)
+        raw_result: Any = script(
+            keys=[redis_key],
+            args=[now_ms, window_ms, int(limit), member],
         )
         allowed = bool(int(raw_result[0]))
         retry_after = int(raw_result[1])
@@ -219,6 +225,8 @@ class SlidingWindowRateLimiter:
         with self._lock:
             self._windows.clear()
             self._ops_since_prune = 0
+            self._lua_script = None
+            self._script_client_id = None
 
         client = get_redis_client()
         if client is None:

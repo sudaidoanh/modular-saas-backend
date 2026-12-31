@@ -149,14 +149,14 @@ class RealtimeNotificationHub:
             self._pubsub_thread = None
             self._pubsub_active = False
 
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+
         if pubsub is not None:
             with contextlib.suppress(Exception):
                 pubsub.unsubscribe()
             with contextlib.suppress(Exception):
                 pubsub.close()
-
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=2.0)
 
     def get_pubsub_status(self) -> dict[str, Any]:
         enabled = get_redis_client() is not None
@@ -199,6 +199,8 @@ class RealtimeNotificationHub:
             except Exception:
                 if self._pubsub_stop.is_set():
                     break
+                with self._lock:
+                    self._pubsub_active = False
                 logger.debug("Redis Pub/Sub listener error; attempting reconnect", exc_info=True)
                 if self._pubsub_stop.wait(0.5):
                     break
@@ -207,7 +209,14 @@ class RealtimeNotificationHub:
 
             if not message or message.get("type") != "message":
                 continue
-            self._handle_remote_payload(message.get("data"))
+            try:
+                self._handle_remote_payload(message.get("data"))
+            except Exception:
+                logger.warning(
+                    "Ignoring malformed Redis Pub/Sub payload on channel=%s",
+                    channel_name,
+                    exc_info=True,
+                )
 
     def _reconnect_pubsub(self, channel_name: str) -> None:
         client = get_redis_client()
@@ -229,6 +238,7 @@ class RealtimeNotificationHub:
                     new_pubsub.close()
                 return
             self._pubsub_obj = new_pubsub
+            self._pubsub_active = True
         if old_pubsub is not None:
             with contextlib.suppress(Exception):
                 old_pubsub.close()
@@ -252,8 +262,16 @@ class RealtimeNotificationHub:
             target_uid = str(envelope.get("user_id", "")).strip()
             if not target_uid:
                 return
-            code = int(envelope.get("code", 4401))
-            reason = str(envelope.get("reason", "Session expired or revoked"))
+            raw_code = envelope.get("code", 4401)
+            try:
+                code = (
+                    int(raw_code)
+                    if raw_code is not None and not isinstance(raw_code, bool)
+                    else 4401
+                )
+            except (TypeError, ValueError):
+                code = 4401
+            reason = str(envelope.get("reason") or "Session expired or revoked")
             self._evict_local(target_uid, code=code, reason=reason)
             return
 
