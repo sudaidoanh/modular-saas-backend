@@ -5,20 +5,34 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import Connection, text
+from sqlalchemy import Connection, func, insert, or_, select, update
 
+from app.organization.audit.public import list_recent_audit_logs, list_recent_outbox_events
+from app.organization.identity.public import (
+    get_company_membership,
+    list_temp_maintenance_memberships,
+    revoke_temp_maintenance_membership,
+    update_temp_maintenance_expiry,
+    upsert_temp_maintenance_membership,
+)
+from app.organization.maintenance.infrastructure.models import MaintenanceAccessRequestModel
 from app.shared_kernel.domain.constants import (
     DEFAULT_TECH_TTL_DAYS,
     MAX_TECH_TTL_DAYS,
     TRACEABLE_MODULES,
-    Role,
 )
 from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError, ValidationError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
+from app.shared_kernel.infrastructure.db.orm import orm_session
+from app.shared_kernel.infrastructure.db.pg_introspection import (
+    count_table_rows_readonly,
+    is_transaction_read_only,
+    sample_table_rows_readonly,
+    table_exists,
+)
 from app.shared_kernel.infrastructure.db.session import (
     company_read_only_session,
     company_session,
-    control_session,
 )
 from app.shared_kernel.infrastructure.security.jwt_service import hash_password
 
@@ -142,55 +156,38 @@ def _sanitize_row(row: Any) -> dict[str, Any]:
     return cleaned
 
 
-def _serialize_technician(row: Any) -> dict[str, Any]:
-    is_revoked = bool(row["is_revoked"])
-    is_expired = bool(row["is_expired"])
-    if is_revoked:
-        status = "revoked"
-    elif is_expired:
-        status = "expired"
-    else:
-        status = "active"
+def _serialize_request(
+    model: MaintenanceAccessRequestModel,
+    *,
+    db_now: datetime | None = None,
+) -> dict[str, Any]:
+    stored_status = str(model.status)
+    effective_status = stored_status
+    if (
+        db_now is not None
+        and stored_status == "approved"
+        and model.revoked_at is None
+        and model.expires_at is not None
+        and model.expires_at <= db_now
+    ):
+        effective_status = "expired"
     return {
-        "user_id": str(row["user_id"]),
-        "email": str(row["email"]),
-        "full_name": str(row["full_name"]),
-        "role": str(row["role"]),
-        "is_temp_maintenance": bool(row["is_temp_maintenance"]),
-        "status": status,
-        "is_expired": is_expired,
-        "is_revoked": is_revoked,
-        "expires_at": row["expires_at"].isoformat() if row["expires_at"] else None,
-        "revoked_at": row["revoked_at"].isoformat() if row["revoked_at"] else None,
-        "notes": str(row["notes"] or ""),
-        "created_at": row["created_at"].isoformat() if row["created_at"] else None,
-    }
-
-
-def _serialize_request(row: Any) -> dict[str, Any]:
-    stored_status = str(row["status"])
-    effective_status = (
-        str(row["effective_status"])
-        if "effective_status" in row and row["effective_status"] is not None
-        else stored_status
-    )
-    return {
-        "id": str(row["id"]),
-        "technician_user_id": str(row["technician_user_id"]),
-        "technician_email": str(row["technician_email"]),
-        "technician_name": str(row["technician_name"] or ""),
-        "module_code": str(row["module_code"]),
-        "reason": str(row["reason"] or ""),
+        "id": str(model.id),
+        "technician_user_id": str(model.technician_user_id),
+        "technician_email": str(model.technician_email),
+        "technician_name": str(model.technician_name or ""),
+        "module_code": str(model.module_code),
+        "reason": str(model.reason or ""),
         "status": stored_status,
         "effective_status": effective_status,
-        "requested_duration_hours": int(row["requested_duration_hours"]),
-        "approved_by_email": str(row["approved_by_email"]) if row["approved_by_email"] else None,
-        "approved_at": row["approved_at"].isoformat() if row["approved_at"] else None,
-        "expires_at": row["expires_at"].isoformat() if row["expires_at"] else None,
-        "revoked_at": row["revoked_at"].isoformat() if row["revoked_at"] else None,
-        "review_note": str(row["review_note"] or ""),
-        "version_lock": int(row["version_lock"]),
-        "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+        "requested_duration_hours": int(model.requested_duration_hours),
+        "approved_by_email": str(model.approved_by_email) if model.approved_by_email else None,
+        "approved_at": model.approved_at.isoformat() if model.approved_at else None,
+        "expires_at": model.expires_at.isoformat() if model.expires_at else None,
+        "revoked_at": model.revoked_at.isoformat() if model.revoked_at else None,
+        "review_note": str(model.review_note or ""),
+        "version_lock": int(model.version_lock),
+        "created_at": model.created_at.isoformat() if model.created_at else None,
     }
 
 
@@ -200,68 +197,22 @@ class SqlAlchemyMaintenanceRepository:
         ctx: CompanyContext, target_user_id: UUID, new_expires_at: datetime
     ) -> None:
         with company_session(ctx) as conn:
-            conn.execute(
-                text(
-                    "UPDATE maintenance_access_requests "
-                    "SET expires_at = LEAST(expires_at, :new_exp_set), "
-                    "version_lock = version_lock + 1 "
-                    "WHERE technician_user_id = :uid "
-                    "AND status = 'approved' "
-                    "AND revoked_at IS NULL "
-                    "AND expires_at > :new_exp_cmp"
-                ),
-                {
-                    "uid": target_user_id,
-                    "new_exp_set": new_expires_at,
-                    "new_exp_cmp": new_expires_at,
-                },
+            orm_session(conn).execute(
+                update(MaintenanceAccessRequestModel)
+                .where(
+                    MaintenanceAccessRequestModel.technician_user_id == target_user_id,
+                    MaintenanceAccessRequestModel.status == "approved",
+                    MaintenanceAccessRequestModel.revoked_at.is_(None),
+                    MaintenanceAccessRequestModel.expires_at > new_expires_at,
+                )
+                .values(
+                    expires_at=func.least(MaintenanceAccessRequestModel.expires_at, new_expires_at),
+                    version_lock=MaintenanceAccessRequestModel.version_lock + 1,
+                )
             )
-
-    @staticmethod
-    def _load_technician_row(
-        conn: Connection, company_id: UUID, user_id: UUID
-    ) -> dict[str, Any] | None:
-        row = (
-            conn.execute(
-                text(
-                    "SELECT m.user_id, u.email, u.full_name, m.role, "
-                    "m.is_temp_maintenance, m.expires_at, m.revoked_at, m.notes, m.created_at, "
-                    "(m.revoked_at IS NOT NULL) AS is_revoked, "
-                    "(m.expires_at IS NOT NULL AND m.expires_at <= NOW()) AS is_expired "
-                    "FROM public.company_memberships m "
-                    "JOIN public.users u ON u.id = m.user_id "
-                    "WHERE m.company_id = :cid AND m.user_id = :uid "
-                    "AND (m.role = 'maintenance_tech' OR m.is_temp_maintenance = TRUE)"
-                ),
-                {"cid": company_id, "uid": user_id},
-            )
-            .mappings()
-            .first()
-        )
-        return _serialize_technician(row) if row else None
 
     def list_technicians(self, ctx: CompanyContext) -> list[dict[str, Any]]:
-        with control_session() as conn:
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT m.user_id, u.email, u.full_name, m.role, "
-                        "m.is_temp_maintenance, m.expires_at, m.revoked_at, "
-                        "m.notes, m.created_at, "
-                        "(m.revoked_at IS NOT NULL) AS is_revoked, "
-                        "(m.expires_at IS NOT NULL AND m.expires_at <= NOW()) AS is_expired "
-                        "FROM public.company_memberships m "
-                        "JOIN public.users u ON u.id = m.user_id "
-                        "WHERE m.company_id = :cid "
-                        "AND (m.role = 'maintenance_tech' OR m.is_temp_maintenance = TRUE) "
-                        "ORDER BY m.created_at DESC, u.email ASC"
-                    ),
-                    {"cid": ctx.company_id},
-                )
-                .mappings()
-                .all()
-            )
-        return [_serialize_technician(r) for r in rows]
+        return list_temp_maintenance_memberships(ctx.company_id)
 
     def create_technician(
         self,
@@ -283,109 +234,16 @@ class SqlAlchemyMaintenanceRepository:
         if ttl_days < 1 or ttl_days > MAX_TECH_TTL_DAYS:
             raise ValidationError(f"ttl_days must be between 1 and {MAX_TECH_TTL_DAYS}")
 
-        with control_session() as conn:
-            existing = (
-                conn.execute(
-                    text(
-                        "SELECT id, email, full_name, is_platform_admin "
-                        "FROM public.users WHERE lower(email) = lower(:email)"
-                    ),
-                    {"email": normalized_email},
-                )
-                .mappings()
-                .first()
-            )
-
-            if existing:
-                if bool(existing["is_platform_admin"]):
-                    raise ConflictError(
-                        "Platform administrator accounts cannot be added as maintenance technicians"
-                    )
-                user_id = UUID(str(existing["id"]))
-                memberships = (
-                    conn.execute(
-                        text(
-                            "SELECT company_id, role, is_temp_maintenance "
-                            "FROM public.company_memberships WHERE user_id = :uid"
-                        ),
-                        {"uid": user_id},
-                    )
-                    .mappings()
-                    .all()
-                )
-                for m in memberships:
-                    m_cid = UUID(str(m["company_id"]))
-                    if m_cid == ctx.company_id:
-                        if str(m["role"]) != Role.MAINTENANCE_TECH.value and not bool(
-                            m["is_temp_maintenance"]
-                        ):
-                            raise ConflictError(
-                                "User already has a non-maintenance role in this company"
-                            )
-                    else:
-                        raise ConflictError("Email is already registered to another tenant account")
-
-                conn.execute(
-                    text(
-                        "UPDATE public.users SET full_name = :full_name, "
-                        "password_hash = :password_hash WHERE id = :uid"
-                    ),
-                    {
-                        "full_name": clean_name,
-                        "password_hash": hash_password(password),
-                        "uid": user_id,
-                    },
-                )
-            else:
-                user_id = uuid4()
-                conn.execute(
-                    text(
-                        "INSERT INTO public.users "
-                        "(id, email, full_name, password_hash, is_platform_admin) "
-                        "VALUES (:id, :email, :full_name, :password_hash, FALSE)"
-                    ),
-                    {
-                        "id": user_id,
-                        "email": normalized_email,
-                        "full_name": clean_name,
-                        "password_hash": hash_password(password),
-                    },
-                )
-
-            upsert_row = (
-                conn.execute(
-                    text(
-                        "INSERT INTO public.company_memberships "
-                        "(id, user_id, company_id, role, branch_id, is_temp_maintenance, "
-                        "expires_at, revoked_at, notes) "
-                        "VALUES (:mid, :uid, :cid, 'maintenance_tech', NULL, TRUE, "
-                        "NOW() + make_interval(days => :ttl_days), NULL, :notes) "
-                        "ON CONFLICT (user_id, company_id) DO UPDATE SET "
-                        "role = 'maintenance_tech', "
-                        "branch_id = NULL, "
-                        "is_temp_maintenance = TRUE, "
-                        "expires_at = EXCLUDED.expires_at, "
-                        "revoked_at = NULL, "
-                        "notes = EXCLUDED.notes "
-                        "RETURNING expires_at"
-                    ),
-                    {
-                        "mid": uuid4(),
-                        "uid": user_id,
-                        "cid": ctx.company_id,
-                        "ttl_days": int(ttl_days),
-                        "notes": clean_notes,
-                    },
-                )
-                .mappings()
-                .one()
-            )
-            new_expires_at: datetime = upsert_row["expires_at"]
-            tech = self._load_technician_row(conn, ctx.company_id, user_id)
-
-        if tech is None:
-            raise NotFoundError(f"Failed to load created maintenance technician '{user_id}'")
-        self._clamp_active_grants(ctx, user_id, new_expires_at)
+        new_expires_at = datetime.now(UTC) + timedelta(days=int(ttl_days))
+        tech = upsert_temp_maintenance_membership(
+            ctx.company_id,
+            email=normalized_email,
+            full_name=clean_name,
+            password_hash=hash_password(password),
+            expires_at=new_expires_at,
+            notes=clean_notes,
+        )
+        self._clamp_active_grants(ctx, UUID(str(tech["user_id"])), new_expires_at)
         return tech
 
     def update_technician_expiry(
@@ -394,29 +252,12 @@ class SqlAlchemyMaintenanceRepository:
         if ttl_days < 1 or ttl_days > MAX_TECH_TTL_DAYS:
             raise ValidationError(f"ttl_days must be between 1 and {MAX_TECH_TTL_DAYS}")
 
-        with control_session() as conn:
-            updated = (
-                conn.execute(
-                    text(
-                        "UPDATE public.company_memberships "
-                        "SET expires_at = NOW() + make_interval(days => :ttl_days), "
-                        "revoked_at = NULL "
-                        "WHERE company_id = :cid AND user_id = :uid "
-                        "AND (role = 'maintenance_tech' OR is_temp_maintenance = TRUE) "
-                        "RETURNING user_id, expires_at"
-                    ),
-                    {"cid": ctx.company_id, "uid": target_user_id, "ttl_days": int(ttl_days)},
-                )
-                .mappings()
-                .first()
-            )
-            if not updated:
-                raise NotFoundError(
-                    f"Maintenance technician '{target_user_id}' not found in company '{ctx.slug}'"
-                )
-            new_expires_at: datetime = updated["expires_at"]
-            tech = self._load_technician_row(conn, ctx.company_id, target_user_id)
-
+        new_expires_at = datetime.now(UTC) + timedelta(days=int(ttl_days))
+        tech = update_temp_maintenance_expiry(
+            ctx.company_id,
+            target_user_id,
+            expires_at=new_expires_at,
+        )
         if tech is None:
             raise NotFoundError(
                 f"Maintenance technician '{target_user_id}' not found in company '{ctx.slug}'"
@@ -425,38 +266,47 @@ class SqlAlchemyMaintenanceRepository:
         return tech
 
     def revoke_technician(self, ctx: CompanyContext, target_user_id: UUID) -> dict[str, Any]:
-        with control_session() as conn:
-            updated = conn.execute(
-                text(
-                    "UPDATE public.company_memberships "
-                    "SET revoked_at = NOW() "
-                    "WHERE company_id = :cid AND user_id = :uid "
-                    "AND (role = 'maintenance_tech' OR is_temp_maintenance = TRUE) "
-                    "RETURNING user_id"
-                ),
-                {"cid": ctx.company_id, "uid": target_user_id},
-            ).first()
-            if not updated:
-                raise NotFoundError(
-                    f"Maintenance technician '{target_user_id}' not found in company '{ctx.slug}'"
-                )
-            tech = self._load_technician_row(conn, ctx.company_id, target_user_id)
-
-        with company_session(ctx) as conn:
-            conn.execute(
-                text(
-                    "UPDATE maintenance_access_requests "
-                    "SET status = 'revoked', revoked_at = NOW(), version_lock = version_lock + 1 "
-                    "WHERE technician_user_id = :uid AND status IN ('pending', 'approved')"
-                ),
-                {"uid": target_user_id},
-            )
-
+        tech = revoke_temp_maintenance_membership(ctx.company_id, target_user_id)
         if tech is None:
             raise NotFoundError(
                 f"Maintenance technician '{target_user_id}' not found in company '{ctx.slug}'"
             )
+
+        with company_session(ctx) as conn:
+            orm_session(conn).execute(
+                update(MaintenanceAccessRequestModel)
+                .where(
+                    MaintenanceAccessRequestModel.technician_user_id == target_user_id,
+                    MaintenanceAccessRequestModel.status.in_(["pending", "approved"]),
+                )
+                .values(
+                    status="revoked",
+                    revoked_at=func.now(),
+                    version_lock=MaintenanceAccessRequestModel.version_lock + 1,
+                )
+            )
         return tech
+
+    def count_pending_requests(
+        self,
+        ctx: CompanyContext,
+        *,
+        conn: Connection | None = None,
+    ) -> int:
+        def _query(active_conn: Connection) -> int:
+            return int(
+                orm_session(active_conn).scalar(
+                    select(func.count())
+                    .select_from(MaintenanceAccessRequestModel)
+                    .where(MaintenanceAccessRequestModel.status == "pending")
+                )
+                or 0
+            )
+
+        if conn is not None:
+            return _query(conn)
+        with company_session(ctx) as session_conn:
+            return _query(session_conn)
 
     def list_requests(
         self,
@@ -467,58 +317,57 @@ class SqlAlchemyMaintenanceRepository:
         page: int = 1,
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
-        where_clauses = ["1=1"]
-        params: dict[str, Any] = {}
+        stmt = select(MaintenanceAccessRequestModel)
+        count_stmt = select(func.count()).select_from(MaintenanceAccessRequestModel)
+
         if technician_user_id is not None:
-            where_clauses.append("technician_user_id = :tech_uid")
-            params["tech_uid"] = technician_user_id
+            stmt = stmt.where(
+                MaintenanceAccessRequestModel.technician_user_id == technician_user_id
+            )
+            count_stmt = count_stmt.where(
+                MaintenanceAccessRequestModel.technician_user_id == technician_user_id
+            )
 
         clean_status = status.strip().lower() if status else ""
         if clean_status:
             if clean_status == "expired":
-                where_clauses.append(
-                    "status = 'approved' AND revoked_at IS NULL "
-                    "AND expires_at IS NOT NULL AND expires_at <= NOW()"
+                cond = (
+                    (MaintenanceAccessRequestModel.status == "approved")
+                    & MaintenanceAccessRequestModel.revoked_at.is_(None)
+                    & MaintenanceAccessRequestModel.expires_at.is_not(None)
+                    & (MaintenanceAccessRequestModel.expires_at <= func.now())
                 )
+                stmt = stmt.where(cond)
+                count_stmt = count_stmt.where(cond)
             elif clean_status == "approved":
-                where_clauses.append(
-                    "status = 'approved' AND revoked_at IS NULL "
-                    "AND (expires_at IS NULL OR expires_at > NOW())"
+                cond = (
+                    (MaintenanceAccessRequestModel.status == "approved")
+                    & MaintenanceAccessRequestModel.revoked_at.is_(None)
+                    & or_(
+                        MaintenanceAccessRequestModel.expires_at.is_(None),
+                        MaintenanceAccessRequestModel.expires_at > func.now(),
+                    )
                 )
+                stmt = stmt.where(cond)
+                count_stmt = count_stmt.where(cond)
             else:
-                where_clauses.append("status = :status_val")
-                params["status_val"] = clean_status
+                stmt = stmt.where(MaintenanceAccessRequestModel.status == clean_status)
+                count_stmt = count_stmt.where(MaintenanceAccessRequestModel.status == clean_status)
 
-        where_sql = "WHERE " + " AND ".join(where_clauses)
         offset = (page - 1) * page_size
-
         with company_session(ctx) as conn:
-            total = int(
-                conn.execute(
-                    text(f"SELECT COUNT(*) FROM maintenance_access_requests {where_sql}"),
-                    params,
-                ).scalar_one()
-            )
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT id, technician_user_id, technician_email, technician_name, "
-                        "module_code, reason, status, "
-                        "CASE WHEN status = 'approved' AND revoked_at IS NULL "
-                        "AND expires_at IS NOT NULL AND expires_at <= NOW() "
-                        "THEN 'expired' ELSE status END AS effective_status, "
-                        "requested_duration_hours, approved_by_email, approved_at, "
-                        "expires_at, revoked_at, review_note, version_lock, created_at "
-                        f"FROM maintenance_access_requests {where_sql} "
-                        "ORDER BY created_at DESC, id ASC "
-                        "LIMIT :limit_val OFFSET :offset_val"
-                    ),
-                    {**params, "limit_val": page_size, "offset_val": offset},
+            db = orm_session(conn)
+            db_now: datetime = conn.execute(select(func.now())).scalar_one()
+            total = int(db.scalar(count_stmt) or 0)
+            models = db.scalars(
+                stmt.order_by(
+                    MaintenanceAccessRequestModel.created_at.desc(),
+                    MaintenanceAccessRequestModel.id.asc(),
                 )
-                .mappings()
-                .all()
-            )
-        return [_serialize_request(r) for r in rows], total
+                .limit(page_size)
+                .offset(offset)
+            ).all()
+        return [_serialize_request(m, db_now=db_now) for m in models], total
 
     def create_access_request(
         self,
@@ -537,34 +386,26 @@ class SqlAlchemyMaintenanceRepository:
 
         req_id = uuid4()
         with company_session(ctx) as conn:
-            row = (
-                conn.execute(
-                    text(
-                        "INSERT INTO maintenance_access_requests "
-                        "(id, company_id, technician_user_id, technician_email, technician_name, "
-                        "module_code, reason, status, requested_duration_hours) "
-                        "VALUES (:id, :cid, :tech_uid, :tech_email, :tech_name, "
-                        ":module_code, :reason, 'pending', :req_hours) "
-                        "RETURNING id, technician_user_id, technician_email, technician_name, "
-                        "module_code, reason, status, status AS effective_status, "
-                        "requested_duration_hours, approved_by_email, approved_at, "
-                        "expires_at, revoked_at, review_note, version_lock, created_at"
-                    ),
-                    {
-                        "id": req_id,
-                        "cid": ctx.company_id,
-                        "tech_uid": principal.user_id,
-                        "tech_email": principal.email,
-                        "tech_name": principal.full_name,
-                        "module_code": norm_module,
-                        "reason": reason.strip(),
-                        "req_hours": int(requested_duration_hours),
-                    },
+            model = (
+                orm_session(conn)
+                .scalars(
+                    insert(MaintenanceAccessRequestModel)
+                    .values(
+                        id=req_id,
+                        company_id=ctx.company_id,
+                        technician_user_id=principal.user_id,
+                        technician_email=principal.email,
+                        technician_name=principal.full_name,
+                        module_code=norm_module,
+                        reason=reason.strip(),
+                        status="pending",
+                        requested_duration_hours=int(requested_duration_hours),
+                    )
+                    .returning(MaintenanceAccessRequestModel)
                 )
-                .mappings()
                 .one()
             )
-        return _serialize_request(row)
+        return _serialize_request(model)
 
     def review_access_request(
         self,
@@ -577,84 +418,58 @@ class SqlAlchemyMaintenanceRepository:
         review_note: str = "",
     ) -> dict[str, Any]:
         with company_session(ctx) as conn:
-            req_row = (
-                conn.execute(
-                    text(
-                        "SELECT id, technician_user_id, status, requested_duration_hours "
-                        "FROM maintenance_access_requests WHERE id = :rid"
-                    ),
-                    {"rid": request_id},
+            existing = orm_session(conn).scalar(
+                select(MaintenanceAccessRequestModel).where(
+                    MaintenanceAccessRequestModel.id == request_id
                 )
-                .mappings()
-                .first()
             )
-        if not req_row:
+        if existing is None:
             raise NotFoundError(f"Maintenance access request '{request_id}' not found")
-        if str(req_row["status"]) != "pending":
-            raise ConflictError(f"Maintenance access request is already '{req_row['status']}'")
+        if str(existing.status) != "pending":
+            raise ConflictError(f"Maintenance access request is already '{existing.status}'")
 
         clean_note = review_note.strip()
         if not approve:
             with company_session(ctx) as conn:
-                updated = (
-                    conn.execute(
-                        text(
-                            "UPDATE maintenance_access_requests "
-                            "SET status = 'rejected', approved_by_email = :rev_email, "
-                            "approved_at = NOW(), review_note = :note_val, "
-                            "version_lock = version_lock + 1 "
-                            "WHERE id = :rid AND status = 'pending' "
-                            "RETURNING id, technician_user_id, technician_email, technician_name, "
-                            "module_code, reason, status, status AS effective_status, "
-                            "requested_duration_hours, approved_by_email, approved_at, "
-                            "expires_at, revoked_at, review_note, version_lock, created_at"
-                        ),
-                        {
-                            "rid": request_id,
-                            "rev_email": reviewer_email,
-                            "note_val": clean_note,
-                        },
+                updated = orm_session(conn).scalar(
+                    update(MaintenanceAccessRequestModel)
+                    .where(
+                        MaintenanceAccessRequestModel.id == request_id,
+                        MaintenanceAccessRequestModel.status == "pending",
                     )
-                    .mappings()
-                    .first()
+                    .values(
+                        status="rejected",
+                        approved_by_email=reviewer_email,
+                        approved_at=func.now(),
+                        review_note=clean_note,
+                        version_lock=MaintenanceAccessRequestModel.version_lock + 1,
+                    )
+                    .returning(MaintenanceAccessRequestModel)
                 )
-            if not updated:
+            if updated is None:
                 raise ConflictError("Maintenance access request is no longer pending")
             return _serialize_request(updated)
 
-        tech_uid = UUID(str(req_row["technician_user_id"]))
+        tech_uid = existing.technician_user_id
         effective_hours = (
             int(duration_hours)
             if duration_hours is not None
-            else int(req_row["requested_duration_hours"])
+            else int(existing.requested_duration_hours)
         )
         if effective_hours <= 0 or effective_hours > MAX_TECH_TTL_DAYS * 24:
             raise ValidationError(f"duration_hours must be between 1 and {MAX_TECH_TTL_DAYS * 24}")
 
-        with control_session() as conn:
-            membership = (
-                conn.execute(
-                    text(
-                        "SELECT expires_at, revoked_at, "
-                        "(revoked_at IS NOT NULL OR "
-                        "(expires_at IS NOT NULL AND expires_at <= NOW())) AS is_inactive "
-                        "FROM public.company_memberships "
-                        "WHERE company_id = :cid AND user_id = :uid"
-                    ),
-                    {"cid": ctx.company_id, "uid": tech_uid},
-                )
-                .mappings()
-                .first()
-            )
-        if not membership or bool(membership["is_inactive"]):
+        membership = get_company_membership(ctx.company_id, tech_uid)
+        if membership is None or bool(membership["is_inactive"]):
             raise ConflictError(
                 "Technician account is expired or revoked and cannot be granted access"
             )
 
         now_utc = datetime.now(UTC)
         desired_expiry = now_utc + timedelta(hours=effective_hours)
-        tech_expires_at: datetime | None = membership["expires_at"]
-        if tech_expires_at is not None:
+        raw_exp = membership.get("expires_at")
+        if isinstance(raw_exp, str):
+            tech_expires_at = datetime.fromisoformat(raw_exp)
             if tech_expires_at.tzinfo is None:
                 tech_expires_at = tech_expires_at.replace(tzinfo=UTC)
             grant_expires_at = min(desired_expiry, tech_expires_at)
@@ -665,30 +480,23 @@ class SqlAlchemyMaintenanceRepository:
             raise ConflictError("Technician account has already expired")
 
         with company_session(ctx) as conn:
-            updated = (
-                conn.execute(
-                    text(
-                        "UPDATE maintenance_access_requests "
-                        "SET status = 'approved', approved_by_email = :rev_email, "
-                        "approved_at = NOW(), expires_at = :grant_exp, "
-                        "review_note = :note_val, version_lock = version_lock + 1 "
-                        "WHERE id = :rid AND status = 'pending' "
-                        "RETURNING id, technician_user_id, technician_email, technician_name, "
-                        "module_code, reason, status, status AS effective_status, "
-                        "requested_duration_hours, approved_by_email, approved_at, "
-                        "expires_at, revoked_at, review_note, version_lock, created_at"
-                    ),
-                    {
-                        "rid": request_id,
-                        "rev_email": reviewer_email,
-                        "grant_exp": grant_expires_at,
-                        "note_val": clean_note,
-                    },
+            updated = orm_session(conn).scalar(
+                update(MaintenanceAccessRequestModel)
+                .where(
+                    MaintenanceAccessRequestModel.id == request_id,
+                    MaintenanceAccessRequestModel.status == "pending",
                 )
-                .mappings()
-                .first()
+                .values(
+                    status="approved",
+                    approved_by_email=reviewer_email,
+                    approved_at=func.now(),
+                    expires_at=grant_expires_at,
+                    review_note=clean_note,
+                    version_lock=MaintenanceAccessRequestModel.version_lock + 1,
+                )
+                .returning(MaintenanceAccessRequestModel)
             )
-        if not updated:
+        if updated is None:
             raise ConflictError("Maintenance access request is no longer pending")
         return _serialize_request(updated)
 
@@ -702,97 +510,74 @@ class SqlAlchemyMaintenanceRepository:
     ) -> dict[str, Any]:
         clean_note = review_note.strip()
         with company_session(ctx) as conn:
-            existing = (
-                conn.execute(
-                    text("SELECT id, status FROM maintenance_access_requests WHERE id = :rid"),
-                    {"rid": request_id},
+            db = orm_session(conn)
+            existing = db.scalar(
+                select(MaintenanceAccessRequestModel).where(
+                    MaintenanceAccessRequestModel.id == request_id
                 )
-                .mappings()
-                .first()
             )
-            if not existing:
+            if existing is None:
                 raise NotFoundError(f"Maintenance access request '{request_id}' not found")
-            if str(existing["status"]) in {"revoked", "rejected"}:
-                raise ConflictError(f"Maintenance access request is already '{existing['status']}'")
+            if str(existing.status) in {"revoked", "rejected"}:
+                raise ConflictError(f"Maintenance access request is already '{existing.status}'")
 
+            update_values: dict[str, Any] = {
+                "status": "revoked",
+                "revoked_at": func.now(),
+                "approved_by_email": func.coalesce(
+                    MaintenanceAccessRequestModel.approved_by_email, reviewer_email
+                ),
+                "version_lock": MaintenanceAccessRequestModel.version_lock + 1,
+            }
             if clean_note:
-                row = (
-                    conn.execute(
-                        text(
-                            "UPDATE maintenance_access_requests "
-                            "SET status = 'revoked', revoked_at = NOW(), "
-                            "approved_by_email = COALESCE(approved_by_email, :rev_email), "
-                            "review_note = :note_val, version_lock = version_lock + 1 "
-                            "WHERE id = :rid "
-                            "RETURNING id, technician_user_id, technician_email, technician_name, "
-                            "module_code, reason, status, status AS effective_status, "
-                            "requested_duration_hours, approved_by_email, approved_at, "
-                            "expires_at, revoked_at, review_note, version_lock, created_at"
-                        ),
-                        {"rid": request_id, "rev_email": reviewer_email, "note_val": clean_note},
-                    )
-                    .mappings()
-                    .one()
-                )
-            else:
-                row = (
-                    conn.execute(
-                        text(
-                            "UPDATE maintenance_access_requests "
-                            "SET status = 'revoked', revoked_at = NOW(), "
-                            "approved_by_email = COALESCE(approved_by_email, :rev_email), "
-                            "version_lock = version_lock + 1 "
-                            "WHERE id = :rid "
-                            "RETURNING id, technician_user_id, technician_email, technician_name, "
-                            "module_code, reason, status, status AS effective_status, "
-                            "requested_duration_hours, approved_by_email, approved_at, "
-                            "expires_at, revoked_at, review_note, version_lock, created_at"
-                        ),
-                        {"rid": request_id, "rev_email": reviewer_email},
-                    )
-                    .mappings()
-                    .one()
-                )
+                update_values["review_note"] = clean_note
+
+            row = db.scalars(
+                update(MaintenanceAccessRequestModel)
+                .where(MaintenanceAccessRequestModel.id == request_id)
+                .values(**update_values)
+                .returning(MaintenanceAccessRequestModel)
+            ).one()
         return _serialize_request(row)
 
     def has_active_grant(
-        self, ctx: CompanyContext, technician_user_id: UUID, module_code: str
+        self,
+        ctx: CompanyContext,
+        technician_user_id: UUID,
+        module_code: str,
+        *,
+        conn: Connection | None = None,
     ) -> dict[str, Any] | None:
         norm_module = _validate_module_code(module_code)
-        with control_session() as conn:
-            active_membership = conn.execute(
-                text(
-                    "SELECT 1 FROM public.company_memberships "
-                    "WHERE company_id = :cid AND user_id = :uid "
-                    "AND revoked_at IS NULL "
-                    "AND expires_at IS NOT NULL "
-                    "AND expires_at > NOW()"
-                ),
-                {"cid": ctx.company_id, "uid": technician_user_id},
-            ).first()
-        if not active_membership:
+        membership = get_company_membership(ctx.company_id, technician_user_id)
+        if (
+            membership is None
+            or bool(membership["is_revoked"])
+            or membership.get("expires_at") is None
+            or bool(membership["is_expired"])
+        ):
             return None
 
-        with company_session(ctx) as conn:
-            row = (
-                conn.execute(
-                    text(
-                        "SELECT id, technician_user_id, technician_email, technician_name, "
-                        "module_code, reason, status, status AS effective_status, "
-                        "requested_duration_hours, approved_by_email, approved_at, "
-                        "expires_at, revoked_at, review_note, version_lock, created_at "
-                        "FROM maintenance_access_requests "
-                        "WHERE technician_user_id = :uid AND module_code = :mcode "
-                        "AND status = 'approved' AND revoked_at IS NULL "
-                        "AND expires_at IS NOT NULL AND expires_at > NOW() "
-                        "ORDER BY expires_at DESC LIMIT 1"
-                    ),
-                    {"uid": technician_user_id, "mcode": norm_module},
+        def _query(active_conn: Connection) -> dict[str, Any] | None:
+            model = orm_session(active_conn).scalar(
+                select(MaintenanceAccessRequestModel)
+                .where(
+                    MaintenanceAccessRequestModel.technician_user_id == technician_user_id,
+                    MaintenanceAccessRequestModel.module_code == norm_module,
+                    MaintenanceAccessRequestModel.status == "approved",
+                    MaintenanceAccessRequestModel.revoked_at.is_(None),
+                    MaintenanceAccessRequestModel.expires_at.is_not(None),
+                    MaintenanceAccessRequestModel.expires_at > func.now(),
                 )
-                .mappings()
-                .first()
+                .order_by(MaintenanceAccessRequestModel.expires_at.desc())
+                .limit(1)
             )
-        return _serialize_request(row) if row else None
+            return _serialize_request(model) if model is not None else None
+
+        if conn is not None:
+            return _query(conn)
+        with company_session(ctx) as session_conn:
+            return _query(session_conn)
 
     def read_module_trace_data(
         self, ctx: CompanyContext, module_code: str, limit: int = 50
@@ -803,32 +588,20 @@ class SqlAlchemyMaintenanceRepository:
 
         tables_payload: list[dict[str, Any]] = []
         with company_read_only_session(ctx) as conn:
-            ro_flag = str(conn.execute(text("SHOW transaction_read_only")).scalar_one()).lower()
-            is_read_only = ro_flag == "on"
+            is_read_only = is_transaction_read_only(conn)
 
             for table_name in candidate_tables:
-                qualified = f"{ctx.schema_name}.{table_name}"
-                reg = conn.execute(
-                    text("SELECT to_regclass(:tname)"),
-                    {"tname": qualified},
-                ).scalar_one()
-                if reg is None:
+                if not table_exists(conn, ctx.schema_name, table_name):
                     continue
 
-                row_count = int(
-                    conn.execute(text(f"SELECT COUNT(*) FROM {table_name}")).scalar_one()
-                )
+                row_count = count_table_rows_readonly(conn, ctx.schema_name, table_name)
                 order_col = _TABLE_ORDER_COLUMN.get(table_name, "id")
-                sample_rows = (
-                    conn.execute(
-                        text(
-                            f"SELECT * FROM {table_name} "
-                            f"ORDER BY {order_col} DESC NULLS LAST LIMIT :lim"
-                        ),
-                        {"lim": safe_limit},
-                    )
-                    .mappings()
-                    .all()
+                sample_rows = sample_table_rows_readonly(
+                    conn,
+                    ctx.schema_name,
+                    table_name,
+                    limit=safe_limit,
+                    order_by=order_col,
                 )
                 tables_payload.append(
                     {
@@ -854,64 +627,60 @@ class SqlAlchemyMaintenanceRepository:
         outbox_aggregates = _MODULE_OUTBOX_AGGREGATES[norm_module]
 
         with company_read_only_session(ctx) as conn:
-            ro_flag = str(conn.execute(text("SHOW transaction_read_only")).scalar_one()).lower()
-            is_read_only = ro_flag == "on"
-
-            if audit_prefixes:
-                like_clauses = [f"action LIKE :p_{idx}" for idx in range(len(audit_prefixes))]
-                audit_params: dict[str, Any] = {
-                    f"p_{idx}": pref for idx, pref in enumerate(audit_prefixes)
-                }
-                audit_params["lim"] = safe_limit
-                audit_where = "WHERE " + " OR ".join(like_clauses)
-            else:
-                audit_where = ""
-                audit_params = {"lim": safe_limit}
-
-            audit_rows = (
-                conn.execute(
-                    text(
-                        "SELECT id, branch_id, actor_email, actor_role, action, "
-                        "resource_type, resource_id, metadata_json, created_at "
-                        f"FROM audit_logs {audit_where} "
-                        "ORDER BY created_at DESC, id ASC LIMIT :lim"
-                    ),
-                    audit_params,
-                )
-                .mappings()
-                .all()
+            is_read_only = is_transaction_read_only(conn)
+            audit_rows = list_recent_audit_logs(
+                ctx,
+                limit=safe_limit,
+                action_prefixes=audit_prefixes or None,
+                conn=conn,
+            )
+            outbox_rows = list_recent_outbox_events(
+                ctx,
+                limit=safe_limit,
+                aggregate_types=outbox_aggregates or None,
+                conn=conn,
             )
 
-            if outbox_aggregates:
-                agg_placeholders = [f":a_{idx}" for idx in range(len(outbox_aggregates))]
-                outbox_params: dict[str, Any] = {
-                    f"a_{idx}": agg for idx, agg in enumerate(outbox_aggregates)
+        sanitized_audits = [
+            _sanitize_row(
+                {
+                    "id": row["id"],
+                    "branch_id": row["branch_id"],
+                    "actor_email": row["actor_email"],
+                    "actor_role": row["actor_role"],
+                    "action": row["action"],
+                    "resource_type": row["resource_type"],
+                    "resource_id": row["resource_id"],
+                    "metadata_json": row.get("metadata", {}),
+                    "created_at": row["created_at"],
                 }
-                outbox_params["lim"] = safe_limit
-                outbox_where = f"WHERE aggregate_type IN ({', '.join(agg_placeholders)})"
-            else:
-                outbox_where = ""
-                outbox_params = {"lim": safe_limit}
-
-            outbox_rows = (
-                conn.execute(
-                    text(
-                        "SELECT id, aggregate_type, aggregate_id, event_type, "
-                        "payload_json, status, attempts, max_attempts, last_error, "
-                        "available_at, processed_at, created_at "
-                        f"FROM outbox_events {outbox_where} "
-                        "ORDER BY created_at DESC, id ASC LIMIT :lim"
-                    ),
-                    outbox_params,
-                )
-                .mappings()
-                .all()
             )
+            for row in audit_rows
+        ]
+        sanitized_outbox = [
+            _sanitize_row(
+                {
+                    "id": row["id"],
+                    "aggregate_type": row["aggregate_type"],
+                    "aggregate_id": row["aggregate_id"],
+                    "event_type": row["event_type"],
+                    "payload_json": row.get("payload", {}),
+                    "status": row["status"],
+                    "attempts": row["attempts"],
+                    "max_attempts": row["max_attempts"],
+                    "last_error": row["last_error"],
+                    "available_at": row["available_at"],
+                    "processed_at": row["processed_at"],
+                    "created_at": row["created_at"],
+                }
+            )
+            for row in outbox_rows
+        ]
 
         return {
             "company_slug": ctx.slug,
             "module_code": norm_module,
             "read_only_transaction": is_read_only,
-            "audit_logs": [_sanitize_row(r) for r in audit_rows],
-            "outbox_events": [_sanitize_row(r) for r in outbox_rows],
+            "audit_logs": sanitized_audits,
+            "outbox_events": sanitized_outbox,
         }

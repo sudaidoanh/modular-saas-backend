@@ -15,6 +15,7 @@ from app.shared_kernel.domain.exceptions import (
     ValidationError,
 )
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
 from app.shared_kernel.infrastructure.db.session import company_session
 
 PERIOD_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
@@ -558,3 +559,21 @@ class SqlAlchemyAccountingRepository:
         return self.get_trial_balance(
             ctx, branch_id=branch_id, date_from=date_from, date_to=date_to
         )
+
+    def count_journal_entries(
+        self,
+        ctx: CompanyContext,
+        *,
+        conn: Connection | None = None,
+    ) -> int:
+        def _query(active_conn: Connection) -> int:
+            if not table_exists(active_conn, ctx.schema_name, "journal_entries"):
+                return 0
+            return int(
+                active_conn.execute(text("SELECT COUNT(*) FROM journal_entries")).scalar_one()
+            )
+
+        if conn is not None:
+            return _query(conn)
+        with company_session(ctx) as session_conn:
+            return _query(session_conn)

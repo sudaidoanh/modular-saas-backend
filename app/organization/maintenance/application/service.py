@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from app.organization.audit.infrastructure.repository import SqlAlchemyAuditRepository
+from app.organization.audit.public import record_audit_event
 from app.organization.maintenance.infrastructure.repository import (
     SqlAlchemyMaintenanceRepository,
 )
@@ -18,10 +18,8 @@ class MaintenanceApplicationService:
     def __init__(
         self,
         repo: SqlAlchemyMaintenanceRepository | None = None,
-        audit: SqlAlchemyAuditRepository | None = None,
     ) -> None:
         self._repo = repo or SqlAlchemyMaintenanceRepository()
-        self._audit = audit or SqlAlchemyAuditRepository()
 
     @staticmethod
     def _actor_role_str(principal: AuthPrincipal, ctx: CompanyContext) -> str:
@@ -50,8 +48,8 @@ class MaintenanceApplicationService:
             ttl_days=ttl_days,
             notes=notes,
         )
-        self._audit.record_event(
-            ctx=ctx,
+        record_audit_event(
+            ctx,
             actor_email=principal.email,
             actor_role=self._actor_role_str(principal, ctx),
             action="maintenance.tech_created",
@@ -96,8 +94,8 @@ class MaintenanceApplicationService:
                     notification_hub.update_user_expiry(str(target_user_id), exp_dt)
             except ValueError:
                 pass
-        self._audit.record_event(
-            ctx=ctx,
+        record_audit_event(
+            ctx,
             actor_email=principal.email,
             actor_role=self._actor_role_str(principal, ctx),
             action="maintenance.tech_expiry_updated",
@@ -115,8 +113,8 @@ class MaintenanceApplicationService:
     ) -> dict[str, Any]:
         tech = self._repo.revoke_technician(ctx, target_user_id)
         notification_hub.evict_user(str(target_user_id))
-        self._audit.record_event(
-            ctx=ctx,
+        record_audit_event(
+            ctx,
             actor_email=principal.email,
             actor_role=self._actor_role_str(principal, ctx),
             action="maintenance.tech_revoked",
@@ -169,8 +167,8 @@ class MaintenanceApplicationService:
             reason=reason,
             requested_duration_hours=requested_duration_hours,
         )
-        self._audit.record_event(
-            ctx=ctx,
+        record_audit_event(
+            ctx,
             actor_email=principal.email,
             actor_role=self._actor_role_str(principal, ctx),
             action="maintenance.access_requested",
@@ -215,8 +213,8 @@ class MaintenanceApplicationService:
             duration_hours=duration_hours,
             review_note=review_note,
         )
-        self._audit.record_event(
-            ctx=ctx,
+        record_audit_event(
+            ctx,
             actor_email=principal.email,
             actor_role=self._actor_role_str(principal, ctx),
             action="maintenance.request_approved",
@@ -260,8 +258,8 @@ class MaintenanceApplicationService:
             reviewer_email=principal.email,
             review_note=review_note,
         )
-        self._audit.record_event(
-            ctx=ctx,
+        record_audit_event(
+            ctx,
             actor_email=principal.email,
             actor_role=self._actor_role_str(principal, ctx),
             action="maintenance.request_rejected",
@@ -300,8 +298,8 @@ class MaintenanceApplicationService:
             reviewer_email=principal.email,
             review_note=review_note,
         )
-        self._audit.record_event(
-            ctx=ctx,
+        record_audit_event(
+            ctx,
             actor_email=principal.email,
             actor_role=self._actor_role_str(principal, ctx),
             action="maintenance.request_revoked",
@@ -347,8 +345,8 @@ class MaintenanceApplicationService:
     ) -> dict[str, Any]:
         grant = self._require_trace_grant(ctx, principal, module_code)
         payload = self._repo.read_module_trace_data(ctx, module_code, limit=limit)
-        self._audit.record_event(
-            ctx=ctx,
+        record_audit_event(
+            ctx,
             actor_email=principal.email,
             actor_role=self._actor_role_str(principal, ctx),
             action="maintenance.trace_read",
@@ -375,8 +373,8 @@ class MaintenanceApplicationService:
     ) -> dict[str, Any]:
         grant = self._require_trace_grant(ctx, principal, module_code)
         payload = self._repo.read_module_trace_logs(ctx, module_code, limit=limit)
-        self._audit.record_event(
-            ctx=ctx,
+        record_audit_event(
+            ctx,
             actor_email=principal.email,
             actor_role=self._actor_role_str(principal, ctx),
             action="maintenance.trace_read",

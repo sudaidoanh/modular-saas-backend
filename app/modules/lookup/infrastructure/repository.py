@@ -19,6 +19,7 @@ from app.shared_kernel.domain.rules import (
     parse_translations_json,
 )
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
 from app.shared_kernel.infrastructure.db.session import company_session
 
 
@@ -479,3 +480,98 @@ class SqlAlchemyLookupRepository:
             return _unlock(conn)
         with company_session(ctx) as session_conn:
             return _unlock(session_conn)
+
+    def list_customer_lookup_orders_paginated(
+        self,
+        ctx: CompanyContext,
+        *,
+        requester_email: str,
+        page: int = 1,
+        page_size: int = 50,
+        conn: Connection | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        offset = (page - 1) * page_size
+
+        def _query(active_conn: Connection) -> tuple[list[dict[str, Any]], int]:
+            if not table_exists(active_conn, ctx.schema_name, "lookup_orders") or not table_exists(
+                active_conn, ctx.schema_name, "lookup_records"
+            ):
+                return [], 0
+            total_count = int(
+                active_conn.execute(
+                    text(
+                        "SELECT COUNT(*) FROM lookup_orders lo "
+                        "WHERE lower(lo.requester_email) = lower(:email) "
+                        "  AND lo.payment_status = 'paid'"
+                    ),
+                    {"email": requester_email},
+                ).scalar_one()
+            )
+            rows = (
+                active_conn.execute(
+                    text(
+                        "SELECT lo.id, lo.record_code, lr.category, lr.subject_name, "
+                        "lr.status_badge, lr.summary, lr.details_json, lo.fee_cents, "
+                        "lo.unlocked_at, lo.created_at "
+                        "FROM lookup_orders lo "
+                        "JOIN lookup_records lr ON lr.record_code = lo.record_code "
+                        "WHERE lower(lo.requester_email) = lower(:email) "
+                        "  AND lo.payment_status = 'paid' "
+                        "ORDER BY lo.created_at DESC, lo.id ASC LIMIT :limit_val OFFSET :offset_val"
+                    ),
+                    {"email": requester_email, "limit_val": page_size, "offset_val": offset},
+                )
+                .mappings()
+                .all()
+            )
+            results: list[dict[str, Any]] = []
+            for row in rows:
+                raw_details = row["details_json"]
+                if isinstance(raw_details, dict):
+                    details: dict[str, Any] = raw_details
+                elif isinstance(raw_details, str):
+                    details = json.loads(raw_details)
+                else:
+                    details = {}
+                results.append(
+                    {
+                        "id": str(row["id"]),
+                        "record_code": str(row["record_code"]),
+                        "category": str(row["category"]),
+                        "subject_name": str(row["subject_name"]),
+                        "status_badge": str(row["status_badge"]),
+                        "summary": str(row["summary"]),
+                        "details": details,
+                        "fee_cents": int(row["fee_cents"]),
+                        "unlocked_at": (
+                            row["unlocked_at"].isoformat()
+                            if row["unlocked_at"] is not None
+                            else None
+                        ),
+                        "created_at": row["created_at"].isoformat(),
+                    }
+                )
+            return results, total_count
+
+        if conn is not None:
+            return _query(conn)
+        with company_session(ctx) as session_conn:
+            return _query(session_conn)
+
+    def count_records(
+        self,
+        ctx: CompanyContext,
+        *,
+        conn: Connection | None = None,
+    ) -> int:
+        def _query(active_conn: Connection) -> int:
+            if not table_exists(active_conn, ctx.schema_name, "lookup_records"):
+                return 0
+            return int(
+                active_conn.execute(text("SELECT COUNT(*) FROM lookup_records")).scalar_one()
+            )
+
+        if conn is not None:
+            return _query(conn)
+        with company_session(ctx) as session_conn:
+            return _query(session_conn)

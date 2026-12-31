@@ -53,9 +53,7 @@ MODULE_LAYER_DIRS: frozenset[str] = frozenset(
 )
 
 STRICT_BOUNDARY_PREFIXES: tuple[str, ...] = (
-    "app/organization/branches/",
-    "app/organization/audit/",
-    "app/organization/identity/",
+    "app/organization/",
     "app/platform/",
 )
 
@@ -63,17 +61,18 @@ NO_RAW_TEXT_FILES: frozenset[str] = frozenset(
     {
         "app/shared_kernel/infrastructure/db/idempotency_repository.py",
         "app/shared_kernel/infrastructure/security/principal_repository.py",
-        "app/organization/branches/infrastructure/repository.py",
-        "app/organization/audit/infrastructure/repository.py",
-        "app/organization/identity/infrastructure/repository.py",
     }
 )
 
 NO_RAW_TEXT_REPO_PREFIXES: tuple[str, ...] = (
-    "app/organization/branches/",
-    "app/organization/audit/",
-    "app/organization/identity/",
+    "app/organization/",
     "app/platform/",
+)
+
+RAW_SQL_PLUMBING_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "app/organization/isolation/infrastructure/repository.py",
+    }
 )
 
 DB_SESSION_ONLY_CALLS: frozenset[str] = frozenset(
@@ -1273,9 +1272,12 @@ def scan_file(path: Path, rel_path: str) -> list[Violation]:
     ):
         violations.extend(_check_module_boundary(imports, norm_rel))
 
-    if norm_rel in NO_RAW_TEXT_FILES or (
-        role == "infrastructure_repository"
-        and any(norm_rel.startswith(prefix) for prefix in NO_RAW_TEXT_REPO_PREFIXES)
+    if norm_rel not in RAW_SQL_PLUMBING_ALLOWLIST and (
+        norm_rel in NO_RAW_TEXT_FILES
+        or (
+            role == "infrastructure_repository"
+            and any(norm_rel.startswith(prefix) for prefix in NO_RAW_TEXT_REPO_PREFIXES)
+        )
     ):
         violations.extend(_check_no_raw_text(tree, imports, symbol_map, norm_rel))
 

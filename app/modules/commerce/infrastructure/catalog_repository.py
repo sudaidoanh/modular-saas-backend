@@ -20,6 +20,7 @@ from app.shared_kernel.domain.rules import (
     parse_translations_json,
 )
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
 from app.shared_kernel.infrastructure.db.session import company_session
 from app.shared_kernel.infrastructure.security.sanitizers import validate_safe_url
 
@@ -717,3 +718,53 @@ class SqlAlchemyCatalogRepository:
             res = conn.execute(text("DELETE FROM products WHERE id = :id"), {"id": product_id})
             if res.rowcount == 0:
                 raise NotFoundError("Product not found")
+
+    def list_public_sitemap_products(
+        self,
+        ctx: CompanyContext,
+        *,
+        conn: Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        def _query(active_conn: Connection) -> list[dict[str, Any]]:
+            if not table_exists(active_conn, ctx.schema_name, "products"):
+                return []
+            rows = (
+                active_conn.execute(
+                    text(
+                        "SELECT sku, created_at FROM products "
+                        "WHERE is_active = TRUE ORDER BY created_at DESC"
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            return [{"sku": str(r["sku"]), "updated_at": r["created_at"].isoformat()} for r in rows]
+
+        if conn is not None:
+            return _query(conn)
+        with company_session(ctx) as session_conn:
+            return _query(session_conn)
+
+    def count_catalog_summary(
+        self,
+        ctx: CompanyContext,
+        *,
+        conn: Connection | None = None,
+    ) -> dict[str, int]:
+        def _query(active_conn: Connection) -> dict[str, int]:
+            categories = (
+                int(active_conn.execute(text("SELECT COUNT(*) FROM categories")).scalar_one())
+                if table_exists(active_conn, ctx.schema_name, "categories")
+                else 0
+            )
+            products = (
+                int(active_conn.execute(text("SELECT COUNT(*) FROM products")).scalar_one())
+                if table_exists(active_conn, ctx.schema_name, "products")
+                else 0
+            )
+            return {"categories": categories, "products": products}
+
+        if conn is not None:
+            return _query(conn)
+        with company_session(ctx) as session_conn:
+            return _query(session_conn)

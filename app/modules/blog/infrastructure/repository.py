@@ -4,7 +4,7 @@ import json
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import RowMapping, text
+from sqlalchemy import Connection, RowMapping, text
 from sqlalchemy.exc import IntegrityError
 
 from app.shared_kernel.domain.exceptions import (
@@ -18,6 +18,7 @@ from app.shared_kernel.domain.rules import (
     parse_translations_json,
 )
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
 from app.shared_kernel.infrastructure.db.session import company_session
 from app.shared_kernel.infrastructure.security.sanitizers import validate_safe_url
 
@@ -295,3 +296,48 @@ class SqlAlchemyBlogRepository:
             )
             if res.rowcount == 0:
                 raise NotFoundError("Blog post not found")
+
+    def list_public_sitemap_posts(
+        self,
+        ctx: CompanyContext,
+        *,
+        conn: Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        def _query(active_conn: Connection) -> list[dict[str, Any]]:
+            if not table_exists(active_conn, ctx.schema_name, "blog_posts"):
+                return []
+            rows = (
+                active_conn.execute(
+                    text(
+                        "SELECT slug, published_at FROM blog_posts "
+                        "WHERE is_published = TRUE ORDER BY published_at DESC"
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            return [
+                {"slug": str(r["slug"]), "published_at": r["published_at"].isoformat()}
+                for r in rows
+            ]
+
+        if conn is not None:
+            return _query(conn)
+        with company_session(ctx) as session_conn:
+            return _query(session_conn)
+
+    def count_posts(
+        self,
+        ctx: CompanyContext,
+        *,
+        conn: Connection | None = None,
+    ) -> int:
+        def _query(active_conn: Connection) -> int:
+            if not table_exists(active_conn, ctx.schema_name, "blog_posts"):
+                return 0
+            return int(active_conn.execute(text("SELECT COUNT(*) FROM blog_posts")).scalar_one())
+
+        if conn is not None:
+            return _query(conn)
+        with company_session(ctx) as session_conn:
+            return _query(session_conn)

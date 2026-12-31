@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from app.organization.audit.infrastructure.repository import SqlAlchemyAuditRepository
+from app.organization.audit.public import record_audit_event
 from app.organization.messaging.infrastructure.repository import (
     SqlAlchemyTenantMessagingRepository,
 )
@@ -16,10 +16,8 @@ class TenantMessagingApplicationService:
     def __init__(
         self,
         repo: SqlAlchemyTenantMessagingRepository | None = None,
-        audit: SqlAlchemyAuditRepository | None = None,
     ) -> None:
         self._repo = repo or SqlAlchemyTenantMessagingRepository()
-        self._audit = audit or SqlAlchemyAuditRepository()
 
     @staticmethod
     def _actor_role_str(principal: AuthPrincipal, ctx: CompanyContext) -> str:
@@ -132,8 +130,8 @@ class TenantMessagingApplicationService:
             priority=priority,
             module_code=module_code,
         )
-        self._audit.record_event(
-            ctx=ctx,
+        record_audit_event(
+            ctx,
             actor_email=principal.email,
             actor_role=self._actor_role_str(principal, ctx),
             action="support.ticket_created",

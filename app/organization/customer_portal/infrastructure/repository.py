@@ -1,14 +1,18 @@
 from __future__ import annotations
 
-import json
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
-from sqlalchemy import bindparam, text
+from sqlalchemy import Connection, case, func, insert, select, update
 
+from app.modules.commerce.public import list_customer_orders_with_items_and_refunds_paginated
+from app.modules.lookup.public import list_customer_lookup_orders_paginated
+from app.organization.branches.public import get_branches_by_ids
+from app.organization.customer_portal.infrastructure.models import CustomerOtpCodeModel
 from app.shared_kernel.domain.constants import ModuleKey
 from app.shared_kernel.domain.value_objects import CompanyContext
-from app.shared_kernel.infrastructure.db.session import company_session, control_session
+from app.shared_kernel.infrastructure.db.orm import orm_session
+from app.shared_kernel.infrastructure.db.session import control_session
 
 
 class SqlAlchemyCustomerPortalRepository:
@@ -18,32 +22,26 @@ class SqlAlchemyCustomerPortalRepository:
         norm_email: str,
         code_hash: str,
     ) -> None:
+        lowered_email = norm_email.lower()
         with control_session() as conn:
-            conn.execute(
-                text(
-                    "UPDATE public.customer_otp_codes "
-                    "SET consumed_at = NOW() "
-                    "WHERE company_id = :cid "
-                    "  AND lower(email) = lower(:email) "
-                    "  AND consumed_at IS NULL"
-                ),
-                {
-                    "cid": ctx.company_id,
-                    "email": norm_email,
-                },
+            db = orm_session(conn)
+            db.execute(
+                update(CustomerOtpCodeModel)
+                .where(
+                    CustomerOtpCodeModel.company_id == ctx.company_id,
+                    func.lower(CustomerOtpCodeModel.email) == lowered_email,
+                    CustomerOtpCodeModel.consumed_at.is_(None),
+                )
+                .values(consumed_at=func.now())
             )
-            conn.execute(
-                text(
-                    "INSERT INTO public.customer_otp_codes "
-                    "(id, company_id, email, code_hash, expires_at) "
-                    "VALUES (:id, :cid, :email, :chash, NOW() + INTERVAL '10 minutes')"
-                ),
-                {
-                    "id": uuid4(),
-                    "cid": ctx.company_id,
-                    "email": norm_email,
-                    "chash": code_hash,
-                },
+            db.execute(
+                insert(CustomerOtpCodeModel).values(
+                    id=uuid4(),
+                    company_id=ctx.company_id,
+                    email=norm_email,
+                    code_hash=code_hash,
+                    expires_at=func.now() + func.make_interval(0, 0, 0, 0, 0, 10, 0),
+                )
             )
 
     def consume_otp_challenge(
@@ -54,62 +52,92 @@ class SqlAlchemyCustomerPortalRepository:
         *,
         max_failed_attempts: int = 5,
     ) -> bool:
+        lowered_email = norm_email.lower()
         with control_session() as conn:
-            consumed = conn.execute(
-                text(
-                    "UPDATE public.customer_otp_codes "
-                    "SET consumed_at = NOW() "
-                    "WHERE id = ("
-                    "    SELECT id FROM public.customer_otp_codes "
-                    "    WHERE company_id = :cid "
-                    "      AND lower(email) = lower(:email) "
-                    "      AND code_hash = :chash "
-                    "      AND consumed_at IS NULL "
-                    "      AND expires_at > NOW() "
-                    "      AND failed_attempts < :max_att "
-                    "    ORDER BY created_at DESC LIMIT 1"
-                    ") "
-                    "AND consumed_at IS NULL "
-                    "AND expires_at > NOW() "
-                    "AND failed_attempts < :max_att_outer "
-                    "RETURNING id"
-                ),
-                {
-                    "cid": ctx.company_id,
-                    "email": norm_email,
-                    "chash": code_hash,
-                    "max_att": max_failed_attempts,
-                    "max_att_outer": max_failed_attempts,
-                },
-            ).first()
+            db = orm_session(conn)
+            latest_match = (
+                select(CustomerOtpCodeModel.id)
+                .where(
+                    CustomerOtpCodeModel.company_id == ctx.company_id,
+                    func.lower(CustomerOtpCodeModel.email) == lowered_email,
+                    CustomerOtpCodeModel.code_hash == code_hash,
+                    CustomerOtpCodeModel.consumed_at.is_(None),
+                    CustomerOtpCodeModel.expires_at > func.now(),
+                    CustomerOtpCodeModel.failed_attempts < max_failed_attempts,
+                )
+                .order_by(CustomerOtpCodeModel.created_at.desc())
+                .limit(1)
+                .scalar_subquery()
+            )
+            consumed = db.scalar(
+                update(CustomerOtpCodeModel)
+                .where(
+                    CustomerOtpCodeModel.id == latest_match,
+                    CustomerOtpCodeModel.consumed_at.is_(None),
+                    CustomerOtpCodeModel.expires_at > func.now(),
+                    CustomerOtpCodeModel.failed_attempts < max_failed_attempts,
+                )
+                .values(consumed_at=func.now())
+                .returning(CustomerOtpCodeModel.id)
+            )
             if consumed is not None:
                 return True
 
-            conn.execute(
-                text(
-                    "UPDATE public.customer_otp_codes "
-                    "SET failed_attempts = failed_attempts + 1, "
-                    "    consumed_at = CASE "
-                    "        WHEN failed_attempts + 1 >= :max_att_lock THEN NOW() "
-                    "        ELSE consumed_at "
-                    "    END "
-                    "WHERE id = ("
-                    "    SELECT id FROM public.customer_otp_codes "
-                    "    WHERE company_id = :cid_fail "
-                    "      AND lower(email) = lower(:email_fail) "
-                    "      AND consumed_at IS NULL "
-                    "      AND expires_at > NOW() "
-                    "    ORDER BY created_at DESC LIMIT 1"
-                    ") "
-                    "AND consumed_at IS NULL"
-                ),
-                {
-                    "cid_fail": ctx.company_id,
-                    "email_fail": norm_email,
-                    "max_att_lock": max_failed_attempts,
-                },
+            latest_active = (
+                select(CustomerOtpCodeModel.id)
+                .where(
+                    CustomerOtpCodeModel.company_id == ctx.company_id,
+                    func.lower(CustomerOtpCodeModel.email) == lowered_email,
+                    CustomerOtpCodeModel.consumed_at.is_(None),
+                    CustomerOtpCodeModel.expires_at > func.now(),
+                )
+                .order_by(CustomerOtpCodeModel.created_at.desc())
+                .limit(1)
+                .scalar_subquery()
+            )
+            db.execute(
+                update(CustomerOtpCodeModel)
+                .where(
+                    CustomerOtpCodeModel.id == latest_active,
+                    CustomerOtpCodeModel.consumed_at.is_(None),
+                )
+                .values(
+                    failed_attempts=CustomerOtpCodeModel.failed_attempts + 1,
+                    consumed_at=case(
+                        (
+                            CustomerOtpCodeModel.failed_attempts + 1 >= max_failed_attempts,
+                            func.now(),
+                        ),
+                        else_=CustomerOtpCodeModel.consumed_at,
+                    ),
+                )
             )
         return False
+
+    def count_active_otp_challenges(
+        self,
+        ctx: CompanyContext,
+        *,
+        conn: Connection | None = None,
+    ) -> int:
+        def _query(active_conn: Connection) -> int:
+            return int(
+                orm_session(active_conn).scalar(
+                    select(func.count())
+                    .select_from(CustomerOtpCodeModel)
+                    .where(
+                        CustomerOtpCodeModel.company_id == ctx.company_id,
+                        CustomerOtpCodeModel.consumed_at.is_(None),
+                        CustomerOtpCodeModel.expires_at > func.now(),
+                    )
+                )
+                or 0
+            )
+
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)
 
     def list_orders(self, ctx: CompanyContext, customer_email: str) -> list[dict[str, Any]]:
         if not ctx.has_module(ModuleKey.COMMERCE):
@@ -127,105 +155,42 @@ class SqlAlchemyCustomerPortalRepository:
     ) -> tuple[list[dict[str, Any]], int]:
         if not ctx.has_module(ModuleKey.COMMERCE):
             return [], 0
-        offset = (page - 1) * page_size
-        with company_session(ctx) as conn:
-            total_count = int(
-                conn.execute(
-                    text("SELECT COUNT(*) FROM orders WHERE lower(customer_email) = lower(:email)"),
-                    {"email": customer_email},
-                ).scalar_one()
-            )
-            order_rows = (
-                conn.execute(
-                    text(
-                        "SELECT o.id, b.name AS branch_name, o.order_number, "
-                        "o.status, o.payment_status, o.total_cents, o.refunded_cents, "
-                        "o.currency, o.created_at "
-                        "FROM orders o "
-                        "JOIN branches b ON b.id = o.branch_id "
-                        "WHERE lower(o.customer_email) = lower(:email) "
-                        "ORDER BY o.created_at DESC, o.id ASC LIMIT :limit_val OFFSET :offset_val"
-                    ),
-                    {"email": customer_email, "limit_val": page_size, "offset_val": offset},
-                )
-                .mappings()
-                .all()
-            )
-            if not order_rows:
-                return [], total_count
+        raw_orders, total_count = list_customer_orders_with_items_and_refunds_paginated(
+            ctx,
+            customer_email=customer_email,
+            page=page,
+            page_size=page_size,
+        )
+        if not raw_orders:
+            return [], total_count
 
-            order_ids = [r["id"] for r in order_rows]
-
-            item_rows = (
-                conn.execute(
-                    text(
-                        "SELECT id, order_id, product_id, product_name, sku, quantity, "
-                        "unit_price_cents "
-                        "FROM order_items "
-                        "WHERE order_id IN :oids "
-                        "ORDER BY id ASC"
-                    ).bindparams(bindparam("oids", expanding=True)),
-                    {"oids": order_ids},
-                )
-                .mappings()
-                .all()
-            )
-
-            refund_rows = (
-                conn.execute(
-                    text(
-                        "SELECT order_id, amount_cents, reason, created_at "
-                        "FROM order_refunds "
-                        "WHERE order_id IN :oids "
-                        "ORDER BY created_at DESC"
-                    ).bindparams(bindparam("oids", expanding=True)),
-                    {"oids": order_ids},
-                )
-                .mappings()
-                .all()
-            )
-
-        items_by_order: dict[str, list[dict[str, Any]]] = {}
-        for item in item_rows:
-            oid_str = str(item["order_id"])
-            items_by_order.setdefault(oid_str, []).append(
-                {
-                    "id": str(item["id"]),
-                    "product_id": str(item["product_id"]) if item["product_id"] else None,
-                    "product_name": str(item["product_name"]),
-                    "sku": str(item["sku"]),
-                    "quantity": int(item["quantity"]),
-                    "unit_price_cents": int(item["unit_price_cents"]),
-                }
-            )
-
-        refunds_by_order: dict[str, list[dict[str, Any]]] = {}
-        for ref in refund_rows:
-            oid_str = str(ref["order_id"])
-            refunds_by_order.setdefault(oid_str, []).append(
-                {
-                    "amount_cents": int(ref["amount_cents"]),
-                    "reason": str(ref["reason"]),
-                    "created_at": ref["created_at"].isoformat(),
-                }
-            )
+        branch_ids = [
+            UUID(str(o["branch_id"])) for o in raw_orders if o.get("branch_id") is not None
+        ]
+        branch_map = get_branches_by_ids(ctx, branch_ids) if branch_ids else {}
 
         result: list[dict[str, Any]] = []
-        for row in order_rows:
-            oid_str = str(row["id"])
+        for order in raw_orders:
+            raw_bid = order.get("branch_id")
+            bid_uuid = UUID(str(raw_bid)) if raw_bid is not None else None
+            branch_name = (
+                str(branch_map[bid_uuid]["name"])
+                if bid_uuid is not None and bid_uuid in branch_map
+                else ""
+            )
             result.append(
                 {
-                    "id": oid_str,
-                    "order_number": str(row["order_number"]),
-                    "branch_name": str(row["branch_name"]),
-                    "status": str(row["status"]),
-                    "payment_status": str(row["payment_status"]),
-                    "total_cents": int(row["total_cents"]),
-                    "refunded_cents": int(row["refunded_cents"]),
-                    "currency": str(row["currency"]),
-                    "created_at": row["created_at"].isoformat(),
-                    "items": items_by_order.get(oid_str, []),
-                    "refunds": refunds_by_order.get(oid_str, []),
+                    "id": str(order["id"]),
+                    "order_number": str(order["order_number"]),
+                    "branch_name": branch_name,
+                    "status": str(order["status"]),
+                    "payment_status": str(order["payment_status"]),
+                    "total_cents": int(order["total_cents"]),
+                    "refunded_cents": int(order["refunded_cents"]),
+                    "currency": str(order["currency"]),
+                    "created_at": str(order["created_at"]),
+                    "items": list(order.get("items", [])),
+                    "refunds": list(order.get("refunds", [])),
                 }
             )
         return result, total_count
@@ -246,60 +211,9 @@ class SqlAlchemyCustomerPortalRepository:
     ) -> tuple[list[dict[str, Any]], int]:
         if not ctx.has_module(ModuleKey.LOOKUP):
             return [], 0
-        offset = (page - 1) * page_size
-        with company_session(ctx) as conn:
-            total_count = int(
-                conn.execute(
-                    text(
-                        "SELECT COUNT(*) FROM lookup_orders lo "
-                        "WHERE lower(lo.requester_email) = lower(:email) "
-                        "  AND lo.payment_status = 'paid'"
-                    ),
-                    {"email": customer_email},
-                ).scalar_one()
-            )
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT lo.id, lo.record_code, lr.category, lr.subject_name, "
-                        "lr.status_badge, lr.summary, lr.details_json, lo.fee_cents, "
-                        "lo.unlocked_at, lo.created_at "
-                        "FROM lookup_orders lo "
-                        "JOIN lookup_records lr ON lr.record_code = lo.record_code "
-                        "WHERE lower(lo.requester_email) = lower(:email) "
-                        "  AND lo.payment_status = 'paid' "
-                        "ORDER BY lo.created_at DESC, lo.id ASC LIMIT :limit_val OFFSET :offset_val"
-                    ),
-                    {"email": customer_email, "limit_val": page_size, "offset_val": offset},
-                )
-                .mappings()
-                .all()
-            )
-
-        results: list[dict[str, Any]] = []
-        for row in rows:
-            raw_details = row["details_json"]
-            if isinstance(raw_details, dict):
-                details: dict[str, Any] = raw_details
-            elif isinstance(raw_details, str):
-                details = json.loads(raw_details)
-            else:
-                details = {}
-
-            results.append(
-                {
-                    "id": str(row["id"]),
-                    "record_code": str(row["record_code"]),
-                    "category": str(row["category"]),
-                    "subject_name": str(row["subject_name"]),
-                    "status_badge": str(row["status_badge"]),
-                    "summary": str(row["summary"]),
-                    "details": details,
-                    "fee_cents": int(row["fee_cents"]),
-                    "unlocked_at": (
-                        row["unlocked_at"].isoformat() if row["unlocked_at"] is not None else None
-                    ),
-                    "created_at": row["created_at"].isoformat(),
-                }
-            )
-        return results, total_count
+        return list_customer_lookup_orders_paginated(
+            ctx,
+            requester_email=customer_email,
+            page=page,
+            page_size=page_size,
+        )

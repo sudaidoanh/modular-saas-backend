@@ -875,6 +875,167 @@ class SqlAlchemyIdentityRepository:
         with control_session() as session_conn:
             return _query(session_conn)
 
+    def list_active_company_members(
+        self,
+        company_id: UUID,
+        *,
+        exclude_temp_maintenance: bool = False,
+        conn: Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        def _query(active_conn: Connection) -> list[dict[str, Any]]:
+            db = orm_session(active_conn)
+            stmt = (
+                select(CompanyMembershipModel, UserModel)
+                .join(UserModel, UserModel.id == CompanyMembershipModel.user_id)
+                .where(
+                    CompanyMembershipModel.company_id == company_id,
+                    UserModel.is_platform_admin.is_(False),
+                    CompanyMembershipModel.revoked_at.is_(None),
+                    or_(
+                        CompanyMembershipModel.expires_at.is_(None),
+                        CompanyMembershipModel.expires_at > func.now(),
+                    ),
+                )
+            )
+            if exclude_temp_maintenance:
+                stmt = stmt.where(
+                    CompanyMembershipModel.is_temp_maintenance.is_(False),
+                    CompanyMembershipModel.role != Role.MAINTENANCE_TECH.value,
+                )
+            rows = db.execute(stmt.order_by(UserModel.full_name.asc(), UserModel.email.asc())).all()
+            return [
+                {
+                    "user_id": str(u.id),
+                    "email": str(u.email),
+                    "full_name": str(u.full_name),
+                    "role": str(m.role),
+                    "is_temp_maintenance": bool(m.is_temp_maintenance),
+                }
+                for m, u in rows
+            ]
+
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)
+
+    def get_active_company_member(
+        self,
+        company_id: UUID,
+        user_id: UUID,
+        *,
+        exclude_temp_maintenance: bool = False,
+        conn: Connection | None = None,
+    ) -> dict[str, Any] | None:
+        def _query(active_conn: Connection) -> dict[str, Any] | None:
+            db = orm_session(active_conn)
+            stmt = (
+                select(CompanyMembershipModel, UserModel)
+                .join(UserModel, UserModel.id == CompanyMembershipModel.user_id)
+                .where(
+                    CompanyMembershipModel.company_id == company_id,
+                    CompanyMembershipModel.user_id == user_id,
+                    UserModel.is_platform_admin.is_(False),
+                    CompanyMembershipModel.revoked_at.is_(None),
+                    or_(
+                        CompanyMembershipModel.expires_at.is_(None),
+                        CompanyMembershipModel.expires_at > func.now(),
+                    ),
+                )
+            )
+            if exclude_temp_maintenance:
+                stmt = stmt.where(
+                    CompanyMembershipModel.is_temp_maintenance.is_(False),
+                    CompanyMembershipModel.role != Role.MAINTENANCE_TECH.value,
+                )
+            row = db.execute(stmt).first()
+            if row is None:
+                return None
+            m, u = row
+            return {
+                "user_id": str(u.id),
+                "email": str(u.email),
+                "full_name": str(u.full_name),
+                "role": str(m.role),
+                "is_temp_maintenance": bool(m.is_temp_maintenance),
+            }
+
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)
+
+    def update_temp_maintenance_expiry(
+        self,
+        company_id: UUID,
+        user_id: UUID,
+        *,
+        expires_at: datetime,
+        conn: Connection | None = None,
+    ) -> dict[str, Any] | None:
+        def _update(active_conn: Connection) -> dict[str, Any] | None:
+            db = orm_session(active_conn)
+            updated = db.scalar(
+                update(CompanyMembershipModel)
+                .where(
+                    CompanyMembershipModel.company_id == company_id,
+                    CompanyMembershipModel.user_id == user_id,
+                    or_(
+                        CompanyMembershipModel.role == Role.MAINTENANCE_TECH.value,
+                        CompanyMembershipModel.is_temp_maintenance.is_(True),
+                    ),
+                )
+                .values(expires_at=expires_at, revoked_at=None)
+                .returning(CompanyMembershipModel)
+            )
+            if updated is None:
+                return None
+            user = db.scalars(select(UserModel).where(UserModel.id == user_id)).one()
+            db_now: datetime = active_conn.execute(select(func.now())).scalar_one()
+            return _serialize_temp_membership(updated, user, db_now)
+
+        if conn is not None:
+            return _update(conn)
+        with control_session() as session_conn:
+            return _update(session_conn)
+
+    def get_company_membership(
+        self,
+        company_id: UUID,
+        user_id: UUID,
+        *,
+        conn: Connection | None = None,
+    ) -> dict[str, Any] | None:
+        def _query(active_conn: Connection) -> dict[str, Any] | None:
+            db = orm_session(active_conn)
+            membership = db.scalar(
+                select(CompanyMembershipModel).where(
+                    CompanyMembershipModel.company_id == company_id,
+                    CompanyMembershipModel.user_id == user_id,
+                )
+            )
+            if membership is None:
+                return None
+            db_now: datetime = active_conn.execute(select(func.now())).scalar_one()
+            is_revoked = membership.revoked_at is not None
+            is_expired = membership.expires_at is not None and membership.expires_at <= db_now
+            return {
+                "user_id": str(membership.user_id),
+                "company_id": str(membership.company_id),
+                "role": str(membership.role),
+                "is_temp_maintenance": bool(membership.is_temp_maintenance),
+                "expires_at": membership.expires_at.isoformat() if membership.expires_at else None,
+                "revoked_at": membership.revoked_at.isoformat() if membership.revoked_at else None,
+                "is_revoked": is_revoked,
+                "is_expired": is_expired,
+                "is_inactive": is_revoked or is_expired,
+            }
+
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)
+
     def list_platform_admins(
         self,
         *,

@@ -44,6 +44,14 @@ def ensure_default_branch(
     return SqlAlchemyBranchRepository().ensure_default_branch(ctx, conn=conn)
 
 
+def list_branches(
+    ctx: CompanyContext,
+    *,
+    conn: Connection | None = None,
+) -> list[dict[str, Any]]:
+    return SqlAlchemyBranchRepository().list_branches(ctx, conn=conn)
+
+
 def list_active_branches(
     ctx: CompanyContext,
     *,

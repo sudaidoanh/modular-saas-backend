@@ -151,3 +151,11 @@ def post_subscription_payment_journal(
         ],
         conn=conn,
     )
+
+
+def count_journal_entries(
+    ctx: CompanyContext,
+    *,
+    conn: Connection | None = None,
+) -> int:
+    return SqlAlchemyAccountingRepository().count_journal_entries(ctx, conn=conn)
