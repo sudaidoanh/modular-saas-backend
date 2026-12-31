@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import contextlib
+import errno
+import hashlib
 import json
 import os
 import sys
@@ -17,6 +19,7 @@ from app.shared_kernel.domain.ports import QueueMessage, StoredObject
 
 _PATH_LOCKS_GUARD = threading.Lock()
 _PATH_LOCKS: dict[str, threading.RLock] = {}
+_THREAD_HELD_LOCKS = threading.local()
 _FILE_LOCK_TIMEOUT_SECONDS = 30.0
 
 
@@ -30,61 +33,99 @@ def _lock_for_path(path: Path) -> threading.RLock:
         return lock
 
 
+def _lock_file_path(lock_dir: Path, target: Path) -> Path:
+    """Derive a collision-free lock file path inside a reserved ``_locks`` directory."""
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(str(target.resolve()).encode("utf-8")).hexdigest()[:32]
+    return lock_dir / f"{digest}.lock"
+
+
+def _held_lock_counts() -> dict[str, int]:
+    counts: dict[str, int] | None = getattr(_THREAD_HELD_LOCKS, "counts", None)
+    if counts is None:
+        counts = {}
+        _THREAD_HELD_LOCKS.counts = counts
+    return counts
+
+
 @contextlib.contextmanager
 def _interprocess_file_lock(
-    target: Path, timeout_seconds: float = _FILE_LOCK_TIMEOUT_SECONDS
+    lock_dir: Path,
+    target: Path,
+    timeout_seconds: float = _FILE_LOCK_TIMEOUT_SECONDS,
 ) -> Iterator[None]:
-    """Serialize both threads (RLock) and OS processes (fcntl/msvcrt) via a sidecar .lock file.
+    """Re-entrant thread + OS inter-process exclusive lock backed by a reserved lock file.
 
-    Locking a persistent companion ``<name>.lock`` file rather than ``target`` itself ensures
-    atomic ``os.replace(tmp, target)`` never swaps the locked inode on POSIX or triggers
-    ``PermissionError`` on Windows.
+    Stores lock files in ``lock_dir`` using a SHA-256 hash of ``target`` so user object keys
+    ending in ``.lock`` can never collide with lock files, and ``os.replace(tmp, target)``
+    never swaps the locked inode on POSIX or triggers ``PermissionError`` on Windows.
     """
-    target.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = target.with_name(f"{target.name}.lock")
-    with _lock_for_path(lock_path), open(lock_path, "a+b") as fh:
-        if sys.platform == "win32":
-            import msvcrt
+    lock_path = _lock_file_path(lock_dir, target)
+    lock_key = str(lock_path.resolve())
+    counts = _held_lock_counts()
 
-            fh.seek(0, os.SEEK_END)
-            if fh.tell() == 0:
-                fh.write(b"0")
-                fh.flush()
-            deadline = time.monotonic() + timeout_seconds
-            while True:
-                try:
+    with _lock_for_path(lock_path):
+        depth = counts.get(lock_key, 0)
+        if depth > 0:
+            counts[lock_key] = depth + 1
+            try:
+                yield
+            finally:
+                counts[lock_key] = depth
+            return
+
+        with open(lock_path, "a+b") as fh:
+            if sys.platform == "win32":
+                import msvcrt
+
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() == 0:
                     fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError as exc:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(
-                            f"Timed out waiting for inter-process file lock on {lock_path}"
-                        ) from exc
-                    time.sleep(0.005)
-            try:
-                yield
-            finally:
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            deadline = time.monotonic() + timeout_seconds
-            while True:
+                    fh.write(b"0")
+                    fh.flush()
+                deadline = time.monotonic() + timeout_seconds
+                while True:
+                    try:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError as exc:
+                        if exc.errno not in (errno.EACCES, errno.EDEADLK):
+                            raise
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"Timed out waiting for inter-process file lock on {lock_path}"
+                            ) from exc
+                        time.sleep(0.005)
+                counts[lock_key] = 1
                 try:
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError as exc:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(
-                            f"Timed out waiting for inter-process file lock on {lock_path}"
-                        ) from exc
-                    time.sleep(0.005)
-            try:
-                yield
-            finally:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    yield
+                finally:
+                    counts.pop(lock_key, None)
+                    with contextlib.suppress(OSError):
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                deadline = time.monotonic() + timeout_seconds
+                while True:
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError as exc:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"Timed out waiting for inter-process file lock on {lock_path}"
+                            ) from exc
+                        time.sleep(0.005)
+                counts[lock_key] = 1
+                try:
+                    yield
+                finally:
+                    counts.pop(lock_key, None)
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 def _atomic_write_bytes(target: Path, data: bytes) -> None:
@@ -115,6 +156,7 @@ class LocalObjectStorageAdapter:
     def __init__(self, base_dir: str) -> None:
         self.base_path = Path(base_dir)
         self.base_path.mkdir(parents=True, exist_ok=True)
+        self._lock_dir = self.base_path / "_locks"
 
     def _resolve(self, bucket_kind: str, key: str) -> Path:
         safe_key = key.lstrip("/").replace("..", "")
@@ -126,7 +168,7 @@ class LocalObjectStorageAdapter:
         self, bucket_kind: str, key: str, data: bytes, content_type: str = "text/csv"
     ) -> StoredObject:
         target = self._resolve(bucket_kind, key)
-        with _interprocess_file_lock(target):
+        with _interprocess_file_lock(self._lock_dir, target):
             _atomic_write_bytes(target, data)
         return StoredObject(
             bucket=f"local-{bucket_kind}",
@@ -139,7 +181,7 @@ class LocalObjectStorageAdapter:
 
     def get_object(self, bucket_kind: str, key: str) -> bytes:
         target = self._resolve(bucket_kind, key)
-        with _interprocess_file_lock(target):
+        with _interprocess_file_lock(self._lock_dir, target):
             return target.read_bytes()
 
     def health_info(self) -> dict[str, Any]:
@@ -152,12 +194,13 @@ class LocalQueueAdapter:
     def __init__(self, base_dir: str) -> None:
         self.queue_dir = Path(base_dir) / "_queues"
         self.queue_dir.mkdir(parents=True, exist_ok=True)
+        self._lock_dir = self.queue_dir / "_locks"
 
     def _file(self, name: str) -> Path:
         return self.queue_dir / f"{name}.json"
 
     def _lock(self, name: str) -> contextlib.AbstractContextManager[None]:
-        return _interprocess_file_lock(self._file(name))
+        return _interprocess_file_lock(self._lock_dir, self._file(name))
 
     def _load(self, name: str) -> list[dict[str, Any]]:
         path = self._file(name)

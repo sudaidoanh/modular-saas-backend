@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import contextlib
 import logging
+import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from sqlalchemy import Connection, text
+from sqlalchemy import Connection, create_engine, text
+from sqlalchemy.pool import NullPool
 
 from app.shared_kernel.domain.constants import APP_RUNTIME_ROLE, DB_OWNER_ROLE
 from app.shared_kernel.domain.exceptions import TenantIsolationError
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.config import get_settings
 from app.shared_kernel.infrastructure.db.company_ddl import assert_safe_schema_name
 from app.shared_kernel.infrastructure.db.engine import (
     get_admin_engine,
@@ -19,6 +24,15 @@ from app.shared_kernel.infrastructure.db.engine import (
 )
 
 logger = logging.getLogger(__name__)
+_ADVISORY_THREAD_LOCKS = threading.local()
+
+
+def _held_advisory_locks() -> dict[str, int]:
+    held: dict[str, int] | None = getattr(_ADVISORY_THREAD_LOCKS, "held", None)
+    if held is None:
+        held = {}
+        _ADVISORY_THREAD_LOCKS.held = held
+    return held
 
 
 def _flush_pending_cache_invalidations(pending: list[tuple[str, str, str]]) -> None:
@@ -62,41 +76,78 @@ def owner_transaction() -> Iterator[Connection]:
 
 
 @contextmanager
-def owner_advisory_lock(lock_name: str, *, blocking: bool = False) -> Iterator[bool]:
-    """Acquire a session-level PostgreSQL advisory lock on a dedicated msb_owner connection.
+def owner_advisory_lock(
+    lock_name: str,
+    *,
+    blocking: bool = False,
+    timeout_seconds: float = 60.0,
+    reentrant: bool = False,
+) -> Iterator[bool]:
+    """Acquire a 64-bit PostgreSQL advisory lock on an isolated non-pooled msb_owner connection.
 
-    When blocking=False (default), uses pg_try_advisory_lock and yields True if acquired or
-    False if another worker currently holds the lock.
-    When blocking=True, uses pg_advisory_lock to serialize concurrent workers (e.g. startup
-    migrations/seeding) and yields True once acquired.
-    Always unlocks on the same connection in finally so pooled connections never leak locks.
+    Uses a dedicated ``NullPool`` connection so waiting callers never starve the main
+    ``msb_owner`` connection pool.
+
+    When ``blocking=False`` (default), tries once via ``pg_try_advisory_lock`` and yields False
+    if another connection holds the lock.
+    When ``blocking=True``, polls ``pg_try_advisory_lock`` up to ``timeout_seconds`` before
+    raising ``TimeoutError``.
+    When ``reentrant=True``, nested acquisitions of the same lock name on the same thread
+    succeed immediately instead of contending with the outer session.
     """
-    with get_owner_engine().connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
-        db_user = str(conn.execute(text("SELECT current_user")).scalar_one())
-        if db_user != DB_OWNER_ROLE:
-            raise TenantIsolationError(f"Fail-closed: expected role {DB_OWNER_ROLE}, got {db_user}")
-        acquired = False
-        if blocking:
-            conn.execute(
-                text("SELECT pg_advisory_lock(hashtext(:lock_name))"),
-                {"lock_name": lock_name},
-            )
-            acquired = True
-        else:
-            acquired = bool(
-                conn.execute(
-                    text("SELECT pg_try_advisory_lock(hashtext(:lock_name))"),
-                    {"lock_name": lock_name},
-                ).scalar_one()
-            )
+    held = _held_advisory_locks()
+    depth = held.get(lock_name, 0)
+    if reentrant and depth > 0:
+        held[lock_name] = depth + 1
         try:
-            yield acquired
+            yield True
         finally:
-            if acquired:
-                conn.execute(
-                    text("SELECT pg_advisory_unlock(hashtext(:lock_name))"),
-                    {"lock_name": lock_name},
+            held[lock_name] = depth
+        return
+
+    engine = create_engine(get_settings().owner_database_url, poolclass=NullPool, future=True)
+    try:
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            db_user = str(conn.execute(text("SELECT current_user")).scalar_one())
+            if db_user != DB_OWNER_ROLE:
+                raise TenantIsolationError(
+                    f"Fail-closed: expected role {DB_OWNER_ROLE}, got {db_user}"
                 )
+            acquired = False
+            deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+            while True:
+                acquired = bool(
+                    conn.execute(
+                        text("SELECT pg_try_advisory_lock(hashtextextended(:lock_name, 0))"),
+                        {"lock_name": lock_name},
+                    ).scalar_one()
+                )
+                if acquired or not blocking:
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Timed out after {timeout_seconds}s waiting for advisory lock "
+                        f"'{lock_name}'"
+                    )
+                time.sleep(0.02)
+
+            if acquired:
+                held[lock_name] = depth + 1
+            try:
+                yield acquired
+            finally:
+                if acquired:
+                    if depth == 0:
+                        held.pop(lock_name, None)
+                    else:
+                        held[lock_name] = depth
+                    with contextlib.suppress(Exception):
+                        conn.execute(
+                            text("SELECT pg_advisory_unlock(hashtextextended(:lock_name, 0))"),
+                            {"lock_name": lock_name},
+                        )
+    finally:
+        engine.dispose()
 
 
 @contextmanager

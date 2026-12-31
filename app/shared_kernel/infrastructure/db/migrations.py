@@ -281,7 +281,7 @@ def _resolve_company_modules_to_migrate(
 def run_all_migrations(*, acquire_lock: bool = True) -> dict[str, Any]:
     """Apply public control migrations (msb_admin) and tenant module schemas (msb_owner)."""
     if acquire_lock:
-        with owner_advisory_lock(SCHEMA_BOOTSTRAP_ADVISORY_LOCK, blocking=True):
+        with owner_advisory_lock(SCHEMA_BOOTSTRAP_ADVISORY_LOCK, blocking=True, reentrant=True):
             return run_all_migrations(acquire_lock=False)
 
     ctrl_res = run_control_migrations()

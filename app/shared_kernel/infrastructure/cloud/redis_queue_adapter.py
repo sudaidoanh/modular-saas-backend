@@ -24,11 +24,15 @@ local ids = redis.call('LRANGE', KEYS[1], 0, limit - 1)
 if #ids == 0 then
     return {}
 end
-local payloads = redis.call('HMGET', KEYS[2], unpack(ids))
 local out = {}
-for i = 1, #ids do
-    if payloads[i] then
-        table.insert(out, payloads[i])
+local chunk_size = 500
+for start_idx = 1, #ids, chunk_size do
+    local end_idx = math.min(start_idx + chunk_size - 1, #ids)
+    local payloads = redis.call('HMGET', KEYS[2], unpack(ids, start_idx, end_idx))
+    for i = 1, #payloads do
+        if payloads[i] then
+            table.insert(out, payloads[i])
+        end
     end
 end
 return out
@@ -42,7 +46,7 @@ return removed
 
 
 class RedisQueueAdapter:
-    """Multi-worker / multi-node Redis-backed QueuePort using atomic Lua operations."""
+    """Multi-worker / multi-node Redis-backed QueuePort using Cluster-safe atomic Lua scripts."""
 
     provider_name = "redis"
 
@@ -54,13 +58,14 @@ class RedisQueueAdapter:
         self._ack_script = client.register_script(_ACK_LUA)
 
     def _ids_key(self, lane: str) -> str:
-        return f"{self._prefix}:queue:{lane}:ids"
+        # Hash-tag by lane so KEYS[1] and KEYS[2] map to the same Redis Cluster slot
+        return f"{self._prefix}:queue:{{{lane}}}:ids"
 
     def _payloads_key(self, lane: str) -> str:
-        return f"{self._prefix}:queue:{lane}:payloads"
+        return f"{self._prefix}:queue:{{{lane}}}:payloads"
 
     def _dlq_key(self, lane: str) -> str:
-        return f"{self._prefix}:queue:{lane}:dlq"
+        return f"{self._prefix}:queue:{{{lane}}}:dlq"
 
     def enqueue(self, lane: str, payload: dict[str, Any]) -> str:
         msg_id = str(uuid4())

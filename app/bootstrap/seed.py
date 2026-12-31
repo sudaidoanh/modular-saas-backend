@@ -963,7 +963,7 @@ def backfill_branch_inventory(ctx: CompanyContext) -> None:
 
 def bootstrap_and_seed() -> None:
     # Serialize startup migrations & idempotent seeding across multi-worker processes
-    with owner_advisory_lock(SCHEMA_BOOTSTRAP_ADVISORY_LOCK, blocking=True):
+    with owner_advisory_lock(SCHEMA_BOOTSTRAP_ADVISORY_LOCK, blocking=True, reentrant=True):
         _bootstrap_and_seed_locked()
 
 

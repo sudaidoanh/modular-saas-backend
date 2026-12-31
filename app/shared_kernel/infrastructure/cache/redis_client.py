@@ -6,7 +6,7 @@ import threading
 
 import redis
 
-from app.shared_kernel.infrastructure.config import get_settings
+from app.shared_kernel.infrastructure.config import Settings, get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +64,35 @@ def get_redis_client() -> redis.Redis | None:
             _redis_client = None
             _configured_url = None
             return None
+
+
+def create_redis_client_for_settings(settings: Settings) -> redis.Redis | None:
+    """Return a Redis client bound to ``settings.redis_url``, or None if unset/invalid.
+
+    Reuses the process-wide singleton pool when ``settings.redis_url`` matches the active
+    global settings URL; otherwise creates an isolated client honoring ``settings``.
+    """
+    raw_url = (settings.redis_url or "").strip()
+    if not raw_url:
+        return None
+
+    global_url = (get_settings().redis_url or "").strip()
+    if raw_url == global_url:
+        return get_redis_client()
+
+    try:
+        pool = redis.ConnectionPool.from_url(
+            raw_url,
+            max_connections=max(1, int(settings.redis_max_connections)),
+            socket_timeout=float(settings.redis_socket_timeout_seconds),
+            socket_connect_timeout=float(settings.redis_socket_timeout_seconds),
+            decode_responses=True,
+            health_check_interval=30,
+        )
+        return redis.Redis(connection_pool=pool)
+    except Exception:
+        logger.warning("Failed to initialize Redis client for explicit settings", exc_info=True)
+        return None
 
 
 def ping_redis() -> bool:
