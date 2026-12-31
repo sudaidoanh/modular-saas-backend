@@ -1,21 +1,24 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import Connection, bindparam, text
+from sqlalchemy import Connection, func, or_, select, update
+from sqlalchemy.sql.elements import ColumnElement
 
-from app.modules.accounting.infrastructure.repository import SqlAlchemyAccountingRepository
-from app.organization.audit.infrastructure.repository import (
-    SqlAlchemyAuditRepository,
-    SqlAlchemyOutboxRepository,
+from app.modules.accounting import public as accounting_public
+from app.modules.commerce.infrastructure.models import (
+    OrderItemModel,
+    OrderModel,
+    OrderRefundModel,
+    ProductModel,
 )
-from app.organization.branches.infrastructure.repository import SqlAlchemyBranchRepository
-from app.platform.billing.infrastructure.repository import (
-    SqlAlchemyBillingRepository,
-    calculate_commission_cents,
-)
+from app.modules.inventory import public as inventory_public
+from app.organization.audit import public as audit_public
+from app.organization.branches import public as branches_public
+from app.platform.billing import public as billing_public
 from app.shared_kernel.domain.constants import (
     DEFAULT_CURRENCY,
     PLATFORM_COMMISSION_RATE_BPS,
@@ -26,6 +29,7 @@ from app.shared_kernel.domain.constants import (
 )
 from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError, ValidationError
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
 from app.shared_kernel.infrastructure.db.session import company_session
 
@@ -37,7 +41,48 @@ def _parse_uuid(value: str, field_name: str) -> UUID:
         raise ValidationError(f"Invalid {field_name}: '{value}'") from exc
 
 
+def _resolve_default_branch_id(ctx: CompanyContext, conn: Connection) -> UUID:
+    default_branch = branches_public.get_default_branch(ctx, conn=conn)
+    if default_branch is None:
+        raise ValidationError("Company has no active branches configured")
+    return UUID(str(default_branch["id"]))
+
+
 class SqlAlchemyOrderRepository:
+    @staticmethod
+    def _serialize_order_summary(model: OrderModel, branch_name: str) -> dict[str, Any]:
+        return {
+            "id": str(model.id),
+            "branch_id": str(model.branch_id),
+            "branch_name": branch_name,
+            "order_number": str(model.order_number),
+            "customer_email": str(model.customer_email),
+            "customer_name": str(model.customer_name),
+            "status": str(model.status),
+            "payment_status": str(model.payment_status),
+            "total_cents": int(model.total_cents),
+            "commission_cents": int(model.commission_cents),
+            "refunded_cents": int(model.refunded_cents),
+            "currency": str(model.currency),
+            "notes": str(model.notes),
+            "version_lock": int(model.version_lock),
+            "created_at": model.created_at.isoformat(),
+        }
+
+    @staticmethod
+    def _serialize_refund(model: OrderRefundModel) -> dict[str, Any]:
+        return {
+            "id": str(model.id),
+            "order_id": str(model.order_id),
+            "branch_id": str(model.branch_id),
+            "amount_cents": int(model.amount_cents),
+            "commission_reversal_cents": int(model.commission_reversal_cents),
+            "reason": str(model.reason),
+            "restock_items": bool(model.restock_items),
+            "refunded_by_email": str(model.refunded_by_email),
+            "created_at": model.created_at.isoformat(),
+        }
+
     def create_order(
         self,
         ctx: CompanyContext,
@@ -48,11 +93,7 @@ class SqlAlchemyOrderRepository:
     ) -> dict[str, Any]:
         if not items:
             raise ValidationError("Order must contain at least one item")
-        resolved_branch = (
-            _parse_uuid(branch_id, "branch_id")
-            if branch_id
-            else SqlAlchemyBranchRepository().get_default_branch_id(ctx)
-        )
+        explicit_branch = _parse_uuid(branch_id, "branch_id") if branch_id else None
         parsed_items: list[tuple[UUID, int]] = []
         qty_by_product: dict[UUID, int] = {}
         for item in items:
@@ -66,120 +107,102 @@ class SqlAlchemyOrderRepository:
         order_id = uuid4()
         order_number = f"ORD-{ctx.slug[:4].upper()}-{str(order_id)[:6].upper()}"
         intent_id = f"pi_order_{str(uuid4())[:12]}"
+        clean_email = customer_email.strip()
+        clean_name = customer_name.strip()
 
         with company_session(ctx) as conn:
-            prod_by_id: dict[UUID, Any] = {}
-            has_branch_inv: dict[UUID, bool] = {}
+            resolved_branch = explicit_branch or _resolve_default_branch_id(ctx, conn)
+            db = orm_session(conn)
+            prod_by_id: dict[UUID, ProductModel] = {}
+            sorted_pids = sorted(qty_by_product.keys())
 
-            # Lock products and branch_inventory in deterministic UUID order to prevent deadlocks
-            for pid in sorted(qty_by_product.keys()):
+            # Lock products in deterministic UUID order to prevent deadlocks
+            for pid in sorted_pids:
                 needed_qty = qty_by_product[pid]
-                prod = (
-                    conn.execute(
-                        text(
-                            "SELECT id, name, sku, price_cents, stock_qty "
-                            "FROM products WHERE id = :pid FOR UPDATE"
-                        ),
-                        {"pid": pid},
-                    )
-                    .mappings()
-                    .first()
+                prod = db.scalar(
+                    select(ProductModel).where(ProductModel.id == pid).with_for_update()
                 )
-                if not prod:
+                if prod is None:
                     raise NotFoundError(f"Product {pid} not found")
-
-                branch_inv = None
-                if ctx.has_module(ModuleKey.INVENTORY):
-                    branch_inv = (
-                        conn.execute(
-                            text(
-                                "SELECT id, stock_qty FROM branch_inventory "
-                                "WHERE branch_id = :bid AND product_id = :pid FOR UPDATE"
-                            ),
-                            {"bid": resolved_branch, "pid": pid},
-                        )
-                        .mappings()
-                        .first()
-                    )
-                if branch_inv is not None and int(branch_inv["stock_qty"]) < needed_qty:
-                    raise ValidationError(f"Insufficient branch stock for {prod['name']}")
-                if int(prod["stock_qty"]) < needed_qty:
-                    raise ValidationError(f"Insufficient stock for {prod['name']}")
-
+                if int(prod.stock_qty) < needed_qty:
+                    raise ValidationError(f"Insufficient stock for {prod.name}")
                 prod_by_id[pid] = prod
-                has_branch_inv[pid] = branch_inv is not None
+
+            synced_totals: dict[UUID, int] = {}
+            if ctx.has_module(ModuleKey.INVENTORY):
+                synced_totals = inventory_public.reserve_branch_stock(
+                    ctx,
+                    branch_id=resolved_branch,
+                    items=[(pid, qty_by_product[pid]) for pid in sorted_pids],
+                    conn=conn,
+                )
 
             total_cents = 0
-            resolved: list[dict[str, Any]] = []
+            resolved_items: list[OrderItemModel] = []
             for pid, qty in parsed_items:
                 prod = prod_by_id[pid]
-                total_cents += int(prod["price_cents"]) * qty
-                resolved.append(
-                    {
-                        "id": uuid4(),
-                        "product_id": prod["id"],
-                        "product_name": prod["name"],
-                        "sku": prod["sku"],
-                        "quantity": qty,
-                        "unit_price_cents": int(prod["price_cents"]),
-                    }
+                total_cents += int(prod.price_cents) * qty
+                resolved_items.append(
+                    OrderItemModel(
+                        id=uuid4(),
+                        company_id=ctx.company_id,
+                        order_id=order_id,
+                        product_id=prod.id,
+                        product_name=str(prod.name),
+                        sku=str(prod.sku),
+                        quantity=qty,
+                        unit_price_cents=int(prod.price_cents),
+                    )
                 )
 
-            conn.execute(
-                text(
-                    "INSERT INTO orders (id, company_id, branch_id, order_number, customer_email, "
-                    "customer_name, status, payment_status, total_cents) "
-                    "VALUES (:id, :cid, :bid, :num, :email, :cname, :st, :pst, :total)"
-                ),
-                {
-                    "id": order_id,
-                    "cid": ctx.company_id,
-                    "bid": resolved_branch,
-                    "num": order_number,
-                    "email": customer_email.strip(),
-                    "cname": customer_name.strip(),
-                    "st": OrderStatus.PENDING_PAYMENT.value,
-                    "pst": PaymentStatus.UNPAID.value,
-                    "total": total_cents,
-                },
+            db.add(
+                OrderModel(
+                    id=order_id,
+                    company_id=ctx.company_id,
+                    branch_id=resolved_branch,
+                    order_number=order_number,
+                    customer_email=clean_email,
+                    customer_name=clean_name,
+                    status=OrderStatus.PENDING_PAYMENT.value,
+                    payment_status=PaymentStatus.UNPAID.value,
+                    total_cents=total_cents,
+                )
             )
-            for ri in resolved:
-                conn.execute(
-                    text(
-                        "INSERT INTO order_items (id, company_id, order_id, product_id, "
-                        "product_name, sku, quantity, unit_price_cents) "
-                        "VALUES (:id, :cid, :oid, :pid, :pname, :sku, :qty, :price)"
-                    ),
-                    {
-                        "id": ri["id"],
-                        "cid": ctx.company_id,
-                        "oid": order_id,
-                        "pid": ri["product_id"],
-                        "pname": ri["product_name"],
-                        "sku": ri["sku"],
-                        "qty": ri["quantity"],
-                        "price": ri["unit_price_cents"],
-                    },
-                )
-            for pid in sorted(qty_by_product.keys()):
+            db.flush()
+            for item_model in resolved_items:
+                db.add(item_model)
+            db.flush()
+
+            for pid in sorted_pids:
                 total_qty = qty_by_product[pid]
-                conn.execute(
-                    text("UPDATE products SET stock_qty = stock_qty - :qty WHERE id = :pid"),
-                    {"qty": total_qty, "pid": pid},
-                )
-                if has_branch_inv[pid]:
-                    conn.execute(
-                        text(
-                            "UPDATE branch_inventory "
-                            "SET stock_qty = stock_qty - :qty_dec, updated_at = NOW() "
-                            "WHERE branch_id = :bid AND product_id = :pid"
-                        ),
-                        {
-                            "qty_dec": total_qty,
-                            "bid": resolved_branch,
-                            "pid": pid,
-                        },
+                if pid in synced_totals:
+                    db.execute(
+                        update(ProductModel)
+                        .where(ProductModel.id == pid)
+                        .values(stock_qty=synced_totals[pid])
                     )
+                else:
+                    db.execute(
+                        update(ProductModel)
+                        .where(ProductModel.id == pid)
+                        .values(stock_qty=ProductModel.stock_qty - total_qty)
+                    )
+
+            audit_public.record_audit_event(
+                ctx=ctx,
+                actor_email=clean_email,
+                actor_role="customer",
+                action="order.create",
+                resource_type="order",
+                resource_id=str(order_id),
+                metadata={
+                    "order_number": order_number,
+                    "total_cents": total_cents,
+                    "item_count": len(resolved_items),
+                },
+                branch_id=resolved_branch,
+                conn=conn,
+            )
 
         return {
             "order_id": str(order_id),
@@ -190,36 +213,34 @@ class SqlAlchemyOrderRepository:
             "currency": DEFAULT_CURRENCY,
             "status": OrderStatus.PENDING_PAYMENT.value,
             "payment_status": PaymentStatus.UNPAID.value,
-            "customer_email": customer_email.strip(),
-            "customer_name": customer_name.strip(),
+            "customer_email": clean_email,
+            "customer_name": clean_name,
             "version_lock": 1,
         }
 
     def list_orders(
         self, ctx: CompanyContext, branch_id: str | None = None
     ) -> list[dict[str, Any]]:
-        query = (
-            "SELECT o.id, o.branch_id, b.name AS branch_name, o.order_number, o.customer_email, "
-            "o.customer_name, o.status, o.payment_status, o.total_cents, o.commission_cents, "
-            "o.refunded_cents, o.currency, o.notes, o.version_lock, o.created_at "
-            "FROM orders o JOIN branches b ON b.id = o.branch_id "
-        )
-        params: dict[str, Any] = {}
+        stmt = select(OrderModel)
         if branch_id:
-            query += "WHERE o.branch_id = :bid "
-            params["bid"] = _parse_uuid(branch_id, "branch_id")
-        query += "ORDER BY o.created_at DESC"
+            stmt = stmt.where(OrderModel.branch_id == _parse_uuid(branch_id, "branch_id"))
+        stmt = stmt.order_by(OrderModel.created_at.desc())
         with company_session(ctx) as conn:
-            rows = conn.execute(text(query), params).mappings().all()
+            models = orm_session(conn).scalars(stmt).all()
+            branch_ids = [m.branch_id for m in models]
+            branches_by_id = (
+                branches_public.get_branches_by_ids(ctx, branch_ids, conn=conn)
+                if branch_ids
+                else {}
+            )
             return [
-                {
-                    **dict(r),
-                    "id": str(r["id"]),
-                    "branch_id": str(r["branch_id"]),
-                    "version_lock": int(r["version_lock"]),
-                    "created_at": r["created_at"].isoformat(),
-                }
-                for r in rows
+                self._serialize_order_summary(
+                    m,
+                    str(branches_by_id[m.branch_id]["name"])
+                    if m.branch_id in branches_by_id
+                    else "",
+                )
+                for m in models
             ]
 
     def list_orders_paginated(
@@ -231,149 +252,99 @@ class SqlAlchemyOrderRepository:
         page: int = 1,
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
-        from_clause = "FROM orders o JOIN branches b ON b.id = o.branch_id "
-        where_clauses = ["1=1"]
-        params: dict[str, Any] = {}
+        conditions: list[ColumnElement[bool]] = []
         if branch_id:
-            where_clauses.append("o.branch_id = :bid")
-            params["bid"] = _parse_uuid(branch_id, "branch_id")
+            conditions.append(OrderModel.branch_id == _parse_uuid(branch_id, "branch_id"))
         clean_q = q.strip() if q else ""
         if clean_q:
             pattern = f"%{clean_q}%"
-            where_clauses.append(
-                "(o.order_number ILIKE :q_num OR o.customer_name ILIKE :q_name "
-                "OR o.customer_email ILIKE :q_email)"
+            conditions.append(
+                or_(
+                    OrderModel.order_number.ilike(pattern),
+                    OrderModel.customer_name.ilike(pattern),
+                    OrderModel.customer_email.ilike(pattern),
+                )
             )
-            params["q_num"] = pattern
-            params["q_name"] = pattern
-            params["q_email"] = pattern
         clean_status = status.strip() if status else ""
         if clean_status:
-            where_clauses.append("o.status = :st")
-            params["st"] = clean_status
+            conditions.append(OrderModel.status == clean_status)
 
-        where_sql = "WHERE " + " AND ".join(where_clauses)
         offset = (page - 1) * page_size
         with company_session(ctx) as conn:
+            db = orm_session(conn)
             total_count = int(
-                conn.execute(text(f"SELECT COUNT(*) {from_clause}{where_sql}"), params).scalar_one()
+                db.scalar(select(func.count()).select_from(OrderModel).where(*conditions)) or 0
             )
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT o.id, o.branch_id, b.name AS branch_name, o.order_number, "
-                        "o.customer_email, o.customer_name, o.status, o.payment_status, "
-                        "o.total_cents, o.commission_cents, o.refunded_cents, o.currency, "
-                        f"o.notes, o.version_lock, o.created_at {from_clause}{where_sql} "
-                        "ORDER BY o.created_at DESC, o.id ASC LIMIT :limit_val OFFSET :offset_val"
-                    ),
-                    {**params, "limit_val": page_size, "offset_val": offset},
-                )
-                .mappings()
-                .all()
+            models = db.scalars(
+                select(OrderModel)
+                .where(*conditions)
+                .order_by(OrderModel.created_at.desc(), OrderModel.id.asc())
+                .limit(page_size)
+                .offset(offset)
+            ).all()
+            branch_ids = [m.branch_id for m in models]
+            branches_by_id = (
+                branches_public.get_branches_by_ids(ctx, branch_ids, conn=conn)
+                if branch_ids
+                else {}
             )
             items = [
-                {
-                    **dict(r),
-                    "id": str(r["id"]),
-                    "branch_id": str(r["branch_id"]),
-                    "version_lock": int(r["version_lock"]),
-                    "created_at": r["created_at"].isoformat(),
-                }
-                for r in rows
+                self._serialize_order_summary(
+                    m,
+                    str(branches_by_id[m.branch_id]["name"])
+                    if m.branch_id in branches_by_id
+                    else "",
+                )
+                for m in models
             ]
             return items, total_count
 
     def get_order_detail(self, ctx: CompanyContext, order_id: UUID) -> dict[str, Any]:
         with company_session(ctx) as conn:
-            order = (
-                conn.execute(
-                    text(
-                        "SELECT o.id, o.branch_id, b.name AS branch_name, o.order_number, "
-                        "o.customer_email, o.customer_name, o.status, o.payment_status, "
-                        "o.total_cents, o.commission_cents, o.refunded_cents, o.currency, "
-                        "o.notes, o.version_lock, o.created_at, o.updated_at "
-                        "FROM orders o JOIN branches b ON b.id = o.branch_id "
-                        "WHERE o.id = :oid"
-                    ),
-                    {"oid": order_id},
-                )
-                .mappings()
-                .first()
-            )
-            if not order:
+            db = orm_session(conn)
+            order = db.scalar(select(OrderModel).where(OrderModel.id == order_id))
+            if order is None:
                 raise NotFoundError("Order not found")
 
-            item_rows = (
-                conn.execute(
-                    text(
-                        "SELECT id, product_id, product_name, sku, quantity, unit_price_cents "
-                        "FROM order_items WHERE order_id = :oid ORDER BY product_name ASC"
-                    ),
-                    {"oid": order_id},
-                )
-                .mappings()
-                .all()
-            )
-            refund_rows = (
-                conn.execute(
-                    text(
-                        "SELECT id, order_id, branch_id, amount_cents, commission_reversal_cents, "
-                        "reason, restock_items, refunded_by_email, created_at "
-                        "FROM order_refunds WHERE order_id = :oid ORDER BY created_at DESC"
-                    ),
-                    {"oid": order_id},
-                )
-                .mappings()
-                .all()
-            )
+            branch = branches_public.get_branch_by_id(ctx, order.branch_id, conn=conn)
+            branch_name = str(branch["name"]) if branch else ""
+
+            item_models = db.scalars(
+                select(OrderItemModel)
+                .where(OrderItemModel.order_id == order_id)
+                .order_by(OrderItemModel.product_name.asc())
+            ).all()
+            refund_models = db.scalars(
+                select(OrderRefundModel)
+                .where(OrderRefundModel.order_id == order_id)
+                .order_by(OrderRefundModel.created_at.desc())
+            ).all()
+
             return {
-                **dict(order),
-                "id": str(order["id"]),
-                "branch_id": str(order["branch_id"]),
-                "version_lock": int(order["version_lock"]),
-                "created_at": order["created_at"].isoformat(),
-                "updated_at": order["updated_at"].isoformat(),
+                **self._serialize_order_summary(order, branch_name),
+                "updated_at": order.updated_at.isoformat(),
                 "items": [
                     {
-                        "id": str(i["id"]),
-                        "product_id": str(i["product_id"]) if i["product_id"] else None,
-                        "product_name": str(i["product_name"]),
-                        "sku": str(i["sku"]),
-                        "quantity": int(i["quantity"]),
-                        "unit_price_cents": int(i["unit_price_cents"]),
+                        "id": str(i.id),
+                        "product_id": str(i.product_id) if i.product_id else None,
+                        "product_name": str(i.product_name),
+                        "sku": str(i.sku),
+                        "quantity": int(i.quantity),
+                        "unit_price_cents": int(i.unit_price_cents),
                     }
-                    for i in item_rows
+                    for i in item_models
                 ],
-                "refunds": [
-                    {
-                        "id": str(r["id"]),
-                        "order_id": str(r["order_id"]),
-                        "branch_id": str(r["branch_id"]),
-                        "amount_cents": int(r["amount_cents"]),
-                        "commission_reversal_cents": int(r["commission_reversal_cents"]),
-                        "reason": str(r["reason"]),
-                        "restock_items": bool(r["restock_items"]),
-                        "refunded_by_email": str(r["refunded_by_email"]),
-                        "created_at": r["created_at"].isoformat(),
-                    }
-                    for r in refund_rows
-                ],
+                "refunds": [self._serialize_refund(r) for r in refund_models],
             }
 
     def get_order_branch_id(self, ctx: CompanyContext, order_id: UUID) -> str:
         with company_session(ctx) as conn:
-            row = (
-                conn.execute(
-                    text("SELECT branch_id FROM orders WHERE id = :oid"),
-                    {"oid": order_id},
-                )
-                .mappings()
-                .first()
+            bid = orm_session(conn).scalar(
+                select(OrderModel.branch_id).where(OrderModel.id == order_id)
             )
-            if not row:
+            if bid is None:
                 raise NotFoundError("Order not found")
-            return str(row["branch_id"])
+            return str(bid)
 
     def update_order_status(
         self,
@@ -385,74 +356,57 @@ class SqlAlchemyOrderRepository:
     ) -> dict[str, Any]:
         if status not in {s.value for s in OrderStatus}:
             raise ValidationError(f"Invalid order status '{status}'")
-        params: dict[str, Any] = {"st": status, "notes": notes, "oid": order_id}
-        where_sql = "WHERE id = :oid"
+
+        values: dict[str, Any] = {
+            "status": status,
+            "version_lock": OrderModel.version_lock + 1,
+            "updated_at": func.now(),
+        }
+        if notes is not None:
+            values["notes"] = notes
+
+        upd_stmt = update(OrderModel).where(OrderModel.id == order_id)
         if expected_version is not None:
-            where_sql += " AND version_lock = :expected_version"
-            params["expected_version"] = int(expected_version)
+            upd_stmt = upd_stmt.where(OrderModel.version_lock == int(expected_version))
 
         with company_session(ctx) as conn:
-            row = (
-                conn.execute(
-                    text(
-                        "UPDATE orders SET status = :st, notes = COALESCE(:notes, notes), "
-                        "version_lock = version_lock + 1, updated_at = NOW() "
-                        f"{where_sql} "
-                        "RETURNING id, order_number, status, payment_status, total_cents, "
-                        "notes, version_lock"
-                    ),
-                    params,
-                )
-                .mappings()
-                .first()
+            db = orm_session(conn)
+            updated = db.scalar(
+                upd_stmt.values(**values).returning(OrderModel),
+                execution_options={"populate_existing": True},
             )
-            if not row:
-                cur = (
-                    conn.execute(
-                        text("SELECT version_lock FROM orders WHERE id = :oid"),
-                        {"oid": order_id},
-                    )
-                    .mappings()
-                    .first()
+            if updated is None:
+                cur_ver = db.scalar(
+                    select(OrderModel.version_lock).where(OrderModel.id == order_id)
                 )
-                if cur:
+                if cur_ver is not None:
                     raise ConflictError(
                         f"Stale record version: expected v{expected_version}, "
-                        f"current v{int(cur['version_lock'])} — reload and retry"
+                        f"current v{int(cur_ver)} — reload and retry"
                     )
                 raise NotFoundError("Order not found")
-            return {**dict(row), "id": str(row["id"]), "version_lock": int(row["version_lock"])}
+            return {
+                "id": str(updated.id),
+                "order_number": str(updated.order_number),
+                "status": str(updated.status),
+                "payment_status": str(updated.payment_status),
+                "total_cents": int(updated.total_cents),
+                "notes": str(updated.notes),
+                "version_lock": int(updated.version_lock),
+            }
 
     def list_order_refunds(self, ctx: CompanyContext, order_id: UUID) -> list[dict[str, Any]]:
         with company_session(ctx) as conn:
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT id, order_id, branch_id, amount_cents, commission_reversal_cents, "
-                        "reason, restock_items, refunded_by_email, created_at "
-                        "FROM order_refunds "
-                        "WHERE order_id = :oid "
-                        "ORDER BY created_at DESC"
-                    ),
-                    {"oid": order_id},
+            models = (
+                orm_session(conn)
+                .scalars(
+                    select(OrderRefundModel)
+                    .where(OrderRefundModel.order_id == order_id)
+                    .order_by(OrderRefundModel.created_at.desc())
                 )
-                .mappings()
                 .all()
             )
-            return [
-                {
-                    "id": str(r["id"]),
-                    "order_id": str(r["order_id"]),
-                    "branch_id": str(r["branch_id"]),
-                    "amount_cents": int(r["amount_cents"]),
-                    "commission_reversal_cents": int(r["commission_reversal_cents"]),
-                    "reason": str(r["reason"]),
-                    "restock_items": bool(r["restock_items"]),
-                    "refunded_by_email": str(r["refunded_by_email"]),
-                    "created_at": r["created_at"].isoformat(),
-                }
-                for r in rows
-            ]
+            return [self._serialize_refund(r) for r in models]
 
     def refund_order(
         self,
@@ -475,34 +429,22 @@ class SqlAlchemyOrderRepository:
         refund_id = uuid4()
 
         with company_session(ctx) as conn:
-            order = (
-                conn.execute(
-                    text(
-                        "SELECT o.id, o.branch_id, b.name AS branch_name, o.order_number, "
-                        "o.customer_email, o.status, o.payment_status, o.total_cents, "
-                        "o.refunded_cents, o.currency "
-                        "FROM orders o JOIN branches b ON b.id = o.branch_id "
-                        "WHERE o.id = :oid FOR UPDATE OF o"
-                    ),
-                    {"oid": order_id},
-                )
-                .mappings()
-                .first()
-            )
-            if not order:
+            db = orm_session(conn)
+            order = db.scalar(select(OrderModel).where(OrderModel.id == order_id).with_for_update())
+            if order is None:
                 raise NotFoundError("Order not found")
 
-            if order["status"] == OrderStatus.CANCELLED.value:
+            if order.status == OrderStatus.CANCELLED.value:
                 raise ValidationError("Cancelled orders cannot be refunded")
 
-            if order["payment_status"] not in (
+            if order.payment_status not in (
                 PaymentStatus.PAID.value,
                 PaymentStatus.PARTIALLY_REFUNDED.value,
             ):
                 raise ValidationError("Only paid or partially refunded orders can be refunded")
 
-            total_cents = int(order["total_cents"])
-            already_refunded = int(order["refunded_cents"])
+            total_cents = int(order.total_cents)
+            already_refunded = int(order.refunded_cents)
             remaining = total_cents - already_refunded
             if amount_cents > remaining:
                 raise ValidationError(
@@ -510,123 +452,99 @@ class SqlAlchemyOrderRepository:
                     f"({remaining})"
                 )
 
-            comm_reversal = calculate_commission_cents(amount_cents)
+            order_branch_uuid = order.branch_id
+            branch = branches_public.get_branch_by_id(ctx, order_branch_uuid, conn=conn)
+            branch_name = str(branch["name"]) if branch else ""
+
+            comm_reversal = billing_public.calculate_commission_cents(amount_cents)
             new_refunded = already_refunded + amount_cents
             is_full = new_refunded == total_cents
             actual_restock = bool(restock_items and is_full)
             new_pst = (
                 PaymentStatus.REFUNDED.value if is_full else PaymentStatus.PARTIALLY_REFUNDED.value
             )
-            new_ost = OrderStatus.REFUNDED.value if is_full else str(order["status"])
+            new_ost = OrderStatus.REFUNDED.value if is_full else str(order.status)
 
-            refund_row = (
-                conn.execute(
-                    text(
-                        "INSERT INTO order_refunds "
-                        "(id, company_id, order_id, branch_id, amount_cents, "
-                        "commission_reversal_cents, reason, restock_items, refunded_by_email) "
-                        "VALUES (:id, :cid, :oid, :bid, :amt, "
-                        ":comm_rev, :reason, :restock, :email) "
-                        "RETURNING id, order_id, branch_id, amount_cents, "
-                        "commission_reversal_cents, reason, restock_items, refunded_by_email, "
-                        "created_at"
-                    ),
-                    {
-                        "id": refund_id,
-                        "cid": ctx.company_id,
-                        "oid": order_id,
-                        "bid": order["branch_id"],
-                        "amt": amount_cents,
-                        "comm_rev": comm_reversal,
-                        "reason": clean_reason,
-                        "restock": actual_restock,
-                        "email": refunded_by_email,
-                    },
-                )
-                .mappings()
-                .one()
+            refund_model = OrderRefundModel(
+                id=refund_id,
+                company_id=ctx.company_id,
+                order_id=order_id,
+                branch_id=order_branch_uuid,
+                amount_cents=amount_cents,
+                commission_reversal_cents=comm_reversal,
+                reason=clean_reason,
+                restock_items=actual_restock,
+                refunded_by_email=refunded_by_email,
             )
+            db.add(refund_model)
+            db.flush()
+            db.refresh(refund_model)
 
-            updated_order = (
-                conn.execute(
-                    text(
-                        "UPDATE orders SET refunded_cents = :rc, payment_status = :pst, "
-                        "status = :ost, version_lock = version_lock + 1, updated_at = NOW() "
-                        "WHERE id = :oid RETURNING version_lock"
-                    ),
-                    {"rc": new_refunded, "pst": new_pst, "ost": new_ost, "oid": order_id},
+            new_version_lock_raw = db.scalar(
+                update(OrderModel)
+                .where(OrderModel.id == order_id)
+                .values(
+                    refunded_cents=new_refunded,
+                    payment_status=new_pst,
+                    status=new_ost,
+                    version_lock=OrderModel.version_lock + 1,
+                    updated_at=func.now(),
                 )
-                .mappings()
-                .one()
+                .returning(OrderModel.version_lock)
             )
-            new_version_lock = int(updated_order["version_lock"])
+            assert new_version_lock_raw is not None
+            new_version_lock = int(new_version_lock_raw)
 
             if actual_restock:
-                order_items = (
-                    conn.execute(
-                        text(
-                            "SELECT product_id, quantity FROM order_items "
-                            "WHERE order_id = :oid AND product_id IS NOT NULL "
-                            "ORDER BY product_id ASC"
-                        ),
-                        {"oid": order_id},
+                restock_rows = db.execute(
+                    select(OrderItemModel.product_id, OrderItemModel.quantity)
+                    .where(
+                        OrderItemModel.order_id == order_id,
+                        OrderItemModel.product_id.is_not(None),
                     )
-                    .mappings()
-                    .all()
-                )
-                for item in order_items:
-                    restock_qty = int(item["quantity"])
-                    conn.execute(
-                        text("UPDATE products SET stock_qty = stock_qty + :qty WHERE id = :pid"),
-                        {"qty": restock_qty, "pid": item["product_id"]},
+                    .order_by(OrderItemModel.product_id.asc())
+                ).all()
+                restock_pairs: list[tuple[UUID, int]] = [
+                    (r[0], int(r[1])) for r in restock_rows if r[0] is not None
+                ]
+                synced_totals: dict[UUID, int] = {}
+                if restock_pairs and ctx.has_module(ModuleKey.INVENTORY):
+                    synced_totals = inventory_public.restock_branch_items(
+                        ctx,
+                        branch_id=order_branch_uuid,
+                        items=restock_pairs,
+                        conn=conn,
                     )
-                    if ctx.has_module(ModuleKey.INVENTORY):
-                        conn.execute(
-                            text(
-                                "INSERT INTO branch_inventory "
-                                "(id, company_id, branch_id, product_id, stock_qty, updated_at) "
-                                "VALUES (:id, :cid, :bid, :pid, :qty, NOW()) "
-                                "ON CONFLICT (branch_id, product_id) "
-                                "DO UPDATE SET "
-                                "stock_qty = branch_inventory.stock_qty + EXCLUDED.stock_qty, "
-                                "updated_at = NOW()"
-                            ),
-                            {
-                                "id": uuid4(),
-                                "cid": ctx.company_id,
-                                "bid": order["branch_id"],
-                                "pid": item["product_id"],
-                                "qty": restock_qty,
-                            },
+                for pid, restock_qty in restock_pairs:
+                    if pid in synced_totals:
+                        db.execute(
+                            update(ProductModel)
+                            .where(ProductModel.id == pid)
+                            .values(stock_qty=synced_totals[pid])
+                        )
+                    else:
+                        db.execute(
+                            update(ProductModel)
+                            .where(ProductModel.id == pid)
+                            .values(stock_qty=ProductModel.stock_qty + restock_qty)
                         )
 
-            order_branch_uuid = UUID(str(order["branch_id"]))
-            branch_name = str(order["branch_name"])
-            order_number = str(order["order_number"])
-            customer_email = str(order["customer_email"])
-            currency = str(order["currency"])
-
-            journal_lines: list[tuple[str, int, int, str]] = [
-                ("4900", amount_cents, 0, f"Customer refund {order_number}"),
-                ("1120", 0, amount_cents, f"Cash refund payout {order_number}"),
-            ]
-            if comm_reversal > 0:
-                journal_lines.append(
-                    ("2150", comm_reversal, 0, "Reversal of 1% commission payable")
-                )
-                journal_lines.append(
-                    ("5200", 0, comm_reversal, "Reversal of 1% commission expense")
-                )
+            order_number = str(order.order_number)
+            customer_email = str(order.customer_email)
+            currency = str(order.currency)
 
             journal_res: dict[str, Any] | None = None
             if ctx.has_module(ModuleKey.ACCOUNTING):
-                journal_res = SqlAlchemyAccountingRepository().post_balanced_journal(
+                journal_res = accounting_public.post_order_refund_journal(
                     ctx=ctx,
                     branch_id=order_branch_uuid,
-                    reference_type="commerce_order_refund",
+                    order_id=order_id,
+                    order_number=order_number,
+                    refund_cents=amount_cents,
+                    commission_reversal_cents=comm_reversal,
                     reference_id=refund_id,
+                    reference_type="commerce_order_refund",
                     description=f"Order {order_number} refund ({new_pst}): {clean_reason}",
-                    lines=journal_lines,
                     entry_date=today_date,
                     conn=conn,
                 )
@@ -641,7 +559,7 @@ class SqlAlchemyOrderRepository:
                 f"Reason: {clean_reason}\n"
             )
 
-            SqlAlchemyAuditRepository().record_event(
+            audit_public.record_audit_event(
                 ctx=ctx,
                 actor_email=refunded_by_email,
                 actor_role=actor_role,
@@ -660,7 +578,7 @@ class SqlAlchemyOrderRepository:
                 branch_id=order_branch_uuid,
                 conn=conn,
             )
-            SqlAlchemyOutboxRepository().enqueue_event(
+            audit_public.enqueue_outbox_event(
                 ctx=ctx,
                 aggregate_type="order",
                 aggregate_id=str(order_id),
@@ -676,19 +594,9 @@ class SqlAlchemyOrderRepository:
                 conn=conn,
             )
 
-            refund_dict = {
-                "id": str(refund_row["id"]),
-                "order_id": str(refund_row["order_id"]),
-                "branch_id": str(refund_row["branch_id"]),
-                "amount_cents": int(refund_row["amount_cents"]),
-                "commission_reversal_cents": int(refund_row["commission_reversal_cents"]),
-                "reason": str(refund_row["reason"]),
-                "restock_items": bool(refund_row["restock_items"]),
-                "refunded_by_email": str(refund_row["refunded_by_email"]),
-                "created_at": refund_row["created_at"].isoformat(),
-            }
+            refund_dict = self._serialize_refund(refund_model)
 
-        SqlAlchemyBillingRepository().record_commission_accrual(
+        billing_public.record_commission_accrual(
             company_id=ctx.company_id,
             branch_id=order_branch_uuid,
             branch_name=branch_name,
@@ -723,53 +631,52 @@ class SqlAlchemyOrderRepository:
         commission_rate_bps: int = PLATFORM_COMMISSION_RATE_BPS,
         conn: Connection | None = None,
     ) -> dict[str, Any]:
-        def _settle(active_conn: Connection) -> dict[str, Any]:
-            order = (
-                active_conn.execute(
-                    text(
-                        "SELECT id, branch_id, order_number, customer_email, customer_name, "
-                        "total_cents, refunded_cents, currency "
-                        "FROM orders WHERE id = :oid FOR UPDATE"
-                    ),
-                    {"oid": order_id},
-                )
-                .mappings()
-                .first()
-            )
-            if not order:
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
+            db = orm_session(active_conn)
+            order = db.scalar(select(OrderModel).where(OrderModel.id == order_id).with_for_update())
+            if order is None:
                 raise NotFoundError("Order not found in company schema")
 
-            total_cents = int(order["total_cents"])
-            already_refunded = int(order["refunded_cents"])
+            total_cents = int(order.total_cents)
+            already_refunded = int(order.refunded_cents)
             ledger_amount = total_cents
-            comm_cents = calculate_commission_cents(total_cents, commission_rate_bps)
+            comm_cents = billing_public.calculate_commission_cents(total_cents, commission_rate_bps)
 
             if event_type == PaymentEventType.SUCCEEDED.value:
                 ost, pst, lst = OrderStatus.PAID.value, PaymentStatus.PAID.value, "captured"
-                active_conn.execute(
-                    text(
-                        "UPDATE orders SET status = :ost, payment_status = :pst, "
-                        "commission_cents = :comm, updated_at = NOW() WHERE id = :oid"
-                    ),
-                    {"ost": ost, "pst": pst, "comm": comm_cents, "oid": order_id},
+                db.execute(
+                    update(OrderModel)
+                    .where(OrderModel.id == order_id)
+                    .values(
+                        status=ost,
+                        payment_status=pst,
+                        commission_cents=comm_cents,
+                        updated_at=func.now(),
+                    )
                 )
             elif event_type == PaymentEventType.REFUNDED.value:
                 refundable = max(total_cents - already_refunded, 0)
                 if refundable <= 0:
                     raise ValidationError("Order is already fully refunded")
                 ledger_amount = refundable
-                comm_cents = calculate_commission_cents(refundable, commission_rate_bps)
+                comm_cents = billing_public.calculate_commission_cents(
+                    refundable, commission_rate_bps
+                )
                 ost, pst, lst = (
                     OrderStatus.REFUNDED.value,
                     PaymentStatus.REFUNDED.value,
                     "refunded",
                 )
-                active_conn.execute(
-                    text(
-                        "UPDATE orders SET status = :ost, payment_status = :pst, "
-                        "refunded_cents = :rc, updated_at = NOW() WHERE id = :oid"
-                    ),
-                    {"ost": ost, "pst": pst, "rc": total_cents, "oid": order_id},
+                db.execute(
+                    update(OrderModel)
+                    .where(OrderModel.id == order_id)
+                    .values(
+                        status=ost,
+                        payment_status=pst,
+                        refunded_cents=total_cents,
+                        updated_at=func.now(),
+                    )
                 )
             else:
                 ost, pst, lst = (
@@ -778,33 +685,31 @@ class SqlAlchemyOrderRepository:
                     "failed",
                 )
                 comm_cents = 0
-                active_conn.execute(
-                    text(
-                        "UPDATE orders SET status = :ost, payment_status = :pst, "
-                        "commission_cents = :comm, updated_at = NOW() WHERE id = :oid"
-                    ),
-                    {"ost": ost, "pst": pst, "comm": comm_cents, "oid": order_id},
+                db.execute(
+                    update(OrderModel)
+                    .where(OrderModel.id == order_id)
+                    .values(
+                        status=ost,
+                        payment_status=pst,
+                        commission_cents=comm_cents,
+                        updated_at=func.now(),
+                    )
                 )
 
             return {
                 "order_id": str(order_id),
-                "branch_id": str(order["branch_id"]),
-                "order_number": str(order["order_number"]),
-                "customer_email": str(order["customer_email"]),
-                "customer_name": str(order["customer_name"]),
+                "branch_id": str(order.branch_id),
+                "order_number": str(order.order_number),
+                "customer_email": str(order.customer_email),
+                "customer_name": str(order.customer_name),
                 "total_cents": total_cents,
                 "ledger_amount": ledger_amount,
-                "currency": str(order["currency"]),
+                "currency": str(order.currency),
                 "order_status": ost,
                 "payment_status": pst,
                 "ledger_status": lst,
                 "commission_cents": comm_cents,
             }
-
-        if conn is not None:
-            return _settle(conn)
-        with company_session(ctx) as session_conn:
-            return _settle(session_conn)
 
     def aggregate_orders_for_billing(
         self,
@@ -814,7 +719,8 @@ class SqlAlchemyOrderRepository:
         period_end: datetime,
         conn: Connection | None = None,
     ) -> dict[str, Any]:
-        def _aggregate(active_conn: Connection) -> dict[str, Any]:
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "orders"):
                 return {
                     "gross_sales_cents": 0,
@@ -823,18 +729,27 @@ class SqlAlchemyOrderRepository:
                     "by_branch": [],
                 }
 
+            db = orm_session(active_conn)
             refunds_exists = table_exists(active_conn, ctx.schema_name, "order_refunds")
 
             order_rows = (
-                active_conn.execute(
-                    text(
-                        "SELECT branch_id, COALESCE(SUM(total_cents), 0) AS gross_cents "
-                        "FROM orders "
-                        "WHERE payment_status IN ('paid', 'partially_refunded', 'refunded') "
-                        "AND created_at >= :p_start AND created_at < :p_end "
-                        "GROUP BY branch_id"
-                    ),
-                    {"p_start": period_start, "p_end": period_end},
+                db.execute(
+                    select(
+                        OrderModel.branch_id,
+                        func.coalesce(func.sum(OrderModel.total_cents), 0).label("gross_cents"),
+                    )
+                    .where(
+                        OrderModel.payment_status.in_(
+                            (
+                                PaymentStatus.PAID.value,
+                                PaymentStatus.PARTIALLY_REFUNDED.value,
+                                PaymentStatus.REFUNDED.value,
+                            )
+                        ),
+                        OrderModel.created_at >= period_start,
+                        OrderModel.created_at < period_end,
+                    )
+                    .group_by(OrderModel.branch_id)
                 )
                 .mappings()
                 .all()
@@ -843,14 +758,18 @@ class SqlAlchemyOrderRepository:
             refund_by_branch: dict[str, int] = {}
             if refunds_exists:
                 ref_rows = (
-                    active_conn.execute(
-                        text(
-                            "SELECT branch_id, COALESCE(SUM(amount_cents), 0) AS refund_cents "
-                            "FROM order_refunds "
-                            "WHERE created_at >= :r_start AND created_at < :r_end "
-                            "GROUP BY branch_id"
-                        ),
-                        {"r_start": period_start, "r_end": period_end},
+                    db.execute(
+                        select(
+                            OrderRefundModel.branch_id,
+                            func.coalesce(func.sum(OrderRefundModel.amount_cents), 0).label(
+                                "refund_cents"
+                            ),
+                        )
+                        .where(
+                            OrderRefundModel.created_at >= period_start,
+                            OrderRefundModel.created_at < period_end,
+                        )
+                        .group_by(OrderRefundModel.branch_id)
                     )
                     .mappings()
                     .all()
@@ -858,32 +777,33 @@ class SqlAlchemyOrderRepository:
                 for rr in ref_rows:
                     refund_by_branch[str(rr["branch_id"])] = int(rr["refund_cents"])
 
+                recorded_refunds_subq = (
+                    select(func.sum(OrderRefundModel.amount_cents))
+                    .where(OrderRefundModel.order_id == OrderModel.id)
+                    .correlate(OrderModel)
+                    .scalar_subquery()
+                )
                 webhook_ref_rows = (
-                    active_conn.execute(
-                        text(
-                            "SELECT o.branch_id, "
-                            "COALESCE("
-                            "    SUM("
-                            "        GREATEST("
-                            "            o.refunded_cents - COALESCE("
-                            "                ("
-                            "                    SELECT SUM(r.amount_cents) "
-                            "                    FROM order_refunds r "
-                            "                    WHERE r.order_id = o.id"
-                            "                ), "
-                            "                0"
-                            "            ), "
-                            "            0"
-                            "        )"
-                            "    ), "
-                            "    0"
-                            ") AS refund_cents "
-                            "FROM orders o "
-                            "WHERE o.refunded_cents > 0 "
-                            "AND o.updated_at >= :wr_start AND o.updated_at < :wr_end "
-                            "GROUP BY o.branch_id"
-                        ),
-                        {"wr_start": period_start, "wr_end": period_end},
+                    db.execute(
+                        select(
+                            OrderModel.branch_id,
+                            func.coalesce(
+                                func.sum(
+                                    func.greatest(
+                                        OrderModel.refunded_cents
+                                        - func.coalesce(recorded_refunds_subq, 0),
+                                        0,
+                                    )
+                                ),
+                                0,
+                            ).label("refund_cents"),
+                        )
+                        .where(
+                            OrderModel.refunded_cents > 0,
+                            OrderModel.updated_at >= period_start,
+                            OrderModel.updated_at < period_end,
+                        )
+                        .group_by(OrderModel.branch_id)
                     )
                     .mappings()
                     .all()
@@ -893,15 +813,19 @@ class SqlAlchemyOrderRepository:
                     refund_by_branch[bkey] = refund_by_branch.get(bkey, 0) + int(wr["refund_cents"])
             else:
                 direct_ref_rows = (
-                    active_conn.execute(
-                        text(
-                            "SELECT branch_id, COALESCE(SUM(refunded_cents), 0) AS refund_cents "
-                            "FROM orders "
-                            "WHERE refunded_cents > 0 "
-                            "AND updated_at >= :wr_start AND updated_at < :wr_end "
-                            "GROUP BY branch_id"
-                        ),
-                        {"wr_start": period_start, "wr_end": period_end},
+                    db.execute(
+                        select(
+                            OrderModel.branch_id,
+                            func.coalesce(func.sum(OrderModel.refunded_cents), 0).label(
+                                "refund_cents"
+                            ),
+                        )
+                        .where(
+                            OrderModel.refunded_cents > 0,
+                            OrderModel.updated_at >= period_start,
+                            OrderModel.updated_at < period_end,
+                        )
+                        .group_by(OrderModel.branch_id)
                     )
                     .mappings()
                     .all()
@@ -940,11 +864,6 @@ class SqlAlchemyOrderRepository:
                 "by_branch": list(branch_map.values()),
             }
 
-        if conn is not None:
-            return _aggregate(conn)
-        with company_session(ctx) as session_conn:
-            return _aggregate(session_conn)
-
     def list_customer_orders_with_items_and_refunds_paginated(
         self,
         ctx: CompanyContext,
@@ -955,115 +874,94 @@ class SqlAlchemyOrderRepository:
         conn: Connection | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         offset = (page - 1) * page_size
-
-        def _query(active_conn: Connection) -> tuple[list[dict[str, Any]], int]:
+        email_lower = customer_email.lower()
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "orders"):
                 return [], 0
+            db = orm_session(active_conn)
             total_count = int(
-                active_conn.execute(
-                    text("SELECT COUNT(*) FROM orders WHERE lower(customer_email) = lower(:email)"),
-                    {"email": customer_email},
-                ).scalar_one()
-            )
-            order_rows = (
-                active_conn.execute(
-                    text(
-                        "SELECT id, branch_id, order_number, status, payment_status, "
-                        "total_cents, refunded_cents, currency, created_at "
-                        "FROM orders "
-                        "WHERE lower(customer_email) = lower(:email) "
-                        "ORDER BY created_at DESC, id ASC LIMIT :limit_val OFFSET :offset_val"
-                    ),
-                    {"email": customer_email, "limit_val": page_size, "offset_val": offset},
+                db.scalar(
+                    select(func.count())
+                    .select_from(OrderModel)
+                    .where(func.lower(OrderModel.customer_email) == email_lower)
                 )
-                .mappings()
-                .all()
+                or 0
             )
-            if not order_rows:
+            order_models = db.scalars(
+                select(OrderModel)
+                .where(func.lower(OrderModel.customer_email) == email_lower)
+                .order_by(OrderModel.created_at.desc(), OrderModel.id.asc())
+                .limit(page_size)
+                .offset(offset)
+            ).all()
+            if not order_models:
                 return [], total_count
 
-            order_ids = [r["id"] for r in order_rows]
-            item_rows = (
-                active_conn.execute(
-                    text(
-                        "SELECT id, order_id, product_id, product_name, sku, quantity, "
-                        "unit_price_cents "
-                        "FROM order_items "
-                        "WHERE order_id IN :oids "
-                        "ORDER BY id ASC"
-                    ).bindparams(bindparam("oids", expanding=True)),
-                    {"oids": order_ids},
-                )
-                .mappings()
-                .all()
+            order_ids = [o.id for o in order_models]
+            item_models = (
+                db.scalars(
+                    select(OrderItemModel)
+                    .where(OrderItemModel.order_id.in_(order_ids))
+                    .order_by(OrderItemModel.id.asc())
+                ).all()
                 if table_exists(active_conn, ctx.schema_name, "order_items")
                 else []
             )
-            refund_rows = (
-                active_conn.execute(
-                    text(
-                        "SELECT order_id, amount_cents, reason, created_at "
-                        "FROM order_refunds "
-                        "WHERE order_id IN :oids "
-                        "ORDER BY created_at DESC"
-                    ).bindparams(bindparam("oids", expanding=True)),
-                    {"oids": order_ids},
-                )
-                .mappings()
-                .all()
+            refund_models = (
+                db.scalars(
+                    select(OrderRefundModel)
+                    .where(OrderRefundModel.order_id.in_(order_ids))
+                    .order_by(OrderRefundModel.created_at.desc())
+                ).all()
                 if table_exists(active_conn, ctx.schema_name, "order_refunds")
                 else []
             )
 
             items_by_order: dict[str, list[dict[str, Any]]] = {}
-            for item in item_rows:
-                oid_str = str(item["order_id"])
+            for item in item_models:
+                oid_str = str(item.order_id)
                 items_by_order.setdefault(oid_str, []).append(
                     {
-                        "id": str(item["id"]),
-                        "product_id": str(item["product_id"]) if item["product_id"] else None,
-                        "product_name": str(item["product_name"]),
-                        "sku": str(item["sku"]),
-                        "quantity": int(item["quantity"]),
-                        "unit_price_cents": int(item["unit_price_cents"]),
+                        "id": str(item.id),
+                        "product_id": str(item.product_id) if item.product_id else None,
+                        "product_name": str(item.product_name),
+                        "sku": str(item.sku),
+                        "quantity": int(item.quantity),
+                        "unit_price_cents": int(item.unit_price_cents),
                     }
                 )
 
             refunds_by_order: dict[str, list[dict[str, Any]]] = {}
-            for ref in refund_rows:
-                oid_str = str(ref["order_id"])
+            for ref in refund_models:
+                oid_str = str(ref.order_id)
                 refunds_by_order.setdefault(oid_str, []).append(
                     {
-                        "amount_cents": int(ref["amount_cents"]),
-                        "reason": str(ref["reason"]),
-                        "created_at": ref["created_at"].isoformat(),
+                        "amount_cents": int(ref.amount_cents),
+                        "reason": str(ref.reason),
+                        "created_at": ref.created_at.isoformat(),
                     }
                 )
 
             result: list[dict[str, Any]] = []
-            for row in order_rows:
-                oid_str = str(row["id"])
+            for order in order_models:
+                oid_str = str(order.id)
                 result.append(
                     {
                         "id": oid_str,
-                        "branch_id": str(row["branch_id"]) if row["branch_id"] else None,
-                        "order_number": str(row["order_number"]),
-                        "status": str(row["status"]),
-                        "payment_status": str(row["payment_status"]),
-                        "total_cents": int(row["total_cents"]),
-                        "refunded_cents": int(row["refunded_cents"]),
-                        "currency": str(row["currency"]),
-                        "created_at": row["created_at"].isoformat(),
+                        "branch_id": str(order.branch_id) if order.branch_id else None,
+                        "order_number": str(order.order_number),
+                        "status": str(order.status),
+                        "payment_status": str(order.payment_status),
+                        "total_cents": int(order.total_cents),
+                        "refunded_cents": int(order.refunded_cents),
+                        "currency": str(order.currency),
+                        "created_at": order.created_at.isoformat(),
                         "items": items_by_order.get(oid_str, []),
                         "refunds": refunds_by_order.get(oid_str, []),
                     }
                 )
             return result, total_count
-
-        if conn is not None:
-            return _query(conn)
-        with company_session(ctx) as session_conn:
-            return _query(session_conn)
 
     def count_order_summary(
         self,
@@ -1071,27 +969,28 @@ class SqlAlchemyOrderRepository:
         *,
         conn: Connection | None = None,
     ) -> dict[str, int]:
-        def _query(active_conn: Connection) -> dict[str, int]:
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "orders"):
                 return {"orders": 0, "paid_orders": 0, "revenue_cents": 0}
+            paid_cond = OrderModel.payment_status.in_(
+                (PaymentStatus.PAID.value, PaymentStatus.PARTIALLY_REFUNDED.value)
+            )
             row = (
-                active_conn.execute(
-                    text(
-                        """
-                        SELECT
-                            COUNT(*) AS order_count,
-                            COUNT(*) FILTER (
-                                WHERE payment_status IN ('paid', 'partially_refunded')
-                            ) AS paid_order_count,
-                            COALESCE(
-                                SUM(GREATEST(total_cents - refunded_cents, 0))
-                                    FILTER (
-                                        WHERE payment_status IN ('paid', 'partially_refunded')
-                                    ),
-                                0
-                            ) AS revenue_cents
-                        FROM orders
-                        """
+                orm_session(active_conn)
+                .execute(
+                    select(
+                        func.count().label("order_count"),
+                        func.count().filter(paid_cond).label("paid_order_count"),
+                        func.coalesce(
+                            func.sum(
+                                func.greatest(
+                                    OrderModel.total_cents - OrderModel.refunded_cents,
+                                    0,
+                                )
+                            ).filter(paid_cond),
+                            0,
+                        ).label("revenue_cents"),
                     )
                 )
                 .mappings()
@@ -1103,7 +1002,30 @@ class SqlAlchemyOrderRepository:
                 "revenue_cents": int(row["revenue_cents"]),
             }
 
-        if conn is not None:
-            return _query(conn)
-        with company_session(ctx) as session_conn:
-            return _query(session_conn)
+    def export_orders_rows(
+        self,
+        ctx: CompanyContext,
+        *,
+        conn: Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
+            if not table_exists(active_conn, ctx.schema_name, "orders"):
+                return []
+            rows = (
+                orm_session(active_conn)
+                .execute(
+                    select(
+                        OrderModel.order_number,
+                        OrderModel.customer_name,
+                        OrderModel.customer_email,
+                        OrderModel.status,
+                        OrderModel.payment_status,
+                        OrderModel.total_cents,
+                        OrderModel.commission_cents,
+                    ).order_by(OrderModel.created_at.desc())
+                )
+                .mappings()
+                .all()
+            )
+            return [dict(r) for r in rows]

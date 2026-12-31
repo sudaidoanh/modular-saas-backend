@@ -1,21 +1,25 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
+from contextlib import nullcontext
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import text
+from sqlalchemy import Connection, func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from app.organization.audit.infrastructure.repository import SqlAlchemyAuditRepository
+from app.modules.commerce import public as commerce_public
+from app.modules.inventory.infrastructure.models import (
+    BranchInventoryModel,
+    StockTransferModel,
+)
+from app.organization.audit import public as audit_public
+from app.organization.branches import public as branches_public
 from app.shared_kernel.domain.exceptions import NotFoundError, ValidationError
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.db.orm import orm_session
+from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
 from app.shared_kernel.infrastructure.db.session import company_session
-
-_SYNC_PRODUCT_STOCK_SQL = (
-    "UPDATE products "
-    "SET stock_qty = COALESCE("
-    "(SELECT SUM(stock_qty) FROM branch_inventory WHERE product_id = :pid_sum), 0"
-    ") WHERE id = :pid_upd"
-)
 
 
 def _parse_uuid(value: str, field_name: str) -> UUID:
@@ -26,6 +30,98 @@ def _parse_uuid(value: str, field_name: str) -> UUID:
 
 
 class SqlAlchemyInventoryRepository:
+    @staticmethod
+    def _sum_product_stock(conn: Connection, product_id: UUID) -> int:
+        return int(
+            orm_session(conn).scalar(
+                select(func.coalesce(func.sum(BranchInventoryModel.stock_qty), 0)).where(
+                    BranchInventoryModel.product_id == product_id
+                )
+            )
+            or 0
+        )
+
+    @staticmethod
+    def _sum_products_stock(conn: Connection, product_ids: Iterable[UUID]) -> dict[UUID, int]:
+        unique_ids = list(dict.fromkeys(product_ids))
+        if not unique_ids:
+            return {}
+        rows = (
+            orm_session(conn)
+            .execute(
+                select(
+                    BranchInventoryModel.product_id,
+                    func.coalesce(func.sum(BranchInventoryModel.stock_qty), 0),
+                )
+                .where(BranchInventoryModel.product_id.in_(unique_ids))
+                .group_by(BranchInventoryModel.product_id)
+            )
+            .all()
+        )
+        totals: dict[UUID, int] = {pid: 0 for pid in unique_ids}
+        for pid, total in rows:
+            totals[pid] = int(total)
+        return totals
+
+    def _query_enriched_inventory(
+        self,
+        ctx: CompanyContext,
+        conn: Connection,
+        *,
+        branch_id: str | None = None,
+        product_id: str | None = None,
+        q: str | None = None,
+    ) -> list[dict[str, Any]]:
+        stmt = select(BranchInventoryModel)
+        if branch_id:
+            stmt = stmt.where(BranchInventoryModel.branch_id == _parse_uuid(branch_id, "branch_id"))
+        if product_id:
+            stmt = stmt.where(
+                BranchInventoryModel.product_id == _parse_uuid(product_id, "product_id")
+            )
+
+        models = orm_session(conn).scalars(stmt).all()
+        if not models:
+            return []
+
+        branch_ids = [m.branch_id for m in models]
+        product_ids = [m.product_id for m in models]
+        branches_by_id = branches_public.get_branches_by_ids(ctx, branch_ids, conn=conn)
+        products_by_id = commerce_public.get_products_by_ids(ctx, product_ids, conn=conn)
+
+        clean_q = q.strip().lower() if q else ""
+        sortable: list[tuple[tuple[str, int, str, str], dict[str, Any]]] = []
+        for m in models:
+            branch = branches_by_id.get(m.branch_id)
+            product = products_by_id.get(m.product_id)
+            if branch is None or product is None:
+                continue
+            sku = str(product["sku"])
+            product_name = str(product["name"])
+            branch_name = str(branch["name"])
+            if clean_q and not (
+                clean_q in sku.lower()
+                or clean_q in product_name.lower()
+                or clean_q in branch_name.lower()
+            ):
+                continue
+            is_hq_rank = 0 if bool(branch.get("is_headquarters")) else 1
+            item = {
+                "id": str(m.id),
+                "branch_id": str(m.branch_id),
+                "branch_name": branch_name,
+                "branch_code": str(branch["code"]),
+                "product_id": str(m.product_id),
+                "sku": sku,
+                "product_name": product_name,
+                "stock_qty": int(m.stock_qty),
+                "updated_at": m.updated_at.isoformat(),
+            }
+            sortable.append(((sku, is_hq_rank, branch_name, str(m.id)), item))
+
+        sortable.sort(key=lambda pair: pair[0])
+        return [item for _key, item in sortable]
+
     def list_inventory(
         self,
         ctx: CompanyContext,
@@ -33,46 +129,14 @@ class SqlAlchemyInventoryRepository:
         product_id: str | None = None,
         q: str | None = None,
     ) -> list[dict[str, Any]]:
-        query = (
-            "SELECT bi.id, bi.branch_id, b.name AS branch_name, b.code AS branch_code, "
-            "bi.product_id, p.sku, p.name AS product_name, bi.stock_qty, bi.updated_at "
-            "FROM branch_inventory bi "
-            "JOIN branches b ON b.id = bi.branch_id "
-            "JOIN products p ON p.id = bi.product_id "
-            "WHERE 1=1 "
-        )
-        params: dict[str, Any] = {}
-        if branch_id:
-            query += "AND bi.branch_id = :bid "
-            params["bid"] = _parse_uuid(branch_id, "branch_id")
-        if product_id:
-            query += "AND bi.product_id = :pid "
-            params["pid"] = _parse_uuid(product_id, "product_id")
-        clean_q = q.strip() if q else ""
-        if clean_q:
-            pattern = f"%{clean_q}%"
-            query += "AND (p.sku ILIKE :q_sku OR p.name ILIKE :q_name OR b.name ILIKE :q_branch) "
-            params["q_sku"] = pattern
-            params["q_name"] = pattern
-            params["q_branch"] = pattern
-        query += "ORDER BY p.sku ASC, b.is_headquarters DESC, b.name ASC"
-
         with company_session(ctx) as conn:
-            rows = conn.execute(text(query), params).mappings().all()
-            return [
-                {
-                    "id": str(r["id"]),
-                    "branch_id": str(r["branch_id"]),
-                    "branch_name": str(r["branch_name"]),
-                    "branch_code": str(r["branch_code"]),
-                    "product_id": str(r["product_id"]),
-                    "sku": str(r["sku"]),
-                    "product_name": str(r["product_name"]),
-                    "stock_qty": int(r["stock_qty"]),
-                    "updated_at": r["updated_at"].isoformat(),
-                }
-                for r in rows
-            ]
+            return self._query_enriched_inventory(
+                ctx,
+                conn,
+                branch_id=branch_id,
+                product_id=product_id,
+                q=q,
+            )
 
     def list_inventory_paginated(
         self,
@@ -84,64 +148,16 @@ class SqlAlchemyInventoryRepository:
         page: int = 1,
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
-        from_clause = (
-            "FROM branch_inventory bi "
-            "JOIN branches b ON b.id = bi.branch_id "
-            "JOIN products p ON p.id = bi.product_id "
-        )
-        where_clauses = ["1=1"]
-        params: dict[str, Any] = {}
-        if branch_id:
-            where_clauses.append("bi.branch_id = :bid")
-            params["bid"] = _parse_uuid(branch_id, "branch_id")
-        if product_id:
-            where_clauses.append("bi.product_id = :pid")
-            params["pid"] = _parse_uuid(product_id, "product_id")
-        clean_q = q.strip() if q else ""
-        if clean_q:
-            pattern = f"%{clean_q}%"
-            where_clauses.append(
-                "(p.sku ILIKE :q_sku OR p.name ILIKE :q_name OR b.name ILIKE :q_branch)"
-            )
-            params["q_sku"] = pattern
-            params["q_name"] = pattern
-            params["q_branch"] = pattern
-
-        where_sql = "WHERE " + " AND ".join(where_clauses)
         offset = (page - 1) * page_size
         with company_session(ctx) as conn:
-            total_count = int(
-                conn.execute(text(f"SELECT COUNT(*) {from_clause}{where_sql}"), params).scalar_one()
+            items = self._query_enriched_inventory(
+                ctx,
+                conn,
+                branch_id=branch_id,
+                product_id=product_id,
+                q=q,
             )
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT bi.id, bi.branch_id, b.name AS branch_name, "
-                        "b.code AS branch_code, bi.product_id, p.sku, p.name AS product_name, "
-                        f"bi.stock_qty, bi.updated_at {from_clause}{where_sql} "
-                        "ORDER BY p.sku ASC, b.is_headquarters DESC, b.name ASC, bi.id ASC "
-                        "LIMIT :limit_val OFFSET :offset_val"
-                    ),
-                    {**params, "limit_val": page_size, "offset_val": offset},
-                )
-                .mappings()
-                .all()
-            )
-            items = [
-                {
-                    "id": str(r["id"]),
-                    "branch_id": str(r["branch_id"]),
-                    "branch_name": str(r["branch_name"]),
-                    "branch_code": str(r["branch_code"]),
-                    "product_id": str(r["product_id"]),
-                    "sku": str(r["sku"]),
-                    "product_name": str(r["product_name"]),
-                    "stock_qty": int(r["stock_qty"]),
-                    "updated_at": r["updated_at"].isoformat(),
-                }
-                for r in rows
-            ]
-            return items, total_count
+            return items[offset : offset + page_size], len(items)
 
     def upsert_stock(
         self,
@@ -156,111 +172,121 @@ class SqlAlchemyInventoryRepository:
             raise ValidationError("stock_qty must be >= 0")
 
         with company_session(ctx) as conn:
-            branch = (
-                conn.execute(
-                    text("SELECT id, name, code, is_active FROM branches WHERE id = :bid"),
-                    {"bid": branch_uuid},
-                )
-                .mappings()
-                .first()
-            )
+            branch = branches_public.get_branch_by_id(ctx, branch_uuid, conn=conn)
             if not branch:
                 raise NotFoundError(f"Branch '{branch_id}' not found")
             if not bool(branch["is_active"]):
                 raise ValidationError(f"Branch '{branch_id}' is inactive")
 
-            product = (
-                conn.execute(
-                    text("SELECT id, sku, name FROM products WHERE id = :pid"),
-                    {"pid": product_uuid},
-                )
-                .mappings()
-                .first()
-            )
+            product = commerce_public.get_product_by_id(ctx, product_uuid, conn=conn)
             if not product:
                 raise NotFoundError(f"Product '{product_id}' not found")
 
-            upserted = (
-                conn.execute(
-                    text(
-                        "INSERT INTO branch_inventory "
-                        "(id, company_id, branch_id, product_id, stock_qty, updated_at) "
-                        "VALUES (:id, :cid, :bid, :pid, :qty, NOW()) "
-                        "ON CONFLICT (branch_id, product_id) "
-                        "DO UPDATE SET stock_qty = EXCLUDED.stock_qty, updated_at = NOW() "
-                        "RETURNING id, branch_id, product_id, stock_qty, updated_at"
-                    ),
-                    {
-                        "id": uuid4(),
-                        "cid": ctx.company_id,
-                        "bid": branch_uuid,
-                        "pid": product_uuid,
-                        "qty": int(stock_qty),
+            db = orm_session(conn)
+            upserted = db.scalar(
+                pg_insert(BranchInventoryModel)
+                .values(
+                    id=uuid4(),
+                    company_id=ctx.company_id,
+                    branch_id=branch_uuid,
+                    product_id=product_uuid,
+                    stock_qty=int(stock_qty),
+                )
+                .on_conflict_do_update(
+                    index_elements=[
+                        BranchInventoryModel.branch_id,
+                        BranchInventoryModel.product_id,
+                    ],
+                    set_={
+                        "stock_qty": int(stock_qty),
+                        "updated_at": func.now(),
                     },
                 )
-                .mappings()
-                .one()
+                .returning(BranchInventoryModel),
+                execution_options={"populate_existing": True},
             )
+            assert upserted is not None
 
-            conn.execute(
-                text(_SYNC_PRODUCT_STOCK_SQL),
-                {"pid_sum": product_uuid, "pid_upd": product_uuid},
+            total_stock = self._sum_product_stock(conn, product_uuid)
+            commerce_public.sync_product_total_stock(
+                ctx,
+                product_id=product_uuid,
+                total_stock_qty=total_stock,
+                conn=conn,
             )
 
             return {
-                "id": str(upserted["id"]),
-                "branch_id": str(upserted["branch_id"]),
+                "id": str(upserted.id),
+                "branch_id": str(upserted.branch_id),
                 "branch_name": str(branch["name"]),
                 "branch_code": str(branch["code"]),
-                "product_id": str(upserted["product_id"]),
+                "product_id": str(upserted.product_id),
                 "sku": str(product["sku"]),
                 "product_name": str(product["name"]),
-                "stock_qty": int(upserted["stock_qty"]),
-                "updated_at": upserted["updated_at"].isoformat(),
+                "stock_qty": int(upserted.stock_qty),
+                "updated_at": upserted.updated_at.isoformat(),
             }
+
+    @staticmethod
+    def _enrich_transfers(
+        ctx: CompanyContext,
+        conn: Connection,
+        models: list[StockTransferModel],
+    ) -> list[dict[str, Any]]:
+        if not models:
+            return []
+        product_ids = [m.product_id for m in models]
+        branch_ids: list[UUID] = []
+        for m in models:
+            branch_ids.append(m.from_branch_id)
+            branch_ids.append(m.to_branch_id)
+        products_by_id = commerce_public.get_products_by_ids(ctx, product_ids, conn=conn)
+        branches_by_id = branches_public.get_branches_by_ids(ctx, branch_ids, conn=conn)
+
+        items: list[dict[str, Any]] = []
+        for m in models:
+            product = products_by_id.get(m.product_id)
+            from_branch = branches_by_id.get(m.from_branch_id)
+            to_branch = branches_by_id.get(m.to_branch_id)
+            if product is None or from_branch is None or to_branch is None:
+                continue
+            items.append(
+                {
+                    "id": str(m.id),
+                    "product_id": str(m.product_id),
+                    "sku": str(product["sku"]),
+                    "product_name": str(product["name"]),
+                    "from_branch_id": str(m.from_branch_id),
+                    "from_branch_name": str(from_branch["name"]),
+                    "to_branch_id": str(m.to_branch_id),
+                    "to_branch_name": str(to_branch["name"]),
+                    "quantity": int(m.quantity),
+                    "notes": str(m.notes),
+                    "transferred_by_email": str(m.transferred_by_email),
+                    "created_at": m.created_at.isoformat(),
+                }
+            )
+        return items
 
     def list_transfers(
         self,
         ctx: CompanyContext,
         branch_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        query = (
-            "SELECT st.id, st.product_id, p.sku, p.name AS product_name, "
-            "st.from_branch_id, fb.name AS from_branch_name, "
-            "st.to_branch_id, tb.name AS to_branch_name, "
-            "st.quantity, st.notes, st.transferred_by_email, st.created_at "
-            "FROM stock_transfers st "
-            "JOIN products p ON p.id = st.product_id "
-            "JOIN branches fb ON fb.id = st.from_branch_id "
-            "JOIN branches tb ON tb.id = st.to_branch_id "
-        )
-        params: dict[str, Any] = {}
+        stmt = select(StockTransferModel)
         if branch_id:
             bid = _parse_uuid(branch_id, "branch_id")
-            query += "WHERE (st.from_branch_id = :fbid OR st.to_branch_id = :tbid) "
-            params["fbid"] = bid
-            params["tbid"] = bid
-        query += "ORDER BY st.created_at DESC"
+            stmt = stmt.where(
+                or_(
+                    StockTransferModel.from_branch_id == bid,
+                    StockTransferModel.to_branch_id == bid,
+                )
+            )
+        stmt = stmt.order_by(StockTransferModel.created_at.desc())
 
         with company_session(ctx) as conn:
-            rows = conn.execute(text(query), params).mappings().all()
-            return [
-                {
-                    "id": str(r["id"]),
-                    "product_id": str(r["product_id"]),
-                    "sku": str(r["sku"]),
-                    "product_name": str(r["product_name"]),
-                    "from_branch_id": str(r["from_branch_id"]),
-                    "from_branch_name": str(r["from_branch_name"]),
-                    "to_branch_id": str(r["to_branch_id"]),
-                    "to_branch_name": str(r["to_branch_name"]),
-                    "quantity": int(r["quantity"]),
-                    "notes": str(r["notes"]),
-                    "transferred_by_email": str(r["transferred_by_email"]),
-                    "created_at": r["created_at"].isoformat(),
-                }
-                for r in rows
-            ]
+            models = list(orm_session(conn).scalars(stmt).all())
+            return self._enrich_transfers(ctx, conn, models)
 
     def list_transfers_paginated(
         self,
@@ -270,60 +296,32 @@ class SqlAlchemyInventoryRepository:
         page: int = 1,
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
-        from_clause = (
-            "FROM stock_transfers st "
-            "JOIN products p ON p.id = st.product_id "
-            "JOIN branches fb ON fb.id = st.from_branch_id "
-            "JOIN branches tb ON tb.id = st.to_branch_id "
-        )
-        where_clauses = ["1=1"]
-        params: dict[str, Any] = {}
+        stmt = select(StockTransferModel)
+        count_stmt = select(func.count()).select_from(StockTransferModel)
         if branch_id:
             bid = _parse_uuid(branch_id, "branch_id")
-            where_clauses.append("(st.from_branch_id = :fbid OR st.to_branch_id = :tbid)")
-            params["fbid"] = bid
-            params["tbid"] = bid
+            cond = or_(
+                StockTransferModel.from_branch_id == bid,
+                StockTransferModel.to_branch_id == bid,
+            )
+            stmt = stmt.where(cond)
+            count_stmt = count_stmt.where(cond)
 
-        where_sql = "WHERE " + " AND ".join(where_clauses)
         offset = (page - 1) * page_size
         with company_session(ctx) as conn:
-            total_count = int(
-                conn.execute(text(f"SELECT COUNT(*) {from_clause}{where_sql}"), params).scalar_one()
+            db = orm_session(conn)
+            total_count = int(db.scalar(count_stmt) or 0)
+            models = list(
+                db.scalars(
+                    stmt.order_by(
+                        StockTransferModel.created_at.desc(),
+                        StockTransferModel.id.asc(),
+                    )
+                    .limit(page_size)
+                    .offset(offset)
+                ).all()
             )
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT st.id, st.product_id, p.sku, p.name AS product_name, "
-                        "st.from_branch_id, fb.name AS from_branch_name, "
-                        "st.to_branch_id, tb.name AS to_branch_name, "
-                        "st.quantity, st.notes, st.transferred_by_email, st.created_at "
-                        f"{from_clause}{where_sql} "
-                        "ORDER BY st.created_at DESC, st.id ASC "
-                        "LIMIT :limit_val OFFSET :offset_val"
-                    ),
-                    {**params, "limit_val": page_size, "offset_val": offset},
-                )
-                .mappings()
-                .all()
-            )
-            items = [
-                {
-                    "id": str(r["id"]),
-                    "product_id": str(r["product_id"]),
-                    "sku": str(r["sku"]),
-                    "product_name": str(r["product_name"]),
-                    "from_branch_id": str(r["from_branch_id"]),
-                    "from_branch_name": str(r["from_branch_name"]),
-                    "to_branch_id": str(r["to_branch_id"]),
-                    "to_branch_name": str(r["to_branch_name"]),
-                    "quantity": int(r["quantity"]),
-                    "notes": str(r["notes"]),
-                    "transferred_by_email": str(r["transferred_by_email"]),
-                    "created_at": r["created_at"].isoformat(),
-                }
-                for r in rows
-            ]
-            return items, total_count
+            return self._enrich_transfers(ctx, conn, models), total_count
 
     def transfer_stock(
         self,
@@ -349,126 +347,106 @@ class SqlAlchemyInventoryRepository:
         transfer_id = uuid4()
 
         with company_session(ctx) as conn:
-            from_branch = (
-                conn.execute(
-                    text("SELECT id, name, is_active FROM branches WHERE id = :bid"),
-                    {"bid": from_uuid},
-                )
-                .mappings()
-                .first()
+            branches_by_id = branches_public.get_branches_by_ids(
+                ctx, [from_uuid, to_uuid], conn=conn
             )
+            from_branch = branches_by_id.get(from_uuid)
             if not from_branch:
                 raise NotFoundError(f"Source branch '{from_branch_id}' not found")
             if not bool(from_branch["is_active"]):
                 raise ValidationError("Source branch is inactive")
 
-            to_branch = (
-                conn.execute(
-                    text("SELECT id, name, is_active FROM branches WHERE id = :bid"),
-                    {"bid": to_uuid},
-                )
-                .mappings()
-                .first()
-            )
+            to_branch = branches_by_id.get(to_uuid)
             if not to_branch:
                 raise NotFoundError(f"Destination branch '{to_branch_id}' not found")
             if not bool(to_branch["is_active"]):
                 raise ValidationError("Destination branch is inactive")
 
-            product = (
-                conn.execute(
-                    text("SELECT id, sku, name FROM products WHERE id = :pid"),
-                    {"pid": product_uuid},
-                )
-                .mappings()
-                .first()
-            )
+            product = commerce_public.get_product_by_id(ctx, product_uuid, conn=conn)
             if not product:
                 raise NotFoundError(f"Product '{product_id}' not found")
 
+            db = orm_session(conn)
             # Ensure both branch_inventory rows exist in deterministic order BEFORE locking
             b1, b2 = sorted((from_uuid, to_uuid))
             for ensure_bid in (b1, b2):
-                conn.execute(
-                    text(
-                        "INSERT INTO branch_inventory "
-                        "(id, company_id, branch_id, product_id, stock_qty) "
-                        "VALUES (:id, :cid, :bid, :pid, 0) "
-                        "ON CONFLICT (branch_id, product_id) DO NOTHING"
-                    ),
-                    {
-                        "id": uuid4(),
-                        "cid": ctx.company_id,
-                        "bid": ensure_bid,
-                        "pid": product_uuid,
-                    },
+                db.execute(
+                    pg_insert(BranchInventoryModel)
+                    .values(
+                        id=uuid4(),
+                        company_id=ctx.company_id,
+                        branch_id=ensure_bid,
+                        product_id=product_uuid,
+                        stock_qty=0,
+                    )
+                    .on_conflict_do_nothing(
+                        index_elements=[
+                            BranchInventoryModel.branch_id,
+                            BranchInventoryModel.product_id,
+                        ]
+                    )
                 )
 
             # Lock both rows in deterministic ascending UUID order to prevent deadlocks
-            locked = (
-                conn.execute(
-                    text(
-                        "SELECT id, branch_id, stock_qty "
-                        "FROM branch_inventory "
-                        "WHERE product_id = :pid AND branch_id IN (:b1, :b2) "
-                        "ORDER BY branch_id ASC FOR UPDATE"
-                    ),
-                    {"pid": product_uuid, "b1": b1, "b2": b2},
+            locked = db.scalars(
+                select(BranchInventoryModel)
+                .where(
+                    BranchInventoryModel.product_id == product_uuid,
+                    BranchInventoryModel.branch_id.in_([b1, b2]),
                 )
-                .mappings()
-                .all()
-            )
-            stock_by_branch = {UUID(str(r["branch_id"])): int(r["stock_qty"]) for r in locked}
+                .order_by(BranchInventoryModel.branch_id.asc())
+                .with_for_update()
+            ).all()
+            stock_by_branch = {row.branch_id: int(row.stock_qty) for row in locked}
             if stock_by_branch.get(from_uuid, 0) < quantity:
                 raise ValidationError("Insufficient stock in source branch")
 
-            conn.execute(
-                text(
-                    "UPDATE branch_inventory "
-                    "SET stock_qty = stock_qty - :qty, updated_at = NOW() "
-                    "WHERE branch_id = :bid AND product_id = :pid"
-                ),
-                {"qty": int(quantity), "bid": from_uuid, "pid": product_uuid},
-            )
-            conn.execute(
-                text(
-                    "UPDATE branch_inventory "
-                    "SET stock_qty = stock_qty + :qty, updated_at = NOW() "
-                    "WHERE branch_id = :bid AND product_id = :pid"
-                ),
-                {"qty": int(quantity), "bid": to_uuid, "pid": product_uuid},
-            )
-
-            tr_row = (
-                conn.execute(
-                    text(
-                        "INSERT INTO stock_transfers "
-                        "(id, company_id, product_id, from_branch_id, to_branch_id, "
-                        "quantity, notes, transferred_by_email) "
-                        "VALUES (:id, :cid, :pid, :fbid, :tbid, :qty, :notes, :email) "
-                        "RETURNING id, created_at"
-                    ),
-                    {
-                        "id": transfer_id,
-                        "cid": ctx.company_id,
-                        "pid": product_uuid,
-                        "fbid": from_uuid,
-                        "tbid": to_uuid,
-                        "qty": int(quantity),
-                        "notes": clean_notes,
-                        "email": transferred_by_email,
-                    },
+            db.execute(
+                update(BranchInventoryModel)
+                .where(
+                    BranchInventoryModel.branch_id == from_uuid,
+                    BranchInventoryModel.product_id == product_uuid,
                 )
-                .mappings()
-                .one()
+                .values(
+                    stock_qty=BranchInventoryModel.stock_qty - int(quantity),
+                    updated_at=func.now(),
+                )
+            )
+            db.execute(
+                update(BranchInventoryModel)
+                .where(
+                    BranchInventoryModel.branch_id == to_uuid,
+                    BranchInventoryModel.product_id == product_uuid,
+                )
+                .values(
+                    stock_qty=BranchInventoryModel.stock_qty + int(quantity),
+                    updated_at=func.now(),
+                )
             )
 
-            conn.execute(
-                text(_SYNC_PRODUCT_STOCK_SQL),
-                {"pid_sum": product_uuid, "pid_upd": product_uuid},
+            transfer = StockTransferModel(
+                id=transfer_id,
+                company_id=ctx.company_id,
+                product_id=product_uuid,
+                from_branch_id=from_uuid,
+                to_branch_id=to_uuid,
+                quantity=int(quantity),
+                notes=clean_notes,
+                transferred_by_email=transferred_by_email,
+            )
+            db.add(transfer)
+            db.flush()
+            db.refresh(transfer)
+
+            total_stock = self._sum_product_stock(conn, product_uuid)
+            commerce_public.sync_product_total_stock(
+                ctx,
+                product_id=product_uuid,
+                total_stock_qty=total_stock,
+                conn=conn,
             )
 
-            SqlAlchemyAuditRepository().record_event(
+            audit_public.record_audit_event(
                 ctx=ctx,
                 actor_email=transferred_by_email,
                 actor_role=actor_role,
@@ -488,7 +466,7 @@ class SqlAlchemyInventoryRepository:
             )
 
             return {
-                "id": str(tr_row["id"]),
+                "id": str(transfer.id),
                 "product_id": str(product_uuid),
                 "sku": str(product["sku"]),
                 "product_name": str(product["name"]),
@@ -499,5 +477,202 @@ class SqlAlchemyInventoryRepository:
                 "quantity": int(quantity),
                 "notes": clean_notes,
                 "transferred_by_email": transferred_by_email,
-                "created_at": tr_row["created_at"].isoformat(),
+                "created_at": transfer.created_at.isoformat(),
             }
+
+    # --- Public Gateway Helpers (called via app.modules.inventory.public) ---
+
+    def get_branch_stock_map(
+        self,
+        ctx: CompanyContext,
+        *,
+        product_ids: Iterable[UUID],
+        branch_id: UUID | None = None,
+        conn: Connection | None = None,
+    ) -> dict[UUID, int]:
+        unique_ids = list(dict.fromkeys(product_ids))
+        if not unique_ids:
+            return {}
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
+            if not table_exists(active_conn, ctx.schema_name, "branch_inventory"):
+                return {}
+            if branch_id is not None:
+                rows = (
+                    orm_session(active_conn)
+                    .execute(
+                        select(
+                            BranchInventoryModel.product_id,
+                            BranchInventoryModel.stock_qty,
+                        ).where(
+                            BranchInventoryModel.branch_id == branch_id,
+                            BranchInventoryModel.product_id.in_(unique_ids),
+                        )
+                    )
+                    .all()
+                )
+                return {row[0]: int(row[1]) for row in rows}
+            return self._sum_products_stock(active_conn, unique_ids)
+
+    def list_product_branch_stocks(
+        self,
+        ctx: CompanyContext,
+        *,
+        product_id: UUID,
+        conn: Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
+            if not table_exists(active_conn, ctx.schema_name, "branch_inventory"):
+                return []
+            models = (
+                orm_session(active_conn)
+                .scalars(
+                    select(BranchInventoryModel).where(
+                        BranchInventoryModel.product_id == product_id
+                    )
+                )
+                .all()
+            )
+            if not models:
+                return []
+            branch_ids = [m.branch_id for m in models]
+            branches_by_id = branches_public.get_branches_by_ids(ctx, branch_ids, conn=active_conn)
+            sortable: list[tuple[tuple[int, str], dict[str, Any]]] = []
+            for m in models:
+                branch = branches_by_id.get(m.branch_id)
+                if branch is None or not bool(branch.get("is_active", True)):
+                    continue
+                is_hq_rank = 0 if bool(branch.get("is_headquarters")) else 1
+                branch_name = str(branch["name"])
+                sortable.append(
+                    (
+                        (is_hq_rank, branch_name),
+                        {
+                            "branch_id": str(m.branch_id),
+                            "branch_name": branch_name,
+                            "city": str(branch.get("city", "")),
+                            "stock_qty": int(m.stock_qty),
+                        },
+                    )
+                )
+            sortable.sort(key=lambda pair: pair[0])
+            return [item for _key, item in sortable]
+
+    def ensure_initial_stock(
+        self,
+        ctx: CompanyContext,
+        *,
+        product_id: UUID,
+        branch_id: UUID,
+        stock_qty: int,
+        conn: Connection | None = None,
+    ) -> None:
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
+            if not table_exists(active_conn, ctx.schema_name, "branch_inventory"):
+                return
+            orm_session(active_conn).execute(
+                pg_insert(BranchInventoryModel)
+                .values(
+                    id=uuid4(),
+                    company_id=ctx.company_id,
+                    branch_id=branch_id,
+                    product_id=product_id,
+                    stock_qty=int(stock_qty),
+                )
+                .on_conflict_do_update(
+                    index_elements=[
+                        BranchInventoryModel.branch_id,
+                        BranchInventoryModel.product_id,
+                    ],
+                    set_={
+                        "stock_qty": int(stock_qty),
+                        "updated_at": func.now(),
+                    },
+                )
+            )
+
+    def reserve_branch_stock(
+        self,
+        ctx: CompanyContext,
+        *,
+        branch_id: UUID,
+        items: list[tuple[UUID, int]],
+        conn: Connection,
+    ) -> dict[UUID, int]:
+        if not items or not table_exists(conn, ctx.schema_name, "branch_inventory"):
+            return {}
+        qty_by_product: dict[UUID, int] = {}
+        for pid, qty in items:
+            qty_by_product[pid] = qty_by_product.get(pid, 0) + int(qty)
+
+        db = orm_session(conn)
+        updated_pids: list[UUID] = []
+        for pid in sorted(qty_by_product.keys()):
+            needed_qty = qty_by_product[pid]
+            row = db.scalar(
+                select(BranchInventoryModel)
+                .where(
+                    BranchInventoryModel.branch_id == branch_id,
+                    BranchInventoryModel.product_id == pid,
+                )
+                .with_for_update()
+            )
+            if row is None:
+                continue
+            if int(row.stock_qty) < needed_qty:
+                raise ValidationError(f"Insufficient branch stock for product {pid}")
+            db.execute(
+                update(BranchInventoryModel)
+                .where(BranchInventoryModel.id == row.id)
+                .values(
+                    stock_qty=BranchInventoryModel.stock_qty - needed_qty,
+                    updated_at=func.now(),
+                )
+            )
+            updated_pids.append(pid)
+
+        if not updated_pids:
+            return {}
+        return self._sum_products_stock(conn, updated_pids)
+
+    def restock_branch_items(
+        self,
+        ctx: CompanyContext,
+        *,
+        branch_id: UUID,
+        items: list[tuple[UUID, int]],
+        conn: Connection,
+    ) -> dict[UUID, int]:
+        if not items or not table_exists(conn, ctx.schema_name, "branch_inventory"):
+            return {}
+        qty_by_product: dict[UUID, int] = {}
+        for pid, qty in items:
+            qty_by_product[pid] = qty_by_product.get(pid, 0) + int(qty)
+
+        db = orm_session(conn)
+        sorted_pids = sorted(qty_by_product.keys())
+        for pid in sorted_pids:
+            restock_qty = qty_by_product[pid]
+            db.execute(
+                pg_insert(BranchInventoryModel)
+                .values(
+                    id=uuid4(),
+                    company_id=ctx.company_id,
+                    branch_id=branch_id,
+                    product_id=pid,
+                    stock_qty=restock_qty,
+                )
+                .on_conflict_do_update(
+                    index_elements=[
+                        BranchInventoryModel.branch_id,
+                        BranchInventoryModel.product_id,
+                    ],
+                    set_={
+                        "stock_qty": BranchInventoryModel.stock_qty + restock_qty,
+                        "updated_at": func.now(),
+                    },
+                )
+            )
+        return self._sum_products_stock(conn, sorted_pids)

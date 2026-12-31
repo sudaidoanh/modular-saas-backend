@@ -1,20 +1,32 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
+from contextlib import nullcontext
 from datetime import UTC, date, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import Connection, text
+from sqlalchemy import Connection, delete, func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.sql.elements import ColumnElement
 
-from app.organization.audit.infrastructure.repository import SqlAlchemyAuditRepository
+from app.modules.accounting.infrastructure.models import (
+    AccountingPeriodLockModel,
+    ChartOfAccountModel,
+    JournalEntryModel,
+    JournalLineModel,
+)
+from app.organization.audit import public as audit_public
+from app.organization.branches.public import get_branches_by_ids
 from app.shared_kernel.domain.exceptions import (
     ConflictError,
     NotFoundError,
     ValidationError,
 )
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
 from app.shared_kernel.infrastructure.db.session import company_session
 
@@ -28,29 +40,24 @@ def _parse_uuid(value: str, field_name: str) -> UUID:
         raise ValidationError(f"Invalid {field_name}: '{value}'") from exc
 
 
-def _build_entry_filters(
+def _build_entry_conditions(
     branch_uuid: UUID | None,
     date_from: date | None,
     date_to: date | None,
-) -> tuple[str, dict[str, Any]]:
+) -> list[ColumnElement[bool]]:
     if date_from is not None and date_to is not None and date_from > date_to:
         raise ValidationError(
             f"Invalid date range: date_from ({date_from.isoformat()}) "
             f"is after date_to ({date_to.isoformat()})"
         )
-    clauses: list[str] = []
-    params: dict[str, Any] = {}
+    conditions: list[ColumnElement[bool]] = []
     if branch_uuid is not None:
-        clauses.append("je.branch_id = :bid")
-        params["bid"] = branch_uuid
+        conditions.append(JournalEntryModel.branch_id == branch_uuid)
     if date_from is not None:
-        clauses.append("je.entry_date >= :dfrom")
-        params["dfrom"] = date_from
+        conditions.append(JournalEntryModel.entry_date >= date_from)
     if date_to is not None:
-        clauses.append("je.entry_date <= :dto")
-        params["dto"] = date_to
-    where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    return where_clause, params
+        conditions.append(JournalEntryModel.entry_date <= date_to)
+    return conditions
 
 
 DEFAULT_ACCOUNTS: tuple[tuple[str, str, str], ...] = (
@@ -73,19 +80,18 @@ class SqlAlchemyAccountingRepository:
         self, ctx: CompanyContext, *, conn: Connection | None = None
     ) -> None:
         def _seed(active_conn: Connection) -> None:
+            db = orm_session(active_conn)
             for code, name, acc_type in DEFAULT_ACCOUNTS:
-                active_conn.execute(
-                    text(
-                        "INSERT INTO chart_of_accounts (id, company_id, code, name, account_type) "
-                        "VALUES (:id, :cid, :code, :name, :atype) ON CONFLICT (code) DO NOTHING"
-                    ),
-                    {
-                        "id": uuid4(),
-                        "cid": ctx.company_id,
-                        "code": code,
-                        "name": name,
-                        "atype": acc_type,
-                    },
+                db.execute(
+                    pg_insert(ChartOfAccountModel)
+                    .values(
+                        id=uuid4(),
+                        company_id=ctx.company_id,
+                        code=code,
+                        name=name,
+                        account_type=acc_type,
+                    )
+                    .on_conflict_do_nothing(index_elements=[ChartOfAccountModel.code])
                 )
 
         if conn is not None:
@@ -94,32 +100,43 @@ class SqlAlchemyAccountingRepository:
         with company_session(ctx) as session_conn:
             _seed(session_conn)
 
+    @staticmethod
     def _query_account_sums(
-        self,
         conn: Connection,
-        where_clause: str,
-        params: dict[str, Any],
+        conditions: list[ColumnElement[bool]],
     ) -> list[dict[str, Any]]:
-        rows = (
-            conn.execute(
-                text(
-                    "SELECT a.code, a.name, a.account_type, "
-                    "COALESCE(SUM(fl.debit_cents), 0) AS total_debit_cents, "
-                    "COALESCE(SUM(fl.credit_cents), 0) AS total_credit_cents "
-                    "FROM chart_of_accounts a "
-                    "LEFT JOIN ("
-                    "    SELECT l.account_code, l.debit_cents, l.credit_cents "
-                    "    FROM journal_lines l "
-                    "    JOIN journal_entries je ON je.id = l.journal_entry_id "
-                    f"    {where_clause}"
-                    ") fl ON fl.account_code = a.code "
-                    "GROUP BY a.code, a.name, a.account_type ORDER BY a.code ASC"
-                ),
-                params,
+        filtered_lines = (
+            select(
+                JournalLineModel.account_code.label("account_code"),
+                JournalLineModel.debit_cents.label("debit_cents"),
+                JournalLineModel.credit_cents.label("credit_cents"),
             )
-            .mappings()
-            .all()
+            .join(JournalEntryModel, JournalEntryModel.id == JournalLineModel.journal_entry_id)
+            .where(*conditions)
+            .subquery()
         )
+        stmt = (
+            select(
+                ChartOfAccountModel.code,
+                ChartOfAccountModel.name,
+                ChartOfAccountModel.account_type,
+                func.coalesce(func.sum(filtered_lines.c.debit_cents), 0).label("total_debit_cents"),
+                func.coalesce(func.sum(filtered_lines.c.credit_cents), 0).label(
+                    "total_credit_cents"
+                ),
+            )
+            .outerjoin(
+                filtered_lines,
+                filtered_lines.c.account_code == ChartOfAccountModel.code,
+            )
+            .group_by(
+                ChartOfAccountModel.code,
+                ChartOfAccountModel.name,
+                ChartOfAccountModel.account_type,
+            )
+            .order_by(ChartOfAccountModel.code.asc())
+        )
+        rows = orm_session(conn).execute(stmt).mappings().all()
         return [dict(r) for r in rows]
 
     def _post_balanced_journal_on_conn(
@@ -138,52 +155,45 @@ class SqlAlchemyAccountingRepository:
         period_month = effective_date.strftime("%Y-%m")
         entry_id = uuid4()
         entry_number = f"JE-{str(entry_id)[:8].upper()}"
+        db = orm_session(conn)
         try:
-            locked = conn.execute(
-                text("SELECT 1 FROM accounting_period_locks WHERE period_month = :pm"),
-                {"pm": period_month},
-            ).first()
-            if locked:
+            locked = db.scalar(
+                select(AccountingPeriodLockModel.id).where(
+                    AccountingPeriodLockModel.period_month == period_month
+                )
+            )
+            if locked is not None:
                 raise ValidationError(
                     f"Accounting period '{period_month}' is locked; cannot post entries "
                     f"dated {effective_date.isoformat()}"
                 )
 
-            conn.execute(
-                text(
-                    "INSERT INTO journal_entries "
-                    "(id, company_id, branch_id, entry_number, reference_type, reference_id, "
-                    "description, entry_date) "
-                    "VALUES (:id, :cid, :bid, :num, :rtype, :rid, :desc, :edate)"
-                ),
-                {
-                    "id": entry_id,
-                    "cid": ctx.company_id,
-                    "bid": branch_id,
-                    "num": entry_number,
-                    "rtype": reference_type,
-                    "rid": reference_id,
-                    "desc": description,
-                    "edate": effective_date,
-                },
-            )
-            for acc_code, dr, cr, memo in lines:
-                conn.execute(
-                    text(
-                        "INSERT INTO journal_lines "
-                        "(id, company_id, journal_entry_id, account_code, debit_cents, "
-                        "credit_cents, memo) VALUES (:id, :cid, :jeid, :code, :dr, :cr, :memo)"
-                    ),
-                    {
-                        "id": uuid4(),
-                        "cid": ctx.company_id,
-                        "jeid": entry_id,
-                        "code": acc_code,
-                        "dr": dr,
-                        "cr": cr,
-                        "memo": memo,
-                    },
+            db.add(
+                JournalEntryModel(
+                    id=entry_id,
+                    company_id=ctx.company_id,
+                    branch_id=branch_id,
+                    entry_number=entry_number,
+                    reference_type=reference_type,
+                    reference_id=reference_id,
+                    description=description,
+                    entry_date=effective_date,
                 )
+            )
+            db.flush()
+            for acc_code, dr, cr, memo in lines:
+                db.add(
+                    JournalLineModel(
+                        id=uuid4(),
+                        company_id=ctx.company_id,
+                        journal_entry_id=entry_id,
+                        account_code=acc_code,
+                        debit_cents=dr,
+                        credit_cents=cr,
+                        memo=memo,
+                    )
+                )
+            db.flush()
         except IntegrityError as exc:
             raise ValidationError("Invalid branch_id or account_code in journal entry") from exc
 
@@ -252,27 +262,36 @@ class SqlAlchemyAccountingRepository:
         date_to: date | None = None,
     ) -> dict[str, Any]:
         branch_uuid = _parse_uuid(branch_id, "branch_id") if branch_id else None
-        where_clause, params = _build_entry_filters(branch_uuid, date_from, date_to)
+        conditions = _build_entry_conditions(branch_uuid, date_from, date_to)
         with company_session(ctx) as conn:
-            tb_rows = self._query_account_sums(conn, where_clause, params)
-            entries = (
-                conn.execute(
-                    text(
-                        "SELECT je.id, je.branch_id, je.entry_number, je.reference_type, "
-                        "je.description, je.entry_date, b.name AS branch_name, "
-                        "COALESCE(SUM(l.debit_cents), 0) AS total_debit_cents, "
-                        "COALESCE(SUM(l.credit_cents), 0) AS total_credit_cents "
-                        "FROM journal_entries je "
-                        "LEFT JOIN branches b ON b.id = je.branch_id "
-                        "LEFT JOIN journal_lines l ON l.journal_entry_id = je.id "
-                        f"{where_clause} "
-                        "GROUP BY je.id, b.name ORDER BY je.created_at DESC LIMIT 30"
+            tb_rows = self._query_account_sums(conn, conditions)
+            entries_stmt = (
+                select(
+                    JournalEntryModel.id,
+                    JournalEntryModel.branch_id,
+                    JournalEntryModel.entry_number,
+                    JournalEntryModel.reference_type,
+                    JournalEntryModel.description,
+                    JournalEntryModel.entry_date,
+                    func.coalesce(func.sum(JournalLineModel.debit_cents), 0).label(
+                        "total_debit_cents"
                     ),
-                    params,
+                    func.coalesce(func.sum(JournalLineModel.credit_cents), 0).label(
+                        "total_credit_cents"
+                    ),
                 )
-                .mappings()
-                .all()
+                .outerjoin(
+                    JournalLineModel,
+                    JournalLineModel.journal_entry_id == JournalEntryModel.id,
+                )
+                .where(*conditions)
+                .group_by(JournalEntryModel.id)
+                .order_by(JournalEntryModel.created_at.desc())
+                .limit(30)
             )
+            entries = orm_session(conn).execute(entries_stmt).mappings().all()
+            branch_ids = [e["branch_id"] for e in entries if e["branch_id"] is not None]
+            branches_by_id = get_branches_by_ids(ctx, branch_ids, conn=conn) if branch_ids else {}
 
         tb: list[dict[str, Any]] = [
             {
@@ -294,10 +313,17 @@ class SqlAlchemyAccountingRepository:
             "trial_balance": tb,
             "recent_entries": [
                 {
-                    **dict(e),
                     "id": str(e["id"]),
                     "branch_id": str(e["branch_id"]) if e["branch_id"] else None,
+                    "entry_number": str(e["entry_number"]),
+                    "reference_type": str(e["reference_type"]),
+                    "description": str(e["description"]),
                     "entry_date": e["entry_date"].isoformat(),
+                    "branch_name": (
+                        str(branches_by_id[e["branch_id"]]["name"])
+                        if e["branch_id"] in branches_by_id
+                        else None
+                    ),
                     "total_debit_cents": int(e["total_debit_cents"]),
                     "total_credit_cents": int(e["total_credit_cents"]),
                 }
@@ -316,40 +342,56 @@ class SqlAlchemyAccountingRepository:
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
         branch_uuid = _parse_uuid(branch_id, "branch_id") if branch_id else None
-        where_clause, params = _build_entry_filters(branch_uuid, date_from, date_to)
+        conditions = _build_entry_conditions(branch_uuid, date_from, date_to)
         offset = (page - 1) * page_size
         with company_session(ctx) as conn:
+            db = orm_session(conn)
             total_count = int(
-                conn.execute(
-                    text(f"SELECT COUNT(*) FROM journal_entries je {where_clause}"),
-                    params,
-                ).scalar_one()
+                db.scalar(select(func.count()).select_from(JournalEntryModel).where(*conditions))
+                or 0
             )
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT je.id, je.branch_id, je.entry_number, je.reference_type, "
-                        "je.description, je.entry_date, je.created_at, b.name AS branch_name, "
-                        "COALESCE(SUM(l.debit_cents), 0) AS total_debit_cents, "
-                        "COALESCE(SUM(l.credit_cents), 0) AS total_credit_cents "
-                        "FROM journal_entries je "
-                        "LEFT JOIN branches b ON b.id = je.branch_id "
-                        "LEFT JOIN journal_lines l ON l.journal_entry_id = je.id "
-                        f"{where_clause} "
-                        "GROUP BY je.id, b.name "
-                        "ORDER BY je.entry_date DESC, je.created_at DESC, je.id ASC "
-                        "LIMIT :limit_val OFFSET :offset_val"
+            stmt = (
+                select(
+                    JournalEntryModel.id,
+                    JournalEntryModel.branch_id,
+                    JournalEntryModel.entry_number,
+                    JournalEntryModel.reference_type,
+                    JournalEntryModel.description,
+                    JournalEntryModel.entry_date,
+                    JournalEntryModel.created_at,
+                    func.coalesce(func.sum(JournalLineModel.debit_cents), 0).label(
+                        "total_debit_cents"
                     ),
-                    {**params, "limit_val": page_size, "offset_val": offset},
+                    func.coalesce(func.sum(JournalLineModel.credit_cents), 0).label(
+                        "total_credit_cents"
+                    ),
                 )
-                .mappings()
-                .all()
+                .outerjoin(
+                    JournalLineModel,
+                    JournalLineModel.journal_entry_id == JournalEntryModel.id,
+                )
+                .where(*conditions)
+                .group_by(JournalEntryModel.id)
+                .order_by(
+                    JournalEntryModel.entry_date.desc(),
+                    JournalEntryModel.created_at.desc(),
+                    JournalEntryModel.id.asc(),
+                )
+                .limit(page_size)
+                .offset(offset)
             )
+            rows = db.execute(stmt).mappings().all()
+            branch_ids = [e["branch_id"] for e in rows if e["branch_id"] is not None]
+            branches_by_id = get_branches_by_ids(ctx, branch_ids, conn=conn) if branch_ids else {}
             items = [
                 {
                     "id": str(e["id"]),
                     "branch_id": str(e["branch_id"]) if e["branch_id"] else None,
-                    "branch_name": str(e["branch_name"]) if e["branch_name"] else None,
+                    "branch_name": (
+                        str(branches_by_id[e["branch_id"]]["name"])
+                        if e["branch_id"] in branches_by_id
+                        else None
+                    ),
                     "entry_number": str(e["entry_number"]),
                     "reference_type": str(e["reference_type"]),
                     "description": str(e["description"]),
@@ -370,9 +412,9 @@ class SqlAlchemyAccountingRepository:
         date_to: date | None = None,
     ) -> dict[str, Any]:
         branch_uuid = _parse_uuid(branch_id, "branch_id") if branch_id else None
-        where_clause, params = _build_entry_filters(branch_uuid, date_from, date_to)
+        conditions = _build_entry_conditions(branch_uuid, date_from, date_to)
         with company_session(ctx) as conn:
-            rows = self._query_account_sums(conn, where_clause, params)
+            rows = self._query_account_sums(conn, conditions)
 
         revenue_accounts: list[dict[str, Any]] = []
         expense_accounts: list[dict[str, Any]] = []
@@ -446,24 +488,23 @@ class SqlAlchemyAccountingRepository:
 
     def list_period_locks(self, ctx: CompanyContext) -> list[dict[str, Any]]:
         with company_session(ctx) as conn:
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT id, period_month, locked_by_email, locked_at "
-                        "FROM accounting_period_locks ORDER BY period_month DESC"
+            models = (
+                orm_session(conn)
+                .scalars(
+                    select(AccountingPeriodLockModel).order_by(
+                        AccountingPeriodLockModel.period_month.desc()
                     )
                 )
-                .mappings()
                 .all()
             )
             return [
                 {
-                    "id": str(r["id"]),
-                    "period_month": str(r["period_month"]),
-                    "locked_by_email": str(r["locked_by_email"]),
-                    "locked_at": r["locked_at"].isoformat(),
+                    "id": str(m.id),
+                    "period_month": str(m.period_month),
+                    "locked_by_email": str(m.locked_by_email),
+                    "locked_at": m.locked_at.isoformat(),
                 }
-                for r in rows
+                for m in models
             ]
 
     def create_period_lock(
@@ -475,27 +516,20 @@ class SqlAlchemyAccountingRepository:
     ) -> dict[str, Any]:
         if not PERIOD_MONTH_RE.match(period_month):
             raise ValidationError(f"Invalid period_month '{period_month}': expected YYYY-MM")
+        lock_id = uuid4()
         try:
             with company_session(ctx) as conn:
-                row = (
-                    conn.execute(
-                        text(
-                            "INSERT INTO accounting_period_locks "
-                            "(id, company_id, period_month, locked_by_email) "
-                            "VALUES (:id, :cid, :pm, :email) "
-                            "RETURNING id, period_month, locked_by_email, locked_at"
-                        ),
-                        {
-                            "id": uuid4(),
-                            "cid": ctx.company_id,
-                            "pm": period_month,
-                            "email": locked_by_email,
-                        },
-                    )
-                    .mappings()
-                    .one()
+                db = orm_session(conn)
+                lock = AccountingPeriodLockModel(
+                    id=lock_id,
+                    company_id=ctx.company_id,
+                    period_month=period_month,
+                    locked_by_email=locked_by_email,
                 )
-                SqlAlchemyAuditRepository().record_event(
+                db.add(lock)
+                db.flush()
+                db.refresh(lock)
+                audit_public.record_audit_event(
                     ctx=ctx,
                     actor_email=locked_by_email,
                     actor_role=actor_role,
@@ -503,20 +537,20 @@ class SqlAlchemyAccountingRepository:
                     resource_type="accounting_period_lock",
                     resource_id=period_month,
                     metadata={
-                        "lock_id": str(row["id"]),
+                        "lock_id": str(lock.id),
                         "period_month": period_month,
                     },
                     branch_id=None,
                     conn=conn,
                 )
+                return {
+                    "id": str(lock.id),
+                    "period_month": str(lock.period_month),
+                    "locked_by_email": str(lock.locked_by_email),
+                    "locked_at": lock.locked_at.isoformat(),
+                }
         except IntegrityError as exc:
             raise ConflictError(f"Accounting period '{period_month}' is already locked") from exc
-        return {
-            "id": str(row["id"]),
-            "period_month": str(row["period_month"]),
-            "locked_by_email": str(row["locked_by_email"]),
-            "locked_at": row["locked_at"].isoformat(),
-        }
 
     def delete_period_lock(
         self,
@@ -528,13 +562,14 @@ class SqlAlchemyAccountingRepository:
         if not PERIOD_MONTH_RE.match(period_month):
             raise ValidationError(f"Invalid period_month '{period_month}': expected YYYY-MM")
         with company_session(ctx) as conn:
-            deleted = conn.execute(
-                text("DELETE FROM accounting_period_locks WHERE period_month = :pm RETURNING id"),
-                {"pm": period_month},
-            ).first()
-            if not deleted:
+            deleted_id = orm_session(conn).scalar(
+                delete(AccountingPeriodLockModel)
+                .where(AccountingPeriodLockModel.period_month == period_month)
+                .returning(AccountingPeriodLockModel.id)
+            )
+            if deleted_id is None:
                 raise NotFoundError(f"Accounting period lock '{period_month}' not found")
-            SqlAlchemyAuditRepository().record_event(
+            audit_public.record_audit_event(
                 ctx=ctx,
                 actor_email=actor_email,
                 actor_role=actor_role,
@@ -542,7 +577,7 @@ class SqlAlchemyAccountingRepository:
                 resource_type="accounting_period_lock",
                 resource_id=period_month,
                 metadata={
-                    "lock_id": str(deleted[0]),
+                    "lock_id": str(deleted_id),
                     "period_month": period_month,
                 },
                 branch_id=None,
@@ -560,20 +595,42 @@ class SqlAlchemyAccountingRepository:
             ctx, branch_id=branch_id, date_from=date_from, date_to=date_to
         )
 
+    def get_journal_entry_numbers_by_ids(
+        self,
+        ctx: CompanyContext,
+        entry_ids: Iterable[UUID],
+        *,
+        conn: Connection | None = None,
+    ) -> dict[UUID, str]:
+        unique_ids = list(dict.fromkeys(entry_ids))
+        if not unique_ids:
+            return {}
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
+            if not table_exists(active_conn, ctx.schema_name, "journal_entries"):
+                return {}
+            rows = (
+                orm_session(active_conn)
+                .execute(
+                    select(JournalEntryModel.id, JournalEntryModel.entry_number).where(
+                        JournalEntryModel.id.in_(unique_ids)
+                    )
+                )
+                .all()
+            )
+            return {row[0]: str(row[1]) for row in rows}
+
     def count_journal_entries(
         self,
         ctx: CompanyContext,
         *,
         conn: Connection | None = None,
     ) -> int:
-        def _query(active_conn: Connection) -> int:
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "journal_entries"):
                 return 0
             return int(
-                active_conn.execute(text("SELECT COUNT(*) FROM journal_entries")).scalar_one()
+                orm_session(active_conn).scalar(select(func.count()).select_from(JournalEntryModel))
+                or 0
             )
-
-        if conn is not None:
-            return _query(conn)
-        with company_session(ctx) as session_conn:
-            return _query(session_conn)

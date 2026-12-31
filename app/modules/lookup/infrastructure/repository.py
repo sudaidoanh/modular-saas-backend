@@ -5,9 +5,11 @@ from contextlib import nullcontext
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import Connection, RowMapping, text
+from sqlalchemy import Connection, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.sql.elements import ColumnElement
 
+from app.modules.lookup.infrastructure.models import LookupOrderModel, LookupRecordModel
 from app.shared_kernel.domain.constants import PaymentEventType, PaymentStatus
 from app.shared_kernel.domain.exceptions import (
     ConflictError,
@@ -20,47 +22,68 @@ from app.shared_kernel.domain.rules import (
     parse_translations_json,
 )
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
 from app.shared_kernel.infrastructure.db.session import company_session
 
 
 class SqlAlchemyLookupRepository:
     @staticmethod
-    def _serialize_public_preview(row: RowMapping) -> dict[str, Any]:
+    def _parse_details(raw_details: Any) -> dict[str, Any]:
+        if isinstance(raw_details, dict):
+            return raw_details
+        if isinstance(raw_details, str):
+            loaded = json.loads(raw_details)
+            return loaded if isinstance(loaded, dict) else {}
+        return {}
+
+    @staticmethod
+    def _serialize_public_preview(model: LookupRecordModel) -> dict[str, Any]:
         return {
-            "record_code": str(row["record_code"]),
-            "category": str(row["category"]),
-            "subject_name": str(row["subject_name"]),
-            "status_badge": str(row["status_badge"]),
-            "summary": str(row["summary"] or ""),
-            "description": str(row["description"] or ""),
-            "query_fee_cents": int(row["query_fee_cents"]),
-            "translations": parse_translations_json(row["translations_json"]),
+            "record_code": str(model.record_code),
+            "category": str(model.category),
+            "subject_name": str(model.subject_name),
+            "status_badge": str(model.status_badge),
+            "summary": str(model.summary or ""),
+            "description": str(model.description or ""),
+            "query_fee_cents": int(model.query_fee_cents),
+            "translations": parse_translations_json(model.translations_json),
+        }
+
+    @classmethod
+    def _serialize_admin_record(cls, model: LookupRecordModel) -> dict[str, Any]:
+        return {
+            "id": str(model.id),
+            "record_code": str(model.record_code),
+            "category": str(model.category),
+            "subject_name": str(model.subject_name),
+            "status_badge": str(model.status_badge),
+            "summary": str(model.summary),
+            "description": str(model.description or ""),
+            "details": cls._parse_details(model.details_json),
+            "translations": parse_translations_json(model.translations_json),
+            "query_fee_cents": int(model.query_fee_cents),
+            "version_lock": int(model.version_lock),
+            "created_at": model.created_at.isoformat(),
         }
 
     @staticmethod
-    def _serialize_admin_record(row: RowMapping) -> dict[str, Any]:
-        raw_details = row["details_json"]
-        if isinstance(raw_details, dict):
-            details = raw_details
-        elif isinstance(raw_details, str):
-            details = json.loads(raw_details)
-        else:
-            details = {}
-        return {
-            "id": str(row["id"]),
-            "record_code": str(row["record_code"]),
-            "category": str(row["category"]),
-            "subject_name": str(row["subject_name"]),
-            "status_badge": str(row["status_badge"]),
-            "summary": str(row["summary"]),
-            "description": str(row["description"] or ""),
-            "details": details,
-            "translations": parse_translations_json(row["translations_json"]),
-            "query_fee_cents": int(row["query_fee_cents"]),
-            "version_lock": int(row["version_lock"]),
-            "created_at": row["created_at"].isoformat(),
-        }
+    def _build_lookup_conditions(q: str | None, category: str | None) -> list[ColumnElement[bool]]:
+        conditions: list[ColumnElement[bool]] = []
+        clean_cat = category.strip() if category else ""
+        if clean_cat:
+            conditions.append(func.lower(LookupRecordModel.category) == clean_cat.lower())
+        clean_q = q.strip() if q else ""
+        if clean_q:
+            pattern = f"%{clean_q}%"
+            conditions.append(
+                or_(
+                    LookupRecordModel.record_code.ilike(pattern),
+                    LookupRecordModel.subject_name.ilike(pattern),
+                    LookupRecordModel.summary.ilike(pattern),
+                )
+            )
+        return conditions
 
     def list_public_previews(
         self,
@@ -72,37 +95,12 @@ class SqlAlchemyLookupRepository:
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "lookup_records"):
                 return []
-            rows = (
-                active_conn.execute(
-                    text(
-                        "SELECT record_code, category, subject_name, status_badge, summary, "
-                        "description, translations_json, query_fee_cents "
-                        "FROM lookup_records ORDER BY created_at DESC"
-                    )
-                )
-                .mappings()
+            models = (
+                orm_session(active_conn)
+                .scalars(select(LookupRecordModel).order_by(LookupRecordModel.created_at.desc()))
                 .all()
             )
-            return [self._serialize_public_preview(r) for r in rows]
-
-    @staticmethod
-    def _build_lookup_filters(q: str | None, category: str | None) -> tuple[str, dict[str, Any]]:
-        where_clauses = ["1=1"]
-        params: dict[str, Any] = {}
-        clean_cat = category.strip() if category else ""
-        if clean_cat:
-            where_clauses.append("lower(category) = lower(:cat_val)")
-            params["cat_val"] = clean_cat
-        clean_q = q.strip() if q else ""
-        if clean_q:
-            pattern = f"%{clean_q}%"
-            where_clauses.append(
-                "(record_code ILIKE :q_code OR subject_name ILIKE :q_subj OR summary ILIKE :q_sum)"
-            )
-            params["q_code"] = pattern
-            params["q_subj"] = pattern
-            params["q_sum"] = pattern
-        return "WHERE " + " AND ".join(where_clauses), params
+            return [self._serialize_public_preview(m) for m in models]
 
     def list_public_previews_paginated(
         self,
@@ -114,66 +112,43 @@ class SqlAlchemyLookupRepository:
         page_size: int = 20,
         conn: Connection | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
-        where_sql, params = self._build_lookup_filters(q, category)
+        conditions = self._build_lookup_conditions(q, category)
         offset = (page - 1) * page_size
         cm = nullcontext(conn) if conn is not None else company_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "lookup_records"):
                 return [], 0
+            db = orm_session(active_conn)
             total_count = int(
-                active_conn.execute(
-                    text(f"SELECT COUNT(*) FROM lookup_records {where_sql}"), params
-                ).scalar_one()
+                db.scalar(select(func.count()).select_from(LookupRecordModel).where(*conditions))
+                or 0
             )
-            rows = (
-                active_conn.execute(
-                    text(
-                        "SELECT record_code, category, subject_name, status_badge, summary, "
-                        "description, translations_json, query_fee_cents "
-                        f"FROM lookup_records {where_sql} "
-                        "ORDER BY created_at DESC, id ASC LIMIT :limit_val OFFSET :offset_val"
-                    ),
-                    {**params, "limit_val": page_size, "offset_val": offset},
-                )
-                .mappings()
-                .all()
-            )
-            return [self._serialize_public_preview(r) for r in rows], total_count
+            models = db.scalars(
+                select(LookupRecordModel)
+                .where(*conditions)
+                .order_by(LookupRecordModel.created_at.desc(), LookupRecordModel.id.asc())
+                .limit(page_size)
+                .offset(offset)
+            ).all()
+            return [self._serialize_public_preview(m) for m in models], total_count
 
     def get_admin_record(self, ctx: CompanyContext, record_id: UUID) -> dict[str, Any]:
         with company_session(ctx) as conn:
-            row = (
-                conn.execute(
-                    text(
-                        "SELECT id, record_code, category, subject_name, status_badge, summary, "
-                        "description, details_json, translations_json, query_fee_cents, "
-                        "version_lock, created_at "
-                        "FROM lookup_records WHERE id = :rec_id"
-                    ),
-                    {"rec_id": record_id},
-                )
-                .mappings()
-                .first()
+            model = orm_session(conn).scalar(
+                select(LookupRecordModel).where(LookupRecordModel.id == record_id)
             )
-            if not row:
+            if model is None:
                 raise NotFoundError("Lookup record not found")
-            return self._serialize_admin_record(row)
+            return self._serialize_admin_record(model)
 
     def list_admin_records(self, ctx: CompanyContext) -> list[dict[str, Any]]:
         with company_session(ctx) as conn:
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT id, record_code, category, subject_name, status_badge, summary, "
-                        "description, details_json, translations_json, query_fee_cents, "
-                        "version_lock, created_at "
-                        "FROM lookup_records ORDER BY created_at DESC"
-                    )
-                )
-                .mappings()
+            models = (
+                orm_session(conn)
+                .scalars(select(LookupRecordModel).order_by(LookupRecordModel.created_at.desc()))
                 .all()
             )
-            return [self._serialize_admin_record(r) for r in rows]
+            return [self._serialize_admin_record(m) for m in models]
 
     def list_admin_records_paginated(
         self,
@@ -184,29 +159,22 @@ class SqlAlchemyLookupRepository:
         page: int = 1,
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
-        where_sql, params = self._build_lookup_filters(q, category)
+        conditions = self._build_lookup_conditions(q, category)
         offset = (page - 1) * page_size
         with company_session(ctx) as conn:
+            db = orm_session(conn)
             total_count = int(
-                conn.execute(
-                    text(f"SELECT COUNT(*) FROM lookup_records {where_sql}"), params
-                ).scalar_one()
+                db.scalar(select(func.count()).select_from(LookupRecordModel).where(*conditions))
+                or 0
             )
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT id, record_code, category, subject_name, status_badge, summary, "
-                        "description, details_json, translations_json, query_fee_cents, "
-                        "version_lock, created_at "
-                        f"FROM lookup_records {where_sql} "
-                        "ORDER BY created_at DESC, id ASC LIMIT :limit_val OFFSET :offset_val"
-                    ),
-                    {**params, "limit_val": page_size, "offset_val": offset},
-                )
-                .mappings()
-                .all()
-            )
-            return [self._serialize_admin_record(r) for r in rows], total_count
+            models = db.scalars(
+                select(LookupRecordModel)
+                .where(*conditions)
+                .order_by(LookupRecordModel.created_at.desc(), LookupRecordModel.id.asc())
+                .limit(page_size)
+                .offset(offset)
+            ).all()
+            return [self._serialize_admin_record(m) for m in models], total_count
 
     def create_record(self, ctx: CompanyContext, data: dict[str, Any]) -> dict[str, Any]:
         rid = uuid4()
@@ -214,30 +182,27 @@ class SqlAlchemyLookupRepository:
         normalized_translations = normalize_translations(
             data.get("translations"), LOOKUP_TRANSLATION_FIELDS
         )
+        raw_details = data.get("details", {})
+        details_payload: dict[str, Any] = raw_details if isinstance(raw_details, dict) else {}
         try:
             with company_session(ctx) as conn:
-                conn.execute(
-                    text(
-                        "INSERT INTO lookup_records (id, company_id, record_code, category, "
-                        "subject_name, status_badge, summary, description, details_json, "
-                        "translations_json, query_fee_cents) "
-                        "VALUES (:id, :cid, :code, :cat, :subj, :badge, :sum, :desc, "
-                        "CAST(:det AS jsonb), CAST(:trans AS jsonb), :fee)"
-                    ),
-                    {
-                        "id": rid,
-                        "cid": ctx.company_id,
-                        "code": str(data["record_code"]).strip().upper(),
-                        "cat": str(data["category"]).strip(),
-                        "subj": str(data["subject_name"]).strip(),
-                        "badge": str(data.get("status_badge", "verified")),
-                        "sum": str(data.get("summary", "")),
-                        "desc": clean_desc,
-                        "det": json.dumps(data.get("details", {})),
-                        "trans": json.dumps(normalized_translations),
-                        "fee": int(data.get("query_fee_cents", 250)),
-                    },
+                db = orm_session(conn)
+                db.add(
+                    LookupRecordModel(
+                        id=rid,
+                        company_id=ctx.company_id,
+                        record_code=str(data["record_code"]).strip().upper(),
+                        category=str(data["category"]).strip(),
+                        subject_name=str(data["subject_name"]).strip(),
+                        status_badge=str(data.get("status_badge", "verified")),
+                        summary=str(data.get("summary", "")),
+                        description=clean_desc,
+                        details_json=details_payload,
+                        translations_json=normalized_translations,
+                        query_fee_cents=int(data.get("query_fee_cents", 250)),
+                    )
                 )
+                db.flush()
         except IntegrityError as exc:
             raise ConflictError(f"Lookup record '{data['record_code']}' already exists") from exc
         return {
@@ -252,31 +217,18 @@ class SqlAlchemyLookupRepository:
         self, ctx: CompanyContext, record_id: UUID, data: dict[str, Any]
     ) -> dict[str, Any]:
         with company_session(ctx) as conn:
-            existing = (
-                conn.execute(
-                    text(
-                        "SELECT id, record_code, category, subject_name, status_badge, summary, "
-                        "description, details_json, translations_json, query_fee_cents, "
-                        "version_lock, created_at "
-                        "FROM lookup_records WHERE id = :rec_id"
-                    ),
-                    {"rec_id": record_id},
-                )
-                .mappings()
-                .first()
-            )
-            if not existing:
+            db = orm_session(conn)
+            existing = db.scalar(select(LookupRecordModel).where(LookupRecordModel.id == record_id))
+            if existing is None:
                 raise NotFoundError("Lookup record not found")
 
-            set_clauses: list[str] = []
-            params: dict[str, Any] = {"rec_id": record_id}
+            values: dict[str, Any] = {}
 
             if data.get("category") is not None:
                 clean_cat = str(data["category"]).strip()
                 if len(clean_cat) < 2 or len(clean_cat) > 64:
                     raise ValidationError("Lookup category must be between 2 and 64 characters")
-                set_clauses.append("category = :cat_val")
-                params["cat_val"] = clean_cat
+                values["category"] = clean_cat
 
             if data.get("subject_name") is not None:
                 clean_subj = str(data["subject_name"]).strip()
@@ -284,84 +236,62 @@ class SqlAlchemyLookupRepository:
                     raise ValidationError(
                         "Lookup subject_name must be between 2 and 160 characters"
                     )
-                set_clauses.append("subject_name = :subj_val")
-                params["subj_val"] = clean_subj
+                values["subject_name"] = clean_subj
 
             if data.get("status_badge") is not None:
                 clean_badge = str(data["status_badge"]).strip()
                 if not clean_badge or len(clean_badge) > 40:
                     raise ValidationError("Lookup status_badge must be between 1 and 40 characters")
-                set_clauses.append("status_badge = :badge_val")
-                params["badge_val"] = clean_badge
+                values["status_badge"] = clean_badge
 
             if data.get("summary") is not None:
-                set_clauses.append("summary = :sum_val")
-                params["sum_val"] = str(data["summary"])
+                values["summary"] = str(data["summary"])
 
             if data.get("description") is not None:
-                set_clauses.append("description = :desc_val")
-                params["desc_val"] = str(data["description"])
+                values["description"] = str(data["description"])
 
             if data.get("details") is not None:
-                set_clauses.append("details_json = CAST(:det_val AS jsonb)")
-                params["det_val"] = json.dumps(data["details"])
+                raw_details = data["details"]
+                values["details_json"] = raw_details if isinstance(raw_details, dict) else {}
 
             if "translations" in data and data["translations"] is not None:
-                norm_trans = normalize_translations(data["translations"], LOOKUP_TRANSLATION_FIELDS)
-                set_clauses.append("translations_json = CAST(:trans_val AS jsonb)")
-                params["trans_val"] = json.dumps(norm_trans)
+                values["translations_json"] = normalize_translations(
+                    data["translations"], LOOKUP_TRANSLATION_FIELDS
+                )
 
             if data.get("query_fee_cents") is not None:
                 fee = int(data["query_fee_cents"])
                 if fee < 0:
                     raise ValidationError("query_fee_cents must be >= 0")
-                set_clauses.append("query_fee_cents = :fee_val")
-                params["fee_val"] = fee
+                values["query_fee_cents"] = fee
 
             expected_version = data.get("version_lock")
-            if not set_clauses:
-                if expected_version is not None and int(existing["version_lock"]) != int(
+            if not values:
+                if expected_version is not None and int(existing.version_lock) != int(
                     expected_version
                 ):
                     raise ConflictError(
                         f"Stale record version: expected v{expected_version}, "
-                        f"current v{int(existing['version_lock'])} — reload and retry"
+                        f"current v{int(existing.version_lock)} — reload and retry"
                     )
                 return self._serialize_admin_record(existing)
 
-            set_clauses.append("version_lock = version_lock + 1")
-            where_sql = "WHERE id = :rec_id"
+            values["version_lock"] = LookupRecordModel.version_lock + 1
+            upd_stmt = update(LookupRecordModel).where(LookupRecordModel.id == record_id)
             if expected_version is not None:
-                where_sql += " AND version_lock = :expected_version"
-                params["expected_version"] = int(expected_version)
-
-            updated = (
-                conn.execute(
-                    text(
-                        f"UPDATE lookup_records SET {', '.join(set_clauses)} "
-                        f"{where_sql} "
-                        "RETURNING id, record_code, category, subject_name, status_badge, "
-                        "summary, description, details_json, translations_json, query_fee_cents, "
-                        "version_lock, created_at"
-                    ),
-                    params,
-                )
-                .mappings()
-                .first()
+                upd_stmt = upd_stmt.where(LookupRecordModel.version_lock == int(expected_version))
+            updated = db.scalar(
+                upd_stmt.values(**values).returning(LookupRecordModel),
+                execution_options={"populate_existing": True},
             )
-            if not updated:
-                cur = (
-                    conn.execute(
-                        text("SELECT version_lock FROM lookup_records WHERE id = :rec_id"),
-                        {"rec_id": record_id},
-                    )
-                    .mappings()
-                    .first()
+            if updated is None:
+                cur_ver = db.scalar(
+                    select(LookupRecordModel.version_lock).where(LookupRecordModel.id == record_id)
                 )
-                if cur:
+                if cur_ver is not None:
                     raise ConflictError(
                         f"Stale record version: expected v{expected_version}, "
-                        f"current v{int(cur['version_lock'])} — reload and retry"
+                        f"current v{int(cur_ver)} — reload and retry"
                     )
                 raise NotFoundError("Lookup record not found")
             return self._serialize_admin_record(updated)
@@ -369,11 +299,12 @@ class SqlAlchemyLookupRepository:
     def delete_record(self, ctx: CompanyContext, record_id: UUID) -> None:
         try:
             with company_session(ctx) as conn:
-                res = conn.execute(
-                    text("DELETE FROM lookup_records WHERE id = :rec_id"),
-                    {"rec_id": record_id},
+                deleted = orm_session(conn).scalar(
+                    delete(LookupRecordModel)
+                    .where(LookupRecordModel.id == record_id)
+                    .returning(LookupRecordModel.id)
                 )
-                if res.rowcount == 0:
+                if deleted is None:
                     raise NotFoundError("Lookup record not found")
         except IntegrityError as exc:
             raise ConflictError(
@@ -386,43 +317,34 @@ class SqlAlchemyLookupRepository:
         order_id = uuid4()
         intent_id = f"pi_lookup_{str(uuid4())[:12]}"
         with company_session(ctx) as conn:
-            rec = (
-                conn.execute(
-                    text(
-                        "SELECT record_code, subject_name, query_fee_cents "
-                        "FROM lookup_records WHERE upper(record_code) = upper(:code)"
-                    ),
-                    {"code": record_code.strip()},
+            db = orm_session(conn)
+            rec = db.scalar(
+                select(LookupRecordModel).where(
+                    func.upper(LookupRecordModel.record_code) == record_code.strip().upper()
                 )
-                .mappings()
-                .first()
             )
-            if not rec:
+            if rec is None:
                 raise NotFoundError(f"Lookup record '{record_code}' not found")
-            conn.execute(
-                text(
-                    "INSERT INTO lookup_orders "
-                    "(id, company_id, record_code, requester_email, fee_cents, payment_status, "
-                    "intent_id) VALUES (:id, :cid, :code, :email, :fee, :pst, :iid)"
-                ),
-                {
-                    "id": order_id,
-                    "cid": ctx.company_id,
-                    "code": rec["record_code"],
-                    "email": requester_email.strip(),
-                    "fee": int(rec["query_fee_cents"]),
-                    "pst": PaymentStatus.UNPAID.value,
-                    "iid": intent_id,
-                },
+            db.add(
+                LookupOrderModel(
+                    id=order_id,
+                    company_id=ctx.company_id,
+                    record_code=rec.record_code,
+                    requester_email=requester_email.strip(),
+                    fee_cents=int(rec.query_fee_cents),
+                    payment_status=PaymentStatus.UNPAID.value,
+                    intent_id=intent_id,
+                )
             )
-        return {
-            "lookup_order_id": str(order_id),
-            "record_code": str(rec["record_code"]),
-            "subject_name": str(rec["subject_name"]),
-            "fee_cents": int(rec["query_fee_cents"]),
-            "intent_id": intent_id,
-            "payment_status": PaymentStatus.UNPAID.value,
-        }
+            db.flush()
+            return {
+                "lookup_order_id": str(order_id),
+                "record_code": str(rec.record_code),
+                "subject_name": str(rec.subject_name),
+                "fee_cents": int(rec.query_fee_cents),
+                "intent_id": intent_id,
+                "payment_status": PaymentStatus.UNPAID.value,
+            }
 
     def unlock_lookup_order_from_webhook(
         self,
@@ -432,67 +354,57 @@ class SqlAlchemyLookupRepository:
         event_type: str = PaymentEventType.SUCCEEDED.value,
         conn: Connection | None = None,
     ) -> dict[str, Any]:
-        def _unlock(active_conn: Connection) -> dict[str, Any]:
-            row = (
-                active_conn.execute(
-                    text(
-                        "SELECT id, record_code, requester_email, fee_cents "
-                        "FROM lookup_orders WHERE id = :id FOR UPDATE"
-                    ),
-                    {"id": lookup_order_id},
-                )
-                .mappings()
-                .first()
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
+            db = orm_session(active_conn)
+            order = db.scalar(
+                select(LookupOrderModel)
+                .where(LookupOrderModel.id == lookup_order_id)
+                .with_for_update()
             )
-            if not row:
+            if order is None:
                 raise NotFoundError("Lookup order not found")
 
-            fee = int(row["fee_cents"])
+            fee = int(order.fee_cents)
             new_st = (
                 PaymentStatus.PAID.value
                 if event_type == PaymentEventType.SUCCEEDED.value
                 else PaymentStatus.FAILED.value
             )
             if new_st == PaymentStatus.PAID.value:
-                active_conn.execute(
-                    text(
-                        "UPDATE lookup_orders SET payment_status = :st, unlocked_at = NOW() "
-                        "WHERE id = :id"
-                    ),
-                    {"st": new_st, "id": lookup_order_id},
+                db.execute(
+                    update(LookupOrderModel)
+                    .where(LookupOrderModel.id == lookup_order_id)
+                    .values(payment_status=new_st, unlocked_at=func.now())
                 )
             else:
-                active_conn.execute(
-                    text("UPDATE lookup_orders SET payment_status = :st WHERE id = :id"),
-                    {"st": new_st, "id": lookup_order_id},
+                db.execute(
+                    update(LookupOrderModel)
+                    .where(LookupOrderModel.id == lookup_order_id)
+                    .values(payment_status=new_st)
                 )
 
-            record = (
-                active_conn.execute(
-                    text(
-                        "SELECT record_code, category, subject_name, status_badge, summary, "
-                        "details_json FROM lookup_records WHERE record_code = :code"
-                    ),
-                    {"code": row["record_code"]},
-                )
-                .mappings()
-                .first()
+            rec = db.scalar(
+                select(LookupRecordModel).where(LookupRecordModel.record_code == order.record_code)
             )
+            unlocked_record: dict[str, Any] | None = None
+            if rec is not None and new_st == PaymentStatus.PAID.value:
+                unlocked_record = {
+                    "record_code": str(rec.record_code),
+                    "category": str(rec.category),
+                    "subject_name": str(rec.subject_name),
+                    "status_badge": str(rec.status_badge),
+                    "summary": str(rec.summary),
+                    "details_json": self._parse_details(rec.details_json),
+                }
             return {
                 "lookup_order_id": str(lookup_order_id),
-                "record_code": str(row["record_code"]),
-                "requester_email": str(row["requester_email"]),
+                "record_code": str(order.record_code),
+                "requester_email": str(order.requester_email),
                 "fee_cents": fee,
                 "payment_status": new_st,
-                "unlocked_record": (
-                    dict(record) if (record and new_st == PaymentStatus.PAID.value) else None
-                ),
+                "unlocked_record": unlocked_record,
             }
-
-        if conn is not None:
-            return _unlock(conn)
-        with company_session(ctx) as session_conn:
-            return _unlock(session_conn)
 
     def list_customer_lookup_orders_paginated(
         self,
@@ -504,48 +416,56 @@ class SqlAlchemyLookupRepository:
         conn: Connection | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         offset = (page - 1) * page_size
-
-        def _query(active_conn: Connection) -> tuple[list[dict[str, Any]], int]:
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "lookup_orders") or not table_exists(
                 active_conn, ctx.schema_name, "lookup_records"
             ):
                 return [], 0
+            db = orm_session(active_conn)
+            email_lower = requester_email.lower()
             total_count = int(
-                active_conn.execute(
-                    text(
-                        "SELECT COUNT(*) FROM lookup_orders lo "
-                        "WHERE lower(lo.requester_email) = lower(:email) "
-                        "  AND lo.payment_status = 'paid'"
-                    ),
-                    {"email": requester_email},
-                ).scalar_one()
+                db.scalar(
+                    select(func.count())
+                    .select_from(LookupOrderModel)
+                    .where(
+                        func.lower(LookupOrderModel.requester_email) == email_lower,
+                        LookupOrderModel.payment_status == PaymentStatus.PAID.value,
+                    )
+                )
+                or 0
             )
             rows = (
-                active_conn.execute(
-                    text(
-                        "SELECT lo.id, lo.record_code, lr.category, lr.subject_name, "
-                        "lr.status_badge, lr.summary, lr.details_json, lo.fee_cents, "
-                        "lo.unlocked_at, lo.created_at "
-                        "FROM lookup_orders lo "
-                        "JOIN lookup_records lr ON lr.record_code = lo.record_code "
-                        "WHERE lower(lo.requester_email) = lower(:email) "
-                        "  AND lo.payment_status = 'paid' "
-                        "ORDER BY lo.created_at DESC, lo.id ASC LIMIT :limit_val OFFSET :offset_val"
-                    ),
-                    {"email": requester_email, "limit_val": page_size, "offset_val": offset},
+                db.execute(
+                    select(
+                        LookupOrderModel.id,
+                        LookupOrderModel.record_code,
+                        LookupRecordModel.category,
+                        LookupRecordModel.subject_name,
+                        LookupRecordModel.status_badge,
+                        LookupRecordModel.summary,
+                        LookupRecordModel.details_json,
+                        LookupOrderModel.fee_cents,
+                        LookupOrderModel.unlocked_at,
+                        LookupOrderModel.created_at,
+                    )
+                    .join(
+                        LookupRecordModel,
+                        LookupRecordModel.record_code == LookupOrderModel.record_code,
+                    )
+                    .where(
+                        func.lower(LookupOrderModel.requester_email) == email_lower,
+                        LookupOrderModel.payment_status == PaymentStatus.PAID.value,
+                    )
+                    .order_by(LookupOrderModel.created_at.desc(), LookupOrderModel.id.asc())
+                    .limit(page_size)
+                    .offset(offset)
                 )
                 .mappings()
                 .all()
             )
             results: list[dict[str, Any]] = []
             for row in rows:
-                raw_details = row["details_json"]
-                if isinstance(raw_details, dict):
-                    details: dict[str, Any] = raw_details
-                elif isinstance(raw_details, str):
-                    details = json.loads(raw_details)
-                else:
-                    details = {}
                 results.append(
                     {
                         "id": str(row["id"]),
@@ -554,7 +474,7 @@ class SqlAlchemyLookupRepository:
                         "subject_name": str(row["subject_name"]),
                         "status_badge": str(row["status_badge"]),
                         "summary": str(row["summary"]),
-                        "details": details,
+                        "details": self._parse_details(row["details_json"]),
                         "fee_cents": int(row["fee_cents"]),
                         "unlocked_at": (
                             row["unlocked_at"].isoformat()
@@ -566,25 +486,17 @@ class SqlAlchemyLookupRepository:
                 )
             return results, total_count
 
-        if conn is not None:
-            return _query(conn)
-        with company_session(ctx) as session_conn:
-            return _query(session_conn)
-
     def count_records(
         self,
         ctx: CompanyContext,
         *,
         conn: Connection | None = None,
     ) -> int:
-        def _query(active_conn: Connection) -> int:
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "lookup_records"):
                 return 0
             return int(
-                active_conn.execute(text("SELECT COUNT(*) FROM lookup_records")).scalar_one()
+                orm_session(active_conn).scalar(select(func.count()).select_from(LookupRecordModel))
+                or 0
             )
-
-        if conn is not None:
-            return _query(conn)
-        with company_session(ctx) as session_conn:
-            return _query(session_conn)

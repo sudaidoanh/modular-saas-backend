@@ -159,7 +159,10 @@ class AsyncJobsApplicationService:
                         )
                         parsed_rows = self._parse_product_csv(raw)
                         summary = self._jobs.import_products_and_complete_job(
-                            ctx, job_id=job_id, rows=parsed_rows
+                            ctx,
+                            job_id=job_id,
+                            rows=parsed_rows,
+                            actor_email=str(body.get("actor_email", "")),
                         )
                         self._cloud.queue.ack(lane, msg.receipt_handle)
                         processed.append({"job_id": str(job_id), "summary": summary})

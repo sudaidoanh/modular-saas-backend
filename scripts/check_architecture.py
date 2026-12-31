@@ -53,6 +53,7 @@ MODULE_LAYER_DIRS: frozenset[str] = frozenset(
 )
 
 STRICT_BOUNDARY_PREFIXES: tuple[str, ...] = (
+    "app/modules/",
     "app/organization/",
     "app/platform/",
 )
@@ -65,6 +66,7 @@ NO_RAW_TEXT_FILES: frozenset[str] = frozenset(
 )
 
 NO_RAW_TEXT_REPO_PREFIXES: tuple[str, ...] = (
+    "app/modules/",
     "app/organization/",
     "app/platform/",
 )
