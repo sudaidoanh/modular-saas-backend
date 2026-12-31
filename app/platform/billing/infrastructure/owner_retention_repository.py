@@ -17,6 +17,7 @@ from app.shared_kernel.infrastructure.db.alembic_runner import (
 )
 from app.shared_kernel.infrastructure.db.company_ddl import (
     MODULE_PROVISION_ORDER,
+    MODULE_TABLE_GROUPS,
     drop_company_module_tables,
     drop_company_schema,
 )
@@ -293,7 +294,7 @@ class SqlAlchemyOwnerRetentionRepository:
                 )
                 if not locked_mod:
                     continue
-                dropped = drop_company_module_tables(conn, schema_name, ModuleKey(mcode))
+                module_key = ModuleKey(mcode)
                 applied_revs = get_alembic_revisions(conn, schema_name)
                 if any(rev.startswith(f"mod_{mcode}_") for rev in applied_revs):
                     downgrade_schema(
@@ -302,6 +303,9 @@ class SqlAlchemyOwnerRetentionRepository:
                         f"module_{mcode}@base",
                         schema_name=schema_name,
                     )
+                    dropped = list(reversed(MODULE_TABLE_GROUPS[module_key]))
+                else:
+                    dropped = drop_company_module_tables(conn, schema_name, module_key)
                 conn.execute(
                     text(
                         "UPDATE public.company_module_subscriptions "

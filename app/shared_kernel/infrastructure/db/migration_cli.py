@@ -64,12 +64,22 @@ def _execute_cli(args: argparse.Namespace) -> dict[str, Any]:
         }
     if args.status:
         return get_migration_status()
+    if args.scope != "company":
+        if args.schema:
+            raise SystemExit(
+                f"--schema is only valid with --scope company (got --scope {args.scope})"
+            )
+        if args.module:
+            raise SystemExit(
+                f"--module is only valid with --scope company (got --scope {args.scope})"
+            )
     if args.scope == "control":
         return run_control_migrations()
     if args.scope == "company":
-        if not args.schema:
+        raw_schema = str(args.schema or "").strip()
+        if not raw_schema:
             raise SystemExit("--schema <company_schema> is required when --scope company")
-        safe_schema = assert_safe_schema_name(str(args.schema))
+        safe_schema = assert_safe_schema_name(raw_schema)
         if args.module:
             module_key = ModuleKey(args.module)
             applied_module = migrate_company_module_as_owner(safe_schema, module_key)

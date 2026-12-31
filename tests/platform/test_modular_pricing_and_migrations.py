@@ -111,7 +111,10 @@ def _ephemeral_company(
 def _schema_tables(schema_name: str) -> set[str]:
     with control_session() as conn:
         rows = conn.execute(
-            text("SELECT tablename FROM pg_tables WHERE schemaname = :schema"),
+            text(
+                "SELECT tablename FROM pg_tables "
+                "WHERE schemaname = :schema AND tablename <> 'alembic_version'"
+            ),
             {"schema": schema_name},
         ).all()
     return {str(r[0]) for r in rows}

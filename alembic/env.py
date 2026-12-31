@@ -110,7 +110,19 @@ def run_migrations_offline() -> None:
     )
 
     with context.begin_transaction():
+        if scope == "company":
+            context.execute(f"CREATE SCHEMA IF NOT EXISTS {target_schema}")
+            context.execute(f"SET LOCAL search_path TO {target_schema}, public")
+        else:
+            context.execute("SET LOCAL search_path TO public")
+
         context.run_migrations()
+
+        version_table_ref = f"{target_schema}.alembic_version"
+        context.execute(f"REVOKE ALL ON TABLE {version_table_ref} FROM PUBLIC, {APP_RUNTIME_ROLE}")
+        if scope == "control":
+            context.execute(f"GRANT SELECT ON TABLE {version_table_ref} TO {DB_OWNER_ROLE}")
+        context.execute("SET LOCAL search_path TO public")
 
 
 def run_migrations_online() -> None:
