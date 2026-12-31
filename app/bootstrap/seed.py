@@ -98,6 +98,7 @@ def initialize_company_workspace(ctx: CompanyContext) -> None:
             ]
             sidebar = [
                 {"id": "dashboard", "label": "Overview", "path": "/admin", "enabled": True},
+                {"id": "kanban", "label": "Kanban Board", "path": "/admin/kanban", "enabled": True},
                 {"id": "branches", "label": "Branches", "path": "/admin/branches", "enabled": True},
                 {
                     "id": "billing",
@@ -1156,6 +1157,141 @@ def bootstrap_and_seed() -> None:
                     "body": seed_desc,
                 },
             )
+
+    # Idempotently seed 4 realistic Kanban tasks on kuro-group
+    kuro_ctx = seeded_companies.get("kuro-group")
+    if kuro_ctx is not None:
+        owner_uid = seeded_user_ids.get("owner@kuro.dev")
+        accountant_uid = seeded_user_ids.get("accountant@kuro.dev")
+        seller_uid = seeded_user_ids.get("seller@kuro.dev")
+        with company_session(kuro_ctx) as conn:
+            if int(conn.execute(text("SELECT COUNT(*) FROM kanban_tasks")).scalar_one()) == 0:
+                branch_rows = (
+                    conn.execute(
+                        text(
+                            "SELECT id, code FROM branches "
+                            "ORDER BY is_headquarters DESC, created_at ASC"
+                        )
+                    )
+                    .mappings()
+                    .all()
+                )
+                branch_by_code = {str(r["code"]): UUID(str(r["id"])) for r in branch_rows}
+                hq_branch_id = branch_by_code.get("HQ-HCM") or (
+                    UUID(str(branch_rows[0]["id"])) if branch_rows else None
+                )
+                hn_branch_id = branch_by_code.get("BR-HN") or hq_branch_id
+                seed_tasks = [
+                    (
+                        "TSK-KURO01",
+                        "Prepare Season 04 flagship inventory count",
+                        (
+                            "Coordinate barcode cycle count across outerwear and accessories "
+                            "racks prior to weekend flash drop."
+                        ),
+                        "todo",
+                        "high",
+                        hq_branch_id,
+                        owner_uid,
+                        "Minh Le (Kuro Company Owner)",
+                        "owner@kuro.dev",
+                        "2026-12-20",
+                        ["inventory", "hq"],
+                        0,
+                    ),
+                    (
+                        "TSK-KURO02",
+                        "Audit monthly 1% GMV commission reconciliation",
+                        (
+                            "Verify settled order journal entries against the 1% platform "
+                            "billing statement before closing the accounting period."
+                        ),
+                        "in_progress",
+                        "urgent",
+                        hq_branch_id,
+                        accountant_uid,
+                        "Hanh Nguyen (Chief Accountant)",
+                        "accountant@kuro.dev",
+                        "2026-12-22",
+                        ["finance", "billing"],
+                        0,
+                    ),
+                    (
+                        "TSK-KURO03",
+                        "Review Hanoi branch express dispatch SOP",
+                        (
+                            "Standardize same-day courier handover checklist and serial "
+                            "authenticity label scans for northern orders."
+                        ),
+                        "in_review",
+                        "medium",
+                        hn_branch_id,
+                        seller_uid,
+                        "Linh Pham (Branch Seller)",
+                        "seller@kuro.dev",
+                        "2026-12-24",
+                        ["operations", "hanoi"],
+                        0,
+                    ),
+                    (
+                        "TSK-KURO04",
+                        "Publish bilingual Vietnamese storefront banners",
+                        (
+                            "Finalized en/vi translations for hero copy, navigation sidebar, "
+                            "and Season 04 lookbook cards."
+                        ),
+                        "done",
+                        "low",
+                        hq_branch_id,
+                        owner_uid,
+                        "Minh Le (Kuro Company Owner)",
+                        "owner@kuro.dev",
+                        "2026-12-10",
+                        ["storefront", "i18n"],
+                        0,
+                    ),
+                ]
+                for (
+                    tnum,
+                    title,
+                    desc,
+                    status_val,
+                    pri_val,
+                    bid,
+                    auid,
+                    aname,
+                    aemail,
+                    due,
+                    tags,
+                    pos,
+                ) in seed_tasks:
+                    conn.execute(
+                        text(
+                            "INSERT INTO kanban_tasks "
+                            "(id, company_id, branch_id, task_number, title, description, "
+                            "status, priority, assignee_user_id, assignee_name, assignee_email, "
+                            "due_date, tags_json, position, version_lock, created_by_email) "
+                            "VALUES (:id, :cid, :bid, :tnum, :title, :desc, :st, :pri, "
+                            ":auid, :aname, :aemail, :due, CAST(:tags AS jsonb), :pos, 1, "
+                            "'owner@kuro.dev')"
+                        ),
+                        {
+                            "id": uuid4(),
+                            "cid": kuro_ctx.company_id,
+                            "bid": bid,
+                            "tnum": tnum,
+                            "title": title,
+                            "desc": desc,
+                            "st": status_val,
+                            "pri": pri_val,
+                            "auid": auid,
+                            "aname": aname,
+                            "aemail": aemail,
+                            "due": due,
+                            "tags": json.dumps(tags),
+                            "pos": pos,
+                        },
+                    )
 
 
 if __name__ == "__main__":

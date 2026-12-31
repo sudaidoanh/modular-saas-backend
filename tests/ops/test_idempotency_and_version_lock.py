@@ -41,9 +41,9 @@ def test_migration_0004_0005_and_25_forced_rls_tables(client: TestClient) -> Non
     assert status_resp.status_code == 200, status_resp.text
     body = status_resp.json()
     assert body["latest_control_version"] == "0007_phase4c_messaging_and_support_kanban"
-    assert body["latest_company_version"] == "0009_portal_custom_pages"
+    assert body["latest_company_version"] == "0010_tenant_kanban_board"
     assert body["total_control_migrations"] == 7
-    assert body["total_company_migrations"] == 9
+    assert body["total_company_migrations"] == 10
 
     for email, slug in (("owner@kuro.dev", "kuro-group"), ("owner@volt.dev", "volt-labs")):
         token = login_as(client, email)
@@ -55,9 +55,9 @@ def test_migration_0004_0005_and_25_forced_rls_tables(client: TestClient) -> Non
         assert layer3["all_tables_forced"] is True
         tables = {t["table_name"]: t for t in layer3["tables"]}
         if slug == "kuro-group":
-            assert len(tables) == 25
+            assert len(tables) == 27
         else:
-            assert len(tables) >= 8
+            assert len(tables) >= 10
         assert "idempotency_keys" in tables
         assert tables["idempotency_keys"]["rls_enabled"] is True
         assert tables["idempotency_keys"]["rls_forced"] is True
@@ -67,6 +67,12 @@ def test_migration_0004_0005_and_25_forced_rls_tables(client: TestClient) -> Non
         assert "tenant_messages" in tables
         assert tables["tenant_messages"]["rls_enabled"] is True
         assert tables["tenant_messages"]["rls_forced"] is True
+        assert "kanban_tasks" in tables
+        assert tables["kanban_tasks"]["rls_enabled"] is True
+        assert tables["kanban_tasks"]["rls_forced"] is True
+        assert "kanban_task_comments" in tables
+        assert tables["kanban_task_comments"]["rls_enabled"] is True
+        assert tables["kanban_task_comments"]["rls_forced"] is True
 
     # Verify control-plane additions (platform_idempotency_keys, version_lock, failed_attempts)
     with control_session() as conn:
