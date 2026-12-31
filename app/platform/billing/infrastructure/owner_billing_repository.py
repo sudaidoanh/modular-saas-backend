@@ -210,7 +210,7 @@ class SqlAlchemyOwnerBillingRepository:
                         module_breakdown_json=module_breakdown,
                         calculated_by_role=DB_OWNER_ROLE,
                     )
-                    saved_model = db.scalars(
+                    upserted_model = db.scalar(
                         upsert_stmt.on_conflict_do_update(
                             index_elements=[
                                 MonthlyCommissionInvoiceModel.company_id,
@@ -233,8 +233,20 @@ class SqlAlchemyOwnerBillingRepository:
                                 "module_breakdown_json": upsert_stmt.excluded.module_breakdown_json,
                                 "calculated_by_role": upsert_stmt.excluded.calculated_by_role,
                             },
+                            where=(MonthlyCommissionInvoiceModel.status != "paid"),
                         ).returning(MonthlyCommissionInvoiceModel)
-                    ).one()
+                    )
+                    if upserted_model is None:
+                        already_paid = True
+                        saved_model = db.scalars(
+                            select(MonthlyCommissionInvoiceModel).where(
+                                MonthlyCommissionInvoiceModel.company_id == company_id,
+                                MonthlyCommissionInvoiceModel.billing_month == billing_month,
+                                MonthlyCommissionInvoiceModel.invoice_type == "anniversary",
+                            )
+                        ).one()
+                    else:
+                        saved_model = upserted_model
 
                 advance_subscription_billing_cycle(
                     company_id,

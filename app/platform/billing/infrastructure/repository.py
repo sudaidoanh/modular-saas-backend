@@ -233,9 +233,19 @@ class SqlAlchemyBillingRepository:
                         "module_breakdown_json": upsert_stmt.excluded.module_breakdown_json,
                         "due_date": upsert_stmt.excluded.due_date,
                     },
+                    where=(MonthlyCommissionInvoiceModel.status != "paid"),
                 ).returning(MonthlyCommissionInvoiceModel.id)
             )
-            assert inv_id is not None
+            if inv_id is None:
+                paid_row = db.scalar(
+                    select(MonthlyCommissionInvoiceModel).where(
+                        MonthlyCommissionInvoiceModel.company_id == company_id,
+                        MonthlyCommissionInvoiceModel.billing_month == month,
+                        MonthlyCommissionInvoiceModel.invoice_type == "commission",
+                    )
+                )
+                paid_num = paid_row.invoice_number if paid_row is not None else inv_number
+                raise ValidationError(f"Invoice {paid_num} for {month} is already paid")
 
             db.execute(
                 update(CommissionAccrualModel)

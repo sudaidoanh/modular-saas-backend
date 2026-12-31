@@ -4,6 +4,7 @@ from typing import Any
 from uuid import UUID
 
 from app.platform.support.infrastructure.repository import SqlAlchemyPlatformSupportRepository
+from app.shared_kernel.domain.exceptions import ValidationError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 
 
@@ -60,6 +61,8 @@ def append_ticket_message(
     sender_realm: str = "tenant",
     company_id: UUID | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    if sender_realm != "platform" and company_id is None:
+        raise ValidationError("company_id is required for non-platform ticket messages")
     return SqlAlchemyPlatformSupportRepository().append_ticket_message(
         ticket_id,
         principal=principal,

@@ -344,10 +344,10 @@ class SqlAlchemyWorkspaceRepository:
                 "path": "/admin/builder",
                 "enabled": True,
             },
-            {"id": "jobs", "label": "Floci Async Jobs", "path": "/admin/jobs", "enabled": True},
+            {"id": "jobs", "label": "Async Jobs", "path": "/admin/jobs", "enabled": True},
             {
                 "id": "isolation",
-                "label": "3-Layer RLS Proof",
+                "label": "Tenant Isolation",
                 "path": "/admin/isolation",
                 "enabled": True,
             },
@@ -396,16 +396,39 @@ class SqlAlchemyWorkspaceRepository:
             },
         ]
 
+        ws_translations = {
+            "en": {
+                "brand_name": clean_brand,
+                "tagline": clean_tagline,
+                "seo_title": f"{clean_brand} — Official Storefront, Lookup & Journal",
+                "seo_description": (
+                    f"Shop {clean_brand}, verify authentic serials via paid lookup, and read "
+                    "official editorial updates."
+                ),
+                "seo_keywords": f"{ctx.industry}, {ctx.slug}, multi-branch commerce, lookup",
+            },
+            "vi": {
+                "brand_name": clean_brand,
+                "tagline": f"Cổng doanh nghiệp {ctx.industry} đa chi nhánh",
+                "seo_title": f"{clean_brand} — Cửa hàng chính hãng, Tra cứu & Tin tức",
+                "seo_description": (
+                    f"Mua sắm tại {clean_brand}, tra cứu chứng thực sản phẩm có phí và đọc các "
+                    "bài viết chính thức."
+                ),
+                "seo_keywords": f"{ctx.industry}, {ctx.slug}, thương mại đa chi nhánh, tra cứu",
+            },
+        }
+
         def _ensure(active_conn: Connection) -> dict[str, Any]:
             active_conn.execute(
                 text(
                     "INSERT INTO workspace_ui_configs (id, company_id, brand_name, tagline, "
                     "accent_color, surface_theme, seo_title, seo_description, seo_keywords, "
                     "header_menu_json, homepage_blocks_json, sidebar_items_json, "
-                    "dashboard_panels_json, storefront_sidebar_json) "
+                    "dashboard_panels_json, storefront_sidebar_json, translations_json) "
                     "VALUES (:id, :cid, :b, :tag, :acc, :thm, :st, :sd, :sk, "
                     "CAST(:m AS jsonb), CAST(:blk AS jsonb), CAST(:sb AS jsonb), "
-                    "CAST(:pan AS jsonb), CAST(:sfsb AS jsonb)) "
+                    "CAST(:pan AS jsonb), CAST(:sfsb AS jsonb), CAST(:trans AS jsonb)) "
                     "ON CONFLICT (company_id) DO NOTHING"
                 ),
                 {
@@ -426,6 +449,7 @@ class SqlAlchemyWorkspaceRepository:
                     "sb": json.dumps(sidebar),
                     "pan": json.dumps(panels),
                     "sfsb": json.dumps(storefront_sidebar),
+                    "trans": json.dumps(ws_translations),
                 },
             )
             row = (
@@ -442,6 +466,7 @@ class SqlAlchemyWorkspaceRepository:
                 "brand_name": str(row["brand_name"]),
                 "tagline": str(row["tagline"]),
                 "accent_color": str(row["accent_color"]),
+                "translations": parse_translations_json(row["translations_json"]),
                 "version_lock": int(row["version_lock"]),
             }
 

@@ -6,8 +6,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
+import pytest
 from scripts.check_architecture import Violation, classify_file, scan_file
 from sqlalchemy import delete, select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.modules.accounting import public as accounting_public
 from app.modules.commerce import public as commerce_public
@@ -27,6 +29,7 @@ from app.platform.support.infrastructure.models import (
     SupportTicketModel,
 )
 from app.shared_kernel.domain.constants import Role
+from app.shared_kernel.domain.exceptions import ValidationError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext, MembershipClaim
 from app.shared_kernel.infrastructure.db.company_ddl import drop_company_schema
 from app.shared_kernel.infrastructure.db.orm import orm_session
@@ -144,12 +147,10 @@ def test_monthly_commission_invoice_upsert_preserves_anniversary_vs_commission_s
 
         # 2. Run anniversary billing sweep for the SAME billing_month -> separate row
         with owner_transaction() as conn:
-            conn.execute(
-                text(
-                    "UPDATE public.company_subscriptions "
-                    "SET next_billing_at = :due_at WHERE company_id = :cid"
-                ),
-                {"due_at": now - timedelta(minutes=10), "cid": ctx.company_id},
+            orm_session(conn).execute(
+                update(CompanySubscriptionModel)
+                .where(CompanySubscriptionModel.company_id == ctx.company_id)
+                .values(next_billing_at=now - timedelta(minutes=10))
             )
         ann_invoices = billing_public.run_anniversary_billing_sweep(as_of=now)
         ann_inv = next(i for i in ann_invoices if i["company_id"] == str(ctx.company_id))
@@ -158,17 +159,75 @@ def test_monthly_commission_invoice_upsert_preserves_anniversary_vs_commission_s
 
         # Re-running anniversary sweep updates the anniversary row without clobbering commission
         with owner_transaction() as conn:
-            conn.execute(
-                text(
-                    "UPDATE public.company_subscriptions "
-                    "SET next_billing_at = :due_at WHERE company_id = :cid"
-                ),
-                {"due_at": now - timedelta(minutes=5), "cid": ctx.company_id},
+            orm_session(conn).execute(
+                update(CompanySubscriptionModel)
+                .where(CompanySubscriptionModel.company_id == ctx.company_id)
+                .values(next_billing_at=now - timedelta(minutes=5))
             )
         ann_invoices_2 = billing_public.run_anniversary_billing_sweep(as_of=now)
         ann_inv_2 = next(i for i in ann_invoices_2 if i["company_id"] == str(ctx.company_id))
         assert ann_inv_2["id"] == ann_inv["id"]
         assert ann_inv_2["invoice_number"] == ann_inv["invoice_number"]
+
+        # 3. Race-safe paid invoice protection: paid rows MUST NEVER be overwritten by upsert
+        sentinel_due = (now - timedelta(days=15)).date()
+        sentinel_total = 77777
+        with owner_transaction() as conn:
+            orm_session(conn).execute(
+                update(MonthlyCommissionInvoiceModel)
+                .where(
+                    MonthlyCommissionInvoiceModel.id.in_(
+                        [UUID(comm_inv_2["id"]), UUID(ann_inv_2["id"])]
+                    )
+                )
+                .values(
+                    status="paid",
+                    due_date=sentinel_due,
+                    total_due_cents=sentinel_total,
+                    paid_at=now,
+                )
+            )
+            # Direct PostgreSQL ON CONFLICT DO UPDATE WHERE status <> 'paid' skips paid row
+            race_stmt = pg_insert(MonthlyCommissionInvoiceModel).values(
+                id=uuid4(),
+                invoice_number=f"INV-RACE-{uuid4().hex[:6]}",
+                company_id=ctx.company_id,
+                billing_month=billing_month,
+                invoice_type="anniversary",
+                due_date=now.date(),
+                total_due_cents=999999,
+                status="issued",
+            )
+            race_res = orm_session(conn).scalar(
+                race_stmt.on_conflict_do_update(
+                    index_elements=[
+                        MonthlyCommissionInvoiceModel.company_id,
+                        MonthlyCommissionInvoiceModel.billing_month,
+                        MonthlyCommissionInvoiceModel.invoice_type,
+                    ],
+                    set_={
+                        "due_date": race_stmt.excluded.due_date,
+                        "total_due_cents": race_stmt.excluded.total_due_cents,
+                    },
+                    where=(MonthlyCommissionInvoiceModel.status != "paid"),
+                ).returning(MonthlyCommissionInvoiceModel.id)
+            )
+            assert race_res is None
+
+            orm_session(conn).execute(
+                update(CompanySubscriptionModel)
+                .where(CompanySubscriptionModel.company_id == ctx.company_id)
+                .values(next_billing_at=now - timedelta(minutes=2))
+            )
+
+        with pytest.raises(ValidationError, match="already paid"):
+            billing_public.generate_monthly_invoice(ctx.company_id, ctx.slug, billing_month)
+
+        ann_paid_sweep = billing_public.run_anniversary_billing_sweep(as_of=now)
+        ann_paid = next(i for i in ann_paid_sweep if i["company_id"] == str(ctx.company_id))
+        assert ann_paid["status"] == "paid"
+        assert ann_paid["total_due_cents"] == sentinel_total
+        assert ann_paid["due_date"] == sentinel_due.isoformat()
 
         with control_session() as conn:
             rows = (
@@ -183,6 +242,10 @@ def test_monthly_commission_invoice_upsert_preserves_anniversary_vs_commission_s
             )
         assert {r.invoice_type for r in rows} == {"commission", "anniversary"}
         assert len(rows) == 2
+        for r in rows:
+            assert r.status == "paid"
+            assert int(r.total_due_cents) == sentinel_total
+            assert r.due_date == sentinel_due
 
 
 def test_platform_public_gateways_batch_enrichment_and_support_lifecycle() -> None:
@@ -249,6 +312,29 @@ def test_platform_public_gateways_batch_enrichment_and_support_lifecycle() -> No
 
         open_after = support_public.count_open_tickets(company_id=ctx.company_id)
         assert open_after == open_before + 1
+
+        # Fail-closed tenant scoping: non-platform realm without company_id must fail closed
+        with pytest.raises(ValidationError, match="company_id is required"):
+            support_public.append_ticket_message(
+                created_ticket_id,
+                principal=principal,
+                body="Must be rejected without company_id",
+                sender_realm="tenant",
+                company_id=None,
+            )
+
+        from app.platform.support.infrastructure.repository import (
+            SqlAlchemyPlatformSupportRepository,
+        )
+
+        with pytest.raises(ValidationError, match="company_id is required"):
+            SqlAlchemyPlatformSupportRepository().append_ticket_message(
+                created_ticket_id,
+                principal=principal,
+                body="Must also be rejected at repository layer",
+                sender_realm="tenant",
+                company_id=None,
+            )
 
         _, reply_msg = support_public.append_ticket_message(
             created_ticket_id,
@@ -363,6 +449,18 @@ def test_wave2_architecture_rules_platform_strict_isolation(tmp_path: Path) -> N
         )
         assert "ARCH904" in _rules(scan_file(path, rel)), f"Expected ARCH904 for {rel}"
 
+    # ARCH905: Wave 2 public.py gateways forbid ORM model exports and sqlalchemy.text
+    billing_pub_rel = "app/platform/billing/public.py"
+    for snippet in (
+        "from app.platform.billing.infrastructure.models import MonthlyCommissionInvoiceModel\n",
+        "from sqlalchemy import text\n",
+        "from fastapi import APIRouter\n",
+    ):
+        path = _write(tmp_path, billing_pub_rel, snippet)
+        assert "ARCH905" in _rules(scan_file(path, billing_pub_rel)), (
+            f"Expected ARCH905 for Wave 2 public gateway:\n{snippet}"
+        )
+
 
 def test_platform_service_provision_company_uses_public_gateways_only() -> None:
     """PlatformApplicationService.provision_company initializes branch & workspace without seed."""
@@ -389,6 +487,8 @@ def test_platform_service_provision_company_uses_public_gateways_only() -> None:
         assert branches_public.count_branches(ctx) >= 1
         ws = workspace_public.ensure_default_workspace_config(ctx, brand_name=ctx.name)
         assert ws["brand_name"] == ctx.name
+        assert "en" in ws["translations"] and "vi" in ws["translations"]
+        assert ws["translations"]["en"]["brand_name"] == ctx.name
     finally:
         if schema_name is not None:
             with owner_transaction() as conn:

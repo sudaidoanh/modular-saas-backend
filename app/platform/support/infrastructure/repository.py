@@ -16,7 +16,7 @@ from app.platform.support.infrastructure.models import (
     SupportTicketModel,
 )
 from app.shared_kernel.domain.constants import SupportTicketStatus
-from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError
+from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError, ValidationError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.session import control_session
@@ -486,6 +486,8 @@ class SqlAlchemyPlatformSupportRepository:
         sender_realm: str = "platform",
         company_id: UUID | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
+        if sender_realm != "platform" and company_id is None:
+            raise ValidationError("company_id is required for non-platform ticket messages")
         msg_id = uuid4()
         with control_session() as conn:
             db = orm_session(conn)
