@@ -25,7 +25,11 @@ from app.shared_kernel.domain.exceptions import (
 )
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext, MembershipClaim
 from app.shared_kernel.infrastructure.db.orm import orm_session
-from app.shared_kernel.infrastructure.db.session import company_session, control_session
+from app.shared_kernel.infrastructure.db.session import (
+    company_session,
+    control_read_session,
+    control_session,
+)
 from app.shared_kernel.infrastructure.security.jwt_service import (
     DUMMY_PASSWORD_HASH,
     create_access_token,
@@ -152,7 +156,7 @@ class SqlAlchemyIdentityRepository:
         return memberships, has_inactive_temp
 
     def load_principal_by_user_id(self, user_id: UUID) -> AuthPrincipal | None:
-        with control_session() as conn:
+        with control_read_session() as conn:
             user = orm_session(conn).scalar(select(UserModel).where(UserModel.id == user_id))
             if user is None:
                 return None
@@ -258,7 +262,7 @@ class SqlAlchemyIdentityRepository:
         }
 
     def get_team_member(self, ctx: CompanyContext, user_id: UUID) -> dict[str, Any]:
-        with control_session() as conn:
+        with control_read_session() as conn:
             row = (
                 orm_session(conn)
                 .execute(
@@ -289,7 +293,7 @@ class SqlAlchemyIdentityRepository:
         )
 
     def list_team(self, ctx: CompanyContext) -> list[dict[str, Any]]:
-        with control_session() as conn:
+        with control_read_session() as conn:
             rows = (
                 orm_session(conn)
                 .execute(
@@ -354,7 +358,7 @@ class SqlAlchemyIdentityRepository:
             count_stmt = count_stmt.where(q_cond)
 
         offset = (page - 1) * page_size
-        with control_session() as conn:
+        with control_read_session() as conn:
             db = orm_session(conn)
             total_count = int(db.scalar(count_stmt) or 0)
             rows = db.execute(
@@ -630,7 +634,7 @@ class SqlAlchemyIdentityRepository:
 
         if conn is not None:
             return _query(conn)
-        with control_session() as session_conn:
+        with control_read_session() as session_conn:
             return _query(session_conn)
 
     def get_users_by_ids(
@@ -653,7 +657,7 @@ class SqlAlchemyIdentityRepository:
 
         if conn is not None:
             return _query(conn)
-        with control_session() as session_conn:
+        with control_read_session() as session_conn:
             return _query(session_conn)
 
     def get_user_by_email(
@@ -672,7 +676,7 @@ class SqlAlchemyIdentityRepository:
 
         if conn is not None:
             return _query(conn)
-        with control_session() as session_conn:
+        with control_read_session() as session_conn:
             return _query(session_conn)
 
     def list_company_members_brief(
@@ -706,7 +710,7 @@ class SqlAlchemyIdentityRepository:
 
         if conn is not None:
             return _query(conn)
-        with control_session() as session_conn:
+        with control_read_session() as session_conn:
             return _query(session_conn)
 
     def upsert_temp_maintenance_membership(
@@ -872,7 +876,7 @@ class SqlAlchemyIdentityRepository:
 
         if conn is not None:
             return _query(conn)
-        with control_session() as session_conn:
+        with control_read_session() as session_conn:
             return _query(session_conn)
 
     def list_active_company_members(
@@ -916,7 +920,7 @@ class SqlAlchemyIdentityRepository:
 
         if conn is not None:
             return _query(conn)
-        with control_session() as session_conn:
+        with control_read_session() as session_conn:
             return _query(session_conn)
 
     def get_active_company_member(
@@ -962,7 +966,7 @@ class SqlAlchemyIdentityRepository:
 
         if conn is not None:
             return _query(conn)
-        with control_session() as session_conn:
+        with control_read_session() as session_conn:
             return _query(session_conn)
 
     def update_temp_maintenance_expiry(
@@ -1033,7 +1037,7 @@ class SqlAlchemyIdentityRepository:
 
         if conn is not None:
             return _query(conn)
-        with control_session() as session_conn:
+        with control_read_session() as session_conn:
             return _query(session_conn)
 
     def list_platform_admins(
@@ -1055,5 +1059,5 @@ class SqlAlchemyIdentityRepository:
 
         if conn is not None:
             return _query(conn)
-        with control_session() as session_conn:
+        with control_read_session() as session_conn:
             return _query(session_conn)

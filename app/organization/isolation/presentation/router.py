@@ -33,10 +33,19 @@ def liveness() -> dict[str, str]:
 
 
 @router.get("/api/health/ready")
-def readiness() -> dict[str, str]:
+def readiness() -> dict[str, Any]:
+    svc = IsolationApplicationService()
     try:
-        if IsolationApplicationService().check_readiness():
-            return {"status": "ready"}
+        if svc.check_readiness():
+            pools = svc.get_pool_metrics()
+            return {
+                "status": "ready",
+                "database": "ok",
+                "db_replica_configured": bool(
+                    pools["app_read"]["replica_enabled"] or pools["owner_read"]["replica_enabled"]
+                ),
+                "db_pools": pools,
+            }
     except Exception as exc:
         logger.warning("Database readiness check failed", exc_info=True)
         raise HTTPException(status_code=503, detail="DB not ready") from exc

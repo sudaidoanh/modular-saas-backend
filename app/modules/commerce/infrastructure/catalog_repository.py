@@ -28,7 +28,10 @@ from app.shared_kernel.domain.rules import (
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
-from app.shared_kernel.infrastructure.db.session import company_session
+from app.shared_kernel.infrastructure.db.session import (
+    company_read_only_session,
+    company_session,
+)
 from app.shared_kernel.infrastructure.security.sanitizers import validate_safe_url
 
 
@@ -105,7 +108,7 @@ class SqlAlchemyCatalogRepository:
         *,
         conn: Connection | None = None,
     ) -> list[dict[str, Any]]:
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "categories"):
                 return []
@@ -141,7 +144,7 @@ class SqlAlchemyCatalogRepository:
             conditions.append(CategoryModel.is_visible.is_(is_visible))
 
         offset = (page - 1) * page_size
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             db = orm_session(conn)
             total_count = int(
                 db.scalar(select(func.count()).select_from(CategoryModel).where(*conditions)) or 0
@@ -160,7 +163,7 @@ class SqlAlchemyCatalogRepository:
             return [self._serialize_category(m) for m in models], total_count
 
     def get_category(self, ctx: CompanyContext, category_id: UUID) -> dict[str, Any]:
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             model = orm_session(conn).scalar(
                 select(CategoryModel).where(CategoryModel.id == category_id)
             )
@@ -325,7 +328,7 @@ class SqlAlchemyCatalogRepository:
         return self._enrich_product_rows(ctx, conn, [(prod, cat_name, cat_slug)])[0]
 
     def get_product(self, ctx: CompanyContext, product_id: UUID) -> dict[str, Any]:
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             return self._fetch_product_by_id(ctx, conn, product_id)
 
     def list_products(
@@ -343,7 +346,7 @@ class SqlAlchemyCatalogRepository:
             bid = _parse_uuid(branch_id, "branch_id")
             conditions.append(or_(ProductModel.branch_id == bid, ProductModel.branch_id.is_(None)))
 
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "products") or not table_exists(
                 active_conn, ctx.schema_name, "categories"
@@ -395,7 +398,7 @@ class SqlAlchemyCatalogRepository:
             )
 
         offset = (page - 1) * page_size
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "products") or not table_exists(
                 active_conn, ctx.schema_name, "categories"
@@ -427,7 +430,7 @@ class SqlAlchemyCatalogRepository:
     def get_public_product_by_sku(
         self, ctx: CompanyContext, sku: str
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             row = (
                 orm_session(conn)
                 .execute(
@@ -454,7 +457,7 @@ class SqlAlchemyCatalogRepository:
             return product, branch_stock
 
     def list_active_product_skus(self, ctx: CompanyContext) -> list[dict[str, Any]]:
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             rows = (
                 orm_session(conn)
                 .execute(
@@ -467,7 +470,7 @@ class SqlAlchemyCatalogRepository:
             return [{"sku": str(r[0]), "updated_at": r[1].isoformat()} for r in rows]
 
     def get_product_branch_id(self, ctx: CompanyContext, product_id: UUID) -> str | None:
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             row = (
                 orm_session(conn)
                 .execute(select(ProductModel.branch_id).where(ProductModel.id == product_id))
@@ -667,7 +670,7 @@ class SqlAlchemyCatalogRepository:
         *,
         conn: Connection | None = None,
     ) -> list[dict[str, Any]]:
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "products"):
                 return []
@@ -688,7 +691,7 @@ class SqlAlchemyCatalogRepository:
         *,
         conn: Connection | None = None,
     ) -> dict[str, int]:
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             db = orm_session(active_conn)
             categories = (
@@ -712,7 +715,7 @@ class SqlAlchemyCatalogRepository:
         *,
         conn: Connection | None = None,
     ) -> dict[str, Any] | None:
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "products"):
                 return None
@@ -731,7 +734,7 @@ class SqlAlchemyCatalogRepository:
         unique_ids = list(dict.fromkeys(product_ids))
         if not unique_ids:
             return {}
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "products"):
                 return {}
@@ -748,7 +751,7 @@ class SqlAlchemyCatalogRepository:
         *,
         conn: Connection | None = None,
     ) -> list[dict[str, Any]]:
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "products"):
                 return []
@@ -790,7 +793,7 @@ class SqlAlchemyCatalogRepository:
         if not clean_q:
             return []
         pattern = f"%{clean_q}%"
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "products"):
                 return []

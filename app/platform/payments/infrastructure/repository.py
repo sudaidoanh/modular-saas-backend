@@ -37,7 +37,11 @@ from app.shared_kernel.domain.exceptions import NotFoundError
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
-from app.shared_kernel.infrastructure.db.session import company_session, control_session
+from app.shared_kernel.infrastructure.db.session import (
+    company_read_only_session,
+    company_session,
+    control_session,
+)
 from app.shared_kernel.infrastructure.observability.request_context import get_request_id
 
 
@@ -176,7 +180,7 @@ class SqlAlchemyPaymentWebhookRepository:
         if not clean_req:
             return []
         safe_limit = max(1, min(int(limit), 500))
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "payment_ledger"):
                 return []

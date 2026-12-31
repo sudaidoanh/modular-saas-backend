@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import html
+from contextlib import nullcontext
 from datetime import UTC, date, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, insert, select, update
+from sqlalchemy import Connection, func, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.platform.billing.infrastructure.models import (
@@ -21,7 +22,7 @@ from app.platform.plans.public import get_plans_map
 from app.shared_kernel.domain.constants import PLATFORM_COMMISSION_RATE_BPS
 from app.shared_kernel.domain.exceptions import NotFoundError, ValidationError
 from app.shared_kernel.infrastructure.db.orm import orm_session
-from app.shared_kernel.infrastructure.db.session import control_session
+from app.shared_kernel.infrastructure.db.session import control_read_session, control_session
 
 
 def current_billing_month() -> str:
@@ -255,12 +256,12 @@ class SqlAlchemyBillingRepository:
                 )
                 .values(invoice_id=inv_id)
             )
+            return self.get_invoice(inv_id, conn=conn)
 
-        return self.get_invoice(inv_id)
-
-    def get_invoice(self, invoice_id: UUID) -> dict[str, Any]:
-        with control_session() as conn:
-            inv = orm_session(conn).scalar(
+    def get_invoice(self, invoice_id: UUID, *, conn: Connection | None = None) -> dict[str, Any]:
+        cm = nullcontext(conn) if conn is not None else control_read_session()
+        with cm as active_conn:
+            inv = orm_session(active_conn).scalar(
                 select(MonthlyCommissionInvoiceModel).where(
                     MonthlyCommissionInvoiceModel.id == invoice_id
                 )
@@ -270,7 +271,7 @@ class SqlAlchemyBillingRepository:
             return serialize_invoice_model(inv)
 
     def list_company_invoices(self, company_id: UUID) -> list[dict[str, Any]]:
-        with control_session() as conn:
+        with control_read_session() as conn:
             invoices = (
                 orm_session(conn)
                 .scalars(
@@ -286,7 +287,7 @@ class SqlAlchemyBillingRepository:
             return [serialize_invoice_model(i) for i in invoices]
 
     def list_all_invoices(self, *, limit: int = 50) -> list[dict[str, Any]]:
-        with control_session() as conn:
+        with control_read_session() as conn:
             invoices = (
                 orm_session(conn)
                 .scalars(
@@ -309,7 +310,7 @@ class SqlAlchemyBillingRepository:
 
     def list_company_billing(self, company_id: UUID) -> dict[str, Any]:
         month = current_billing_month()
-        with control_session() as conn:
+        with control_read_session() as conn:
             db = orm_session(conn)
             invoices = db.scalars(
                 select(MonthlyCommissionInvoiceModel)
@@ -366,7 +367,7 @@ class SqlAlchemyBillingRepository:
                     payment_idempotency_key=idempotency_key,
                 )
             )
-        return self.get_invoice(invoice_id)
+            return self.get_invoice(invoice_id, conn=conn)
 
     def mark_overdue_invoices(self, as_of_date: date | None = None) -> list[dict[str, Any]]:
         cutoff = as_of_date or datetime.now(UTC).date()
@@ -703,7 +704,7 @@ class SqlAlchemyBillingRepository:
 </html>"""
 
     def platform_revenue_summary(self) -> dict[str, Any]:
-        with control_session() as conn:
+        with control_read_session() as conn:
             db = orm_session(conn)
             plan_counts = count_subscriptions_by_plan(active_only=True, conn=conn)
             plans_map = get_plans_map(conn=conn)

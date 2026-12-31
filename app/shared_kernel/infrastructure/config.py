@@ -40,6 +40,21 @@ class Settings(BaseSettings):
     app_database_url: str = (
         "postgresql+psycopg://app_runtime:app_runtime_dev_password@localhost:5439/modular_saas"
     )
+    app_read_database_url: str | None = None
+    owner_read_database_url: str | None = None
+    redis_url: str | None = None
+
+    db_pool_size: int = 15
+    db_max_overflow: int = 25
+    db_read_pool_size: int = 20
+    db_read_max_overflow: int = 30
+    db_admin_pool_size: int = 3
+    db_admin_max_overflow: int = 5
+    db_owner_pool_size: int = 5
+    db_owner_max_overflow: int = 10
+    db_pool_timeout: int = 30
+    db_pool_recycle: int = 1800
+    db_pool_pre_ping: bool = True
 
     jwt_secret: str = DEV_DEFAULT_JWT_SECRET
     jwt_expire_minutes: int = 480

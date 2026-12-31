@@ -31,7 +31,10 @@ from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError, Va
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
-from app.shared_kernel.infrastructure.db.session import company_session
+from app.shared_kernel.infrastructure.db.session import (
+    company_read_only_session,
+    company_session,
+)
 
 
 def _parse_uuid(value: str, field_name: str) -> UUID:
@@ -226,7 +229,7 @@ class SqlAlchemyOrderRepository:
         if branch_id:
             stmt = stmt.where(OrderModel.branch_id == _parse_uuid(branch_id, "branch_id"))
         stmt = stmt.order_by(OrderModel.created_at.desc())
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             models = orm_session(conn).scalars(stmt).all()
             branch_ids = [m.branch_id for m in models]
             branches_by_id = (
@@ -271,7 +274,7 @@ class SqlAlchemyOrderRepository:
             conditions.append(OrderModel.status == clean_status)
 
         offset = (page - 1) * page_size
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             db = orm_session(conn)
             total_count = int(
                 db.scalar(select(func.count()).select_from(OrderModel).where(*conditions)) or 0
@@ -301,7 +304,7 @@ class SqlAlchemyOrderRepository:
             return items, total_count
 
     def get_order_detail(self, ctx: CompanyContext, order_id: UUID) -> dict[str, Any]:
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             db = orm_session(conn)
             order = db.scalar(select(OrderModel).where(OrderModel.id == order_id))
             if order is None:
@@ -339,7 +342,7 @@ class SqlAlchemyOrderRepository:
             }
 
     def get_order_branch_id(self, ctx: CompanyContext, order_id: UUID) -> str:
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             bid = orm_session(conn).scalar(
                 select(OrderModel.branch_id).where(OrderModel.id == order_id)
             )
@@ -397,7 +400,7 @@ class SqlAlchemyOrderRepository:
             }
 
     def list_order_refunds(self, ctx: CompanyContext, order_id: UUID) -> list[dict[str, Any]]:
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             models = (
                 orm_session(conn)
                 .scalars(
@@ -720,7 +723,7 @@ class SqlAlchemyOrderRepository:
         period_end: datetime,
         conn: Connection | None = None,
     ) -> dict[str, Any]:
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "orders"):
                 return {
@@ -876,7 +879,7 @@ class SqlAlchemyOrderRepository:
     ) -> tuple[list[dict[str, Any]], int]:
         offset = (page - 1) * page_size
         email_lower = customer_email.lower()
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "orders"):
                 return [], 0
@@ -970,7 +973,7 @@ class SqlAlchemyOrderRepository:
         *,
         conn: Connection | None = None,
     ) -> dict[str, int]:
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "orders"):
                 return {"orders": 0, "paid_orders": 0, "revenue_cents": 0}
@@ -1009,7 +1012,7 @@ class SqlAlchemyOrderRepository:
         *,
         conn: Connection | None = None,
     ) -> list[dict[str, Any]]:
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "orders"):
                 return []

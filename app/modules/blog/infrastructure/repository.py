@@ -21,7 +21,10 @@ from app.shared_kernel.domain.rules import (
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
-from app.shared_kernel.infrastructure.db.session import company_session
+from app.shared_kernel.infrastructure.db.session import (
+    company_read_only_session,
+    company_session,
+)
 from app.shared_kernel.infrastructure.security.sanitizers import validate_safe_url
 
 
@@ -51,7 +54,7 @@ class SqlAlchemyBlogRepository:
         *,
         conn: Connection | None = None,
     ) -> list[dict[str, Any]]:
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "blog_posts"):
                 return []
@@ -97,7 +100,7 @@ class SqlAlchemyBlogRepository:
             count_stmt = count_stmt.where(q_cond)
 
         offset = (page - 1) * page_size
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "blog_posts"):
                 return [], 0
@@ -114,7 +117,7 @@ class SqlAlchemyBlogRepository:
             return [self._serialize_post(m) for m in models], total_count
 
     def get_post(self, ctx: CompanyContext, post_id: UUID) -> dict[str, Any]:
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             model = orm_session(conn).scalar(
                 select(BlogPostModel).where(BlogPostModel.id == post_id)
             )
@@ -123,7 +126,7 @@ class SqlAlchemyBlogRepository:
             return self._serialize_post(model)
 
     def get_published_post_by_slug(self, ctx: CompanyContext, slug: str) -> dict[str, Any]:
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             model = orm_session(conn).scalar(
                 select(BlogPostModel).where(
                     func.lower(BlogPostModel.slug) == slug.strip().lower(),
@@ -268,7 +271,7 @@ class SqlAlchemyBlogRepository:
         *,
         conn: Connection | None = None,
     ) -> list[dict[str, Any]]:
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "blog_posts"):
                 return []
@@ -289,7 +292,7 @@ class SqlAlchemyBlogRepository:
         *,
         conn: Connection | None = None,
     ) -> int:
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "blog_posts"):
                 return 0

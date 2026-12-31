@@ -17,7 +17,10 @@ from app.shared_kernel.domain.rules import (
 )
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
-from app.shared_kernel.infrastructure.db.session import company_session
+from app.shared_kernel.infrastructure.db.session import (
+    company_read_only_session,
+    company_session,
+)
 
 
 class SqlAlchemyBranchRepository:
@@ -61,7 +64,7 @@ class SqlAlchemyBranchRepository:
             raise ValidationError("Cannot archive the last active branch")
 
     def get_branch(self, ctx: CompanyContext, branch_id: UUID) -> dict[str, Any]:
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             return self._serialize_branch(self._get_branch_or_404(conn, branch_id))
 
     def get_branch_by_id(
@@ -79,7 +82,7 @@ class SqlAlchemyBranchRepository:
 
         if conn is not None:
             return _query(conn)
-        with company_session(ctx) as session_conn:
+        with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
     def get_branches_by_ids(
@@ -103,7 +106,7 @@ class SqlAlchemyBranchRepository:
 
         if conn is not None:
             return _query(conn)
-        with company_session(ctx) as session_conn:
+        with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
     def search_branch_ids(
@@ -127,7 +130,7 @@ class SqlAlchemyBranchRepository:
 
         if conn is not None:
             return _query(conn)
-        with company_session(ctx) as session_conn:
+        with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
     def list_branches(
@@ -151,7 +154,7 @@ class SqlAlchemyBranchRepository:
 
         if conn is not None:
             return _query(conn)
-        with company_session(ctx) as session_conn:
+        with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
     def list_active_branches(
@@ -177,7 +180,7 @@ class SqlAlchemyBranchRepository:
 
         if conn is not None:
             return _query(conn)
-        with company_session(ctx) as session_conn:
+        with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
     def count_branches(
@@ -193,7 +196,7 @@ class SqlAlchemyBranchRepository:
 
         if conn is not None:
             return _query(conn)
-        with company_session(ctx) as session_conn:
+        with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
     def list_branches_paginated(
@@ -231,7 +234,7 @@ class SqlAlchemyBranchRepository:
                 return [], 0
 
         offset = (page - 1) * page_size
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             db = orm_session(conn)
             total_count = int(db.scalar(count_stmt) or 0)
             models = db.scalars(
@@ -402,7 +405,7 @@ class SqlAlchemyBranchRepository:
 
         if conn is not None:
             return _query(conn)
-        with company_session(ctx) as session_conn:
+        with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
     def ensure_default_branch(

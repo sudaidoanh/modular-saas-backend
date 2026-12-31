@@ -43,6 +43,9 @@ class IsolationApplicationService:
     def check_readiness(self) -> bool:
         return self._isolation.check_db_ready()
 
+    def get_pool_metrics(self) -> dict[str, Any]:
+        return self._isolation.get_db_pool_metrics()
+
     def get_admin_dashboard(
         self,
         ctx: CompanyContext,

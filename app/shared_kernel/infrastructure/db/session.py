@@ -13,7 +13,9 @@ from app.shared_kernel.infrastructure.db.company_ddl import assert_safe_schema_n
 from app.shared_kernel.infrastructure.db.engine import (
     get_admin_engine,
     get_app_engine,
+    get_app_read_engine,
     get_owner_engine,
+    get_owner_read_engine,
 )
 
 logger = logging.getLogger(__name__)
@@ -65,10 +67,10 @@ def owner_advisory_lock(lock_name: str) -> Iterator[bool]:
 
 @contextmanager
 def owner_company_read_session(company_ctx: CompanyContext) -> Iterator[Connection]:
-    """Fail-closed read-only company transaction executed by msb_owner."""
+    """Fail-closed read-only company transaction executed by msb_owner (routed to read engine)."""
     safe_schema = assert_safe_schema_name(company_ctx.schema_name)
 
-    with get_owner_engine().begin() as conn:
+    with get_owner_read_engine().begin() as conn:
         conn.execute(text("SET TRANSACTION READ ONLY"))
         conn.execute(text(f"SET LOCAL search_path TO {safe_schema}, public"))
         conn.execute(
@@ -79,10 +81,16 @@ def owner_company_read_session(company_ctx: CompanyContext) -> Iterator[Connecti
         row = conn.execute(
             text(
                 "SELECT current_user, current_setting('search_path'), "
-                "current_setting('app.current_company_id', true)"
+                "current_setting('app.current_company_id', true), "
+                "current_setting('transaction_read_only')"
             )
         ).one()
-        db_user, active_path, active_cid = str(row[0]), str(row[1]), str(row[2])
+        db_user, active_path, active_cid, tx_ro = (
+            str(row[0]),
+            str(row[1]),
+            str(row[2]),
+            str(row[3]).lower(),
+        )
         first_schema = active_path.split(",")[0].strip().strip('"')
 
         if db_user != DB_OWNER_ROLE:
@@ -95,6 +103,10 @@ def owner_company_read_session(company_ctx: CompanyContext) -> Iterator[Connecti
             raise TenantIsolationError(
                 f"Fail-closed: app.current_company_id mismatch ({active_cid})"
             )
+        if tx_ro != "on":
+            raise TenantIsolationError(
+                f"Fail-closed: expected transaction_read_only='on', got {tx_ro!r}"
+            )
 
         translated_conn = conn.execution_options(schema_translate_map={"tenant": safe_schema})
         yield translated_conn
@@ -102,9 +114,33 @@ def owner_company_read_session(company_ctx: CompanyContext) -> Iterator[Connecti
 
 @contextmanager
 def control_session() -> Iterator[Connection]:
-    """Public schema transaction using restricted app_runtime role."""
+    """Public schema write transaction using restricted app_runtime role on primary."""
     with get_app_engine().begin() as conn:
         conn.execute(text("SET LOCAL search_path TO public"))
+        yield conn
+
+
+@contextmanager
+def control_read_session() -> Iterator[Connection]:
+    """Fail-closed read-only public schema transaction routed to app read engine."""
+    with get_app_read_engine().begin() as conn:
+        conn.execute(text("SET TRANSACTION READ ONLY"))
+        conn.execute(text("SET LOCAL search_path TO public"))
+
+        row = conn.execute(
+            text("SELECT current_user, current_setting('transaction_read_only')")
+        ).one()
+        db_user, tx_ro = str(row[0]), str(row[1]).lower()
+
+        if db_user != APP_RUNTIME_ROLE:
+            raise TenantIsolationError(
+                f"Fail-closed: expected role {APP_RUNTIME_ROLE}, got {db_user}"
+            )
+        if tx_ro != "on":
+            raise TenantIsolationError(
+                f"Fail-closed: expected transaction_read_only='on', got {tx_ro!r}"
+            )
+
         yield conn
 
 
@@ -113,7 +149,7 @@ def company_read_only_session(company_ctx: CompanyContext) -> Iterator[Connectio
     """Fail-closed read-only company transaction (SET TRANSACTION READ ONLY + FORCE RLS)."""
     safe_schema = assert_safe_schema_name(company_ctx.schema_name)
 
-    with get_app_engine().begin() as conn:
+    with get_app_read_engine().begin() as conn:
         conn.execute(text("SET TRANSACTION READ ONLY"))
         conn.execute(text(f"SET LOCAL search_path TO {safe_schema}, public"))
         conn.execute(

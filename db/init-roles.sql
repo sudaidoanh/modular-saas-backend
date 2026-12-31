@@ -12,6 +12,15 @@ GRANT USAGE ON SCHEMA public TO app_runtime;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO app_runtime;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO app_runtime;
 
+-- Dedicated replication role for PostgreSQL 16 streaming read replica
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'replicator') THEN
+    CREATE ROLE replicator WITH REPLICATION LOGIN PASSWORD 'replicator_dev_password';
+  END IF;
+END
+$$;
+
 -- Dedicated DB-owner role for tenant DDL migrations, retention purges & anniversary billing
 -- (NOSUPERUSER, NOCREATEDB, NOCREATEROLE, NOBYPASSRLS)
 DO $$

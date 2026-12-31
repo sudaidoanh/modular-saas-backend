@@ -19,7 +19,7 @@ from app.shared_kernel.domain.constants import SupportTicketStatus
 from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError, ValidationError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
-from app.shared_kernel.infrastructure.db.session import control_session
+from app.shared_kernel.infrastructure.db.session import control_read_session, control_session
 
 
 def _serialize_platform_message(
@@ -133,7 +133,7 @@ class SqlAlchemyPlatformSupportRepository:
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
         offset = (page - 1) * page_size
-        with control_session() as conn:
+        with control_read_session() as conn:
             db = orm_session(conn)
             total = int(
                 db.scalar(
@@ -237,7 +237,7 @@ class SqlAlchemyPlatformSupportRepository:
             q=q,
         )
         offset = (page - 1) * page_size
-        with control_session() as conn:
+        with control_read_session() as conn:
             db = orm_session(conn)
             total = int(
                 db.scalar(select(func.count()).select_from(SupportTicketModel).where(*conditions))
@@ -273,7 +273,7 @@ class SqlAlchemyPlatformSupportRepository:
             priority=priority,
         )
         offset = (page - 1) * page_size
-        with control_session() as conn:
+        with control_read_session() as conn:
             db = orm_session(conn)
             total = int(
                 db.scalar(select(func.count()).select_from(SupportTicketModel).where(*conditions))
@@ -309,7 +309,7 @@ class SqlAlchemyPlatformSupportRepository:
             assignee_user_id=assignee_user_id,
             q=q,
         )
-        with control_session() as conn:
+        with control_read_session() as conn:
             db = orm_session(conn)
             rows = db.scalars(
                 select(SupportTicketModel)
@@ -344,7 +344,7 @@ class SqlAlchemyPlatformSupportRepository:
     def get_ticket_detail(
         self, ticket_id: UUID, *, company_id: UUID | None = None
     ) -> dict[str, Any]:
-        with control_session() as conn:
+        with control_read_session() as conn:
             db = orm_session(conn)
             stmt = select(SupportTicketModel).where(SupportTicketModel.id == ticket_id)
             if company_id is not None:
@@ -541,7 +541,7 @@ class SqlAlchemyPlatformSupportRepository:
             SupportTicketStatus.INVESTIGATING.value,
             SupportTicketStatus.WAITING_TENANT.value,
         )
-        with control_session() as conn:
+        with control_read_session() as conn:
             stmt = (
                 select(func.count())
                 .select_from(SupportTicketModel)

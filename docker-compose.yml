@@ -2,6 +2,18 @@ services:
   postgres:
     image: postgres:16-alpine
     container_name: msb_postgres
+    command:
+      [
+        "postgres",
+        "-c",
+        "wal_level=replica",
+        "-c",
+        "max_wal_senders=10",
+        "-c",
+        "max_replication_slots=10",
+        "-c",
+        "hot_standby=on",
+      ]
     ports:
       - "5439:5432"
     environment:
@@ -11,11 +23,52 @@ services:
     volumes:
       - msb_pgdata:/var/lib/postgresql/data
       - ./db/init-roles.sql:/docker-entrypoint-initdb.d/01-init-roles.sql:ro
+      - ./db/init-replication-hba.sh:/docker-entrypoint-initdb.d/02-init-replication-hba.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U msb_admin -d modular_saas"]
       interval: 5s
       timeout: 3s
       retries: 15
+    restart: unless-stopped
+
+  postgres_replica:
+    image: postgres:16-alpine
+    container_name: msb_postgres_replica
+    entrypoint: ["/bin/sh", "/usr/local/bin/replica-entrypoint.sh"]
+    ports:
+      - "5440:5432"
+    environment:
+      POSTGRES_USER: msb_admin
+      POSTGRES_PASSWORD: msb_admin_dev_password
+      POSTGRES_DB: modular_saas
+      PRIMARY_DB_HOST: postgres
+      PRIMARY_DB_PORT: "5432"
+      REPLICATOR_USER: replicator
+      REPLICATOR_PASSWORD: replicator_dev_password
+    volumes:
+      - msb_pgreplica:/var/lib/postgresql/data
+      - ./db/replica-entrypoint.sh:/usr/local/bin/replica-entrypoint.sh:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U msb_admin -d modular_saas"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: msb_redis
+    command: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    ports:
+      - "6380:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     restart: unless-stopped
 
   mailpit:
@@ -37,6 +90,13 @@ services:
       ADMIN_DATABASE_URL: postgresql+psycopg://msb_admin:msb_admin_dev_password@postgres:5432/modular_saas
       OWNER_DATABASE_URL: postgresql+psycopg://msb_owner:msb_owner_dev_password@postgres:5432/modular_saas
       APP_DATABASE_URL: postgresql+psycopg://app_runtime:app_runtime_dev_password@postgres:5432/modular_saas
+      APP_READ_DATABASE_URL: postgresql+psycopg://app_runtime:app_runtime_dev_password@postgres_replica:5432/modular_saas
+      OWNER_READ_DATABASE_URL: postgresql+psycopg://msb_owner:msb_owner_dev_password@postgres_replica:5432/modular_saas
+      REDIS_URL: redis://redis:6379/0
+      DB_POOL_SIZE: "15"
+      DB_MAX_OVERFLOW: "25"
+      DB_READ_POOL_SIZE: "20"
+      DB_READ_MAX_OVERFLOW: "30"
       SMTP_HOST: mailpit
       SMTP_PORT: "1025"
       MAILPIT_UI_URL: http://localhost:8025
@@ -44,9 +104,14 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      postgres_replica:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
       mailpit:
         condition: service_started
     restart: unless-stopped
 
 volumes:
   msb_pgdata:
+  msb_pgreplica:

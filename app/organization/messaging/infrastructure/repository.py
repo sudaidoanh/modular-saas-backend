@@ -18,7 +18,10 @@ from app.platform.support.public import (
 )
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
-from app.shared_kernel.infrastructure.db.session import company_session
+from app.shared_kernel.infrastructure.db.session import (
+    company_read_only_session,
+    company_session,
+)
 
 
 def _serialize_tenant_message(model: TenantMessageModel) -> dict[str, Any]:
@@ -53,7 +56,7 @@ class SqlAlchemyTenantMessagingRepository:
 
         if conn is not None:
             return _query(conn)
-        with company_session(ctx) as session_conn:
+        with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
     def list_contacts(self, ctx: CompanyContext, *, current_user_id: UUID) -> list[dict[str, Any]]:
@@ -92,7 +95,7 @@ class SqlAlchemyTenantMessagingRepository:
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
         offset = (page - 1) * page_size
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             db = orm_session(conn)
             total = int(
                 db.scalar(

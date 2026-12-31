@@ -13,7 +13,10 @@ from app.shared_kernel.domain.exceptions import ValidationError
 from app.shared_kernel.domain.ports import MailPort
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
-from app.shared_kernel.infrastructure.db.session import company_session
+from app.shared_kernel.infrastructure.db.session import (
+    company_read_only_session,
+    company_session,
+)
 from app.shared_kernel.infrastructure.observability.request_context import (
     bind_request_context,
     get_request_id,
@@ -214,7 +217,7 @@ class SqlAlchemyAuditRepository:
             count_stmt = count_stmt.where(q_cond)
 
         offset = (page - 1) * page_size
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             db = orm_session(conn)
             total = int(db.scalar(count_stmt) or 0)
             models = list(
@@ -262,7 +265,7 @@ class SqlAlchemyAuditRepository:
 
         if conn is not None:
             return _query(conn)
-        with company_session(ctx) as session_conn:
+        with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
     def list_logs_by_request_id(
@@ -290,7 +293,7 @@ class SqlAlchemyAuditRepository:
 
         if conn is not None:
             return _query(conn)
-        with company_session(ctx) as session_conn:
+        with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
     def count_logs(
@@ -307,7 +310,7 @@ class SqlAlchemyAuditRepository:
 
         if conn is not None:
             return _query(conn)
-        with company_session(ctx) as session_conn:
+        with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
 
@@ -421,7 +424,7 @@ class SqlAlchemyOutboxRepository:
             count_stmt = count_stmt.where(req_cond)
 
         offset = (page - 1) * page_size
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             db = orm_session(conn)
             total = int(db.scalar(count_stmt) or 0)
             models = db.scalars(
@@ -461,7 +464,7 @@ class SqlAlchemyOutboxRepository:
 
         if conn is not None:
             return _query(conn)
-        with company_session(ctx) as session_conn:
+        with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
     def list_outbox_by_request_id(
@@ -489,7 +492,7 @@ class SqlAlchemyOutboxRepository:
 
         if conn is not None:
             return _query(conn)
-        with company_session(ctx) as session_conn:
+        with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
     def relay_pending_events(
