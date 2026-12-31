@@ -408,12 +408,12 @@ def test_arch601_602_603_604_infrastructure_repository_rules(tmp_path: Path) -> 
         tmp_path,
         allowlisted_rel,
         (
-            "from sqlalchemy import text\n"
+            "from sqlalchemy import select\n"
             "from app.shared_kernel.infrastructure.db.session import admin_transaction\n"
             "class SqlAlchemyCompanyRepository:\n"
             "    def provision(self) -> None:\n"
             "        with admin_transaction() as conn:\n"
-            "            conn.execute(text('SELECT 1'))\n"
+            "            conn.execute(select(1))\n"
         ),
     )
     assert scan_file(allowlisted, allowlisted_rel) == []

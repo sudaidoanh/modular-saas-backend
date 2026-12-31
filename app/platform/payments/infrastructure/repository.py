@@ -3,37 +3,42 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import text
+from sqlalchemy import Connection, delete, insert, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from app.modules.accounting.infrastructure.repository import SqlAlchemyAccountingRepository
-from app.platform.billing.infrastructure.repository import (
-    SqlAlchemyBillingRepository,
-    calculate_commission_cents,
+from app.modules.accounting.public import (
+    post_commission_invoice_payment_journal,
+    post_lookup_fee_journal,
+    post_order_payment_journal,
+    post_order_refund_journal,
+    post_subscription_payment_journal,
 )
-from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
+from app.modules.commerce.public import settle_order_from_webhook
+from app.modules.lookup.public import unlock_lookup_order_from_webhook
+from app.organization.branches.public import get_branch_by_id
+from app.platform.billing.public import (
+    get_invoice_by_id,
+    mark_invoice_paid,
+    record_commission_accrual,
+)
+from app.platform.companies.public import update_subscription
+from app.platform.payments.infrastructure.models import (
+    PaymentLedgerModel,
+    PaymentWebhookEventModel,
+)
 from app.shared_kernel.domain.constants import (
     ModuleKey,
-    OrderStatus,
     PaymentEventType,
     PaymentFlowType,
     PaymentStatus,
 )
-from app.shared_kernel.domain.exceptions import NotFoundError, ValidationError
+from app.shared_kernel.domain.exceptions import NotFoundError
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.session import company_session, control_session
 
 
 class SqlAlchemyPaymentWebhookRepository:
-    def __init__(
-        self,
-        billing: SqlAlchemyBillingRepository | None = None,
-        accounting: SqlAlchemyAccountingRepository | None = None,
-        companies: SqlAlchemyCompanyRepository | None = None,
-    ) -> None:
-        self._billing = billing or SqlAlchemyBillingRepository()
-        self._accounting = accounting or SqlAlchemyAccountingRepository()
-        self._companies = companies or SqlAlchemyCompanyRepository()
-
     def record_idempotency_key(
         self,
         idempotency_key: str,
@@ -43,44 +48,94 @@ class SqlAlchemyPaymentWebhookRepository:
         event_type: str,
     ) -> bool:
         with control_session() as conn:
-            res = conn.execute(
-                text(
-                    "INSERT INTO public.payment_webhook_events "
-                    "(id, idempotency_key, company_id, flow_type, reference_id, "
-                    "event_type, status) "
-                    "VALUES (:id, :k, :cid, :ft, :rid, :et, 'pending') "
-                    "ON CONFLICT (idempotency_key) DO NOTHING"
-                ),
-                {
-                    "id": uuid4(),
-                    "k": idempotency_key,
-                    "cid": company_id,
-                    "ft": flow_type,
-                    "rid": reference_id,
-                    "et": event_type,
-                },
+            inserted_id = orm_session(conn).scalar(
+                pg_insert(PaymentWebhookEventModel)
+                .values(
+                    id=uuid4(),
+                    idempotency_key=idempotency_key,
+                    company_id=company_id,
+                    flow_type=flow_type,
+                    reference_id=reference_id,
+                    event_type=event_type,
+                    status="pending",
+                )
+                .on_conflict_do_nothing(
+                    index_elements=[PaymentWebhookEventModel.idempotency_key],
+                )
+                .returning(PaymentWebhookEventModel.id)
             )
-        return bool(res.rowcount and res.rowcount > 0)
+        return inserted_id is not None
 
     def mark_idempotency_processed(self, idempotency_key: str) -> None:
         with control_session() as conn:
-            conn.execute(
-                text(
-                    "UPDATE public.payment_webhook_events "
-                    "SET status = 'processed' WHERE idempotency_key = :k"
-                ),
-                {"k": idempotency_key},
+            orm_session(conn).execute(
+                update(PaymentWebhookEventModel)
+                .where(PaymentWebhookEventModel.idempotency_key == idempotency_key)
+                .values(status="processed")
             )
 
     def release_idempotency_key(self, idempotency_key: str) -> None:
         with control_session() as conn:
-            conn.execute(
-                text(
-                    "DELETE FROM public.payment_webhook_events "
-                    "WHERE idempotency_key = :k AND status = 'pending'"
-                ),
-                {"k": idempotency_key},
+            orm_session(conn).execute(
+                delete(PaymentWebhookEventModel).where(
+                    PaymentWebhookEventModel.idempotency_key == idempotency_key,
+                    PaymentWebhookEventModel.status == "pending",
+                )
             )
+
+    def record_payment_ledger_entry(
+        self,
+        ctx: CompanyContext,
+        *,
+        flow_type: str,
+        reference_id: UUID,
+        intent_id: str,
+        event_type: str,
+        amount_cents: int,
+        idempotency_key: str,
+        status: str,
+        branch_id: UUID | None = None,
+        currency: str = "USD",
+        provider: str = "sandbox_hmac",
+        conn: Connection | None = None,
+    ) -> dict[str, Any]:
+        entry_id = uuid4()
+
+        def _insert(active_conn: Connection) -> dict[str, Any]:
+            orm_session(active_conn).execute(
+                insert(PaymentLedgerModel).values(
+                    id=entry_id,
+                    company_id=ctx.company_id,
+                    branch_id=branch_id,
+                    flow_type=flow_type,
+                    reference_id=reference_id,
+                    intent_id=intent_id,
+                    provider=provider,
+                    event_type=event_type,
+                    amount_cents=amount_cents,
+                    currency=currency,
+                    idempotency_key=idempotency_key,
+                    status=status,
+                )
+            )
+            return {
+                "id": str(entry_id),
+                "company_id": str(ctx.company_id),
+                "branch_id": str(branch_id) if branch_id else None,
+                "flow_type": flow_type,
+                "reference_id": str(reference_id),
+                "intent_id": intent_id,
+                "event_type": event_type,
+                "amount_cents": amount_cents,
+                "currency": currency,
+                "idempotency_key": idempotency_key,
+                "status": status,
+            }
+
+        if conn is not None:
+            return _insert(conn)
+        with company_session(ctx) as session_conn:
+            return _insert(session_conn)
 
     def settle_order_transaction(
         self,
@@ -91,155 +146,77 @@ class SqlAlchemyPaymentWebhookRepository:
         idempotency_key: str,
     ) -> dict[str, Any]:
         with company_session(ctx) as conn:
-            order = (
-                conn.execute(
-                    text(
-                        "SELECT o.id, o.branch_id, b.name AS branch_name, o.order_number, "
-                        "o.customer_email, o.customer_name, o.total_cents, o.refunded_cents, "
-                        "o.currency "
-                        "FROM orders o JOIN branches b ON b.id = o.branch_id "
-                        "WHERE o.id = :oid FOR UPDATE OF o"
-                    ),
-                    {"oid": order_id},
-                )
-                .mappings()
-                .first()
+            order = settle_order_from_webhook(
+                ctx,
+                order_id,
+                event_type=event_type,
+                conn=conn,
             )
-            if not order:
-                raise NotFoundError("Order not found in company schema")
+            branch_uuid = UUID(str(order["branch_id"]))
+            branch = get_branch_by_id(ctx, branch_uuid, conn=conn)
+            branch_name = str(branch["name"]) if branch is not None else "Branch"
 
             total_cents = int(order["total_cents"])
-            already_refunded = int(order["refunded_cents"])
-            ledger_amount = total_cents
-            comm_cents = calculate_commission_cents(total_cents)
+            ledger_amount = int(order["ledger_amount"])
+            comm_cents = int(order["commission_cents"])
+            pst = str(order["payment_status"])
+            lst = str(order["ledger_status"])
 
-            if event_type == PaymentEventType.SUCCEEDED.value:
-                ost, pst, lst = OrderStatus.PAID.value, PaymentStatus.PAID.value, "captured"
-                conn.execute(
-                    text(
-                        "UPDATE orders SET status = :ost, payment_status = :pst, "
-                        "commission_cents = :comm, updated_at = NOW() WHERE id = :oid"
-                    ),
-                    {"ost": ost, "pst": pst, "comm": comm_cents, "oid": order_id},
-                )
-            elif event_type == PaymentEventType.REFUNDED.value:
-                refundable = max(total_cents - already_refunded, 0)
-                if refundable <= 0:
-                    raise ValidationError("Order is already fully refunded")
-                ledger_amount = refundable
-                comm_cents = calculate_commission_cents(refundable)
-                ost, pst, lst = (
-                    OrderStatus.REFUNDED.value,
-                    PaymentStatus.REFUNDED.value,
-                    "refunded",
-                )
-                conn.execute(
-                    text(
-                        "UPDATE orders SET status = :ost, payment_status = :pst, "
-                        "refunded_cents = :rc, updated_at = NOW() WHERE id = :oid"
-                    ),
-                    {"ost": ost, "pst": pst, "rc": total_cents, "oid": order_id},
-                )
-            else:
-                ost, pst, lst = (
-                    OrderStatus.PENDING_PAYMENT.value,
-                    PaymentStatus.FAILED.value,
-                    "failed",
-                )
-                comm_cents = 0
-                conn.execute(
-                    text(
-                        "UPDATE orders SET status = :ost, payment_status = :pst, "
-                        "commission_cents = :comm, updated_at = NOW() WHERE id = :oid"
-                    ),
-                    {"ost": ost, "pst": pst, "comm": comm_cents, "oid": order_id},
-                )
-
-            conn.execute(
-                text(
-                    "INSERT INTO payment_ledger (id, company_id, branch_id, flow_type, "
-                    "reference_id, intent_id, event_type, amount_cents, currency, "
-                    "idempotency_key, status) "
-                    "VALUES (:id, :cid, :bid, :ft, :rid, :iid, :et, :amt, :cur, :ikey, :st)"
-                ),
-                {
-                    "id": uuid4(),
-                    "cid": ctx.company_id,
-                    "bid": order["branch_id"],
-                    "ft": PaymentFlowType.ORDER.value,
-                    "rid": order_id,
-                    "iid": intent_id,
-                    "et": event_type,
-                    "amt": ledger_amount,
-                    "cur": str(order["currency"]),
-                    "ikey": idempotency_key,
-                    "st": lst,
-                },
+            self.record_payment_ledger_entry(
+                ctx,
+                branch_id=branch_uuid,
+                flow_type=PaymentFlowType.ORDER.value,
+                reference_id=order_id,
+                intent_id=intent_id,
+                event_type=event_type,
+                amount_cents=ledger_amount,
+                currency=str(order["currency"]),
+                idempotency_key=idempotency_key,
+                status=lst,
+                conn=conn,
             )
 
             if event_type == PaymentEventType.SUCCEEDED.value and ctx.has_module(
                 ModuleKey.ACCOUNTING
             ):
-                sale_lines: list[tuple[str, int, int, str]] = [
-                    ("1120", total_cents, 0, f"Gateway settlement {order['order_number']}"),
-                    ("4000", 0, total_cents, f"Product sales revenue {order['order_number']}"),
-                ]
-                if comm_cents > 0:
-                    sale_lines.append(("5200", comm_cents, 0, "Platform 1% GMV commission expense"))
-                    sale_lines.append(
-                        ("2150", 0, comm_cents, "Platform 1% GMV commission payable (due 1st)")
-                    )
-                self._accounting.post_balanced_journal(
-                    ctx=ctx,
-                    branch_id=order["branch_id"],
-                    reference_type="commerce_order_paid",
-                    reference_id=order_id,
-                    description=(
-                        f"Order {order['order_number']} paid + 1% platform commission accrual"
-                    ),
-                    lines=sale_lines,
+                post_order_payment_journal(
+                    ctx,
+                    branch_id=branch_uuid,
+                    order_id=order_id,
+                    order_number=str(order["order_number"]),
+                    total_cents=total_cents,
+                    commission_cents=comm_cents,
                     conn=conn,
                 )
             elif event_type == PaymentEventType.REFUNDED.value and ctx.has_module(
                 ModuleKey.ACCOUNTING
             ):
-                refund_lines: list[tuple[str, int, int, str]] = [
-                    ("4900", ledger_amount, 0, f"Customer refund {order['order_number']}"),
-                    ("1120", 0, ledger_amount, f"Cash refund payout {order['order_number']}"),
-                ]
-                if comm_cents > 0:
-                    refund_lines.append(
-                        ("2150", comm_cents, 0, "Reversal of 1% commission payable")
-                    )
-                    refund_lines.append(
-                        ("5200", 0, comm_cents, "Reversal of 1% commission expense")
-                    )
-                self._accounting.post_balanced_journal(
-                    ctx=ctx,
-                    branch_id=order["branch_id"],
-                    reference_type="commerce_order_refunded",
-                    reference_id=order_id,
-                    description=f"Order {order['order_number']} refunded + 1% commission reversal",
-                    lines=refund_lines,
+                post_order_refund_journal(
+                    ctx,
+                    branch_id=branch_uuid,
+                    order_id=order_id,
+                    order_number=str(order["order_number"]),
+                    refund_cents=ledger_amount,
+                    commission_reversal_cents=comm_cents,
                     conn=conn,
                 )
 
         accrual = None
         if event_type == PaymentEventType.SUCCEEDED.value:
-            accrual = self._billing.record_commission_accrual(
+            accrual = record_commission_accrual(
                 company_id=ctx.company_id,
-                branch_id=order["branch_id"],
-                branch_name=str(order["branch_name"]),
+                branch_id=branch_uuid,
+                branch_name=branch_name,
                 order_id=order_id,
                 order_number=str(order["order_number"]),
                 entry_type="sale",
                 gross_amount_cents=total_cents,
             )
         elif event_type == PaymentEventType.REFUNDED.value:
-            accrual = self._billing.record_commission_accrual(
+            accrual = record_commission_accrual(
                 company_id=ctx.company_id,
-                branch_id=order["branch_id"],
-                branch_name=str(order["branch_name"]),
+                branch_id=branch_uuid,
+                branch_name=branch_name,
                 order_id=order_id,
                 order_number=str(order["order_number"]),
                 entry_type="refund_reversal",
@@ -249,7 +226,7 @@ class SqlAlchemyPaymentWebhookRepository:
         return {
             "order_id": str(order_id),
             "order_number": str(order["order_number"]),
-            "branch_name": str(order["branch_name"]),
+            "branch_name": branch_name,
             "customer_email": str(order["customer_email"]),
             "currency": str(order["currency"]),
             "ledger_amount": ledger_amount,
@@ -266,7 +243,7 @@ class SqlAlchemyPaymentWebhookRepository:
         event_type: str,
         idempotency_key: str,
     ) -> dict[str, Any]:
-        inv = self._billing.get_invoice(invoice_id)
+        inv = get_invoice_by_id(invoice_id)
         if inv["company_id"] != str(ctx.company_id):
             raise NotFoundError("Commission invoice does not belong to this company")
         if event_type != PaymentEventType.SUCCEEDED.value:
@@ -283,54 +260,30 @@ class SqlAlchemyPaymentWebhookRepository:
         )
 
         with company_session(ctx) as conn:
-            conn.execute(
-                text(
-                    "INSERT INTO payment_ledger (id, company_id, flow_type, reference_id, "
-                    "intent_id, event_type, amount_cents, currency, idempotency_key, status) "
-                    "VALUES (:id, :cid, :ft, :rid, :iid, :et, :amt, 'USD', :ikey, 'captured')"
-                ),
-                {
-                    "id": uuid4(),
-                    "cid": ctx.company_id,
-                    "ft": PaymentFlowType.COMMISSION_INVOICE.value,
-                    "rid": invoice_id,
-                    "iid": intent_id,
-                    "et": event_type,
-                    "amt": due_cents,
-                    "ikey": idempotency_key,
-                },
+            self.record_payment_ledger_entry(
+                ctx,
+                branch_id=None,
+                flow_type=PaymentFlowType.COMMISSION_INVOICE.value,
+                reference_id=invoice_id,
+                intent_id=intent_id,
+                event_type=event_type,
+                amount_cents=due_cents,
+                currency="USD",
+                idempotency_key=idempotency_key,
+                status="captured",
+                conn=conn,
             )
             if due_cents > 0 and ctx.has_module(ModuleKey.ACCOUNTING):
-                journal_lines: list[tuple[str, int, int, str]] = []
-                comm_debit = min(commission_due_cents, due_cents)
-                sub_debit = due_cents - comm_debit
-                if comm_debit > 0:
-                    journal_lines.append(
-                        ("2150", comm_debit, 0, f"Clear payable {inv['invoice_number']}")
-                    )
-                if sub_debit > 0:
-                    journal_lines.append(
-                        (
-                            "5100",
-                            sub_debit,
-                            0,
-                            f"Platform subscription & modules fee {inv['invoice_number']}",
-                        )
-                    )
-                journal_lines.append(
-                    ("1120", 0, due_cents, f"Paid platform invoice {inv['invoice_number']}")
-                )
-                self._accounting.post_balanced_journal(
-                    ctx=ctx,
-                    branch_id=None,
-                    reference_type="platform_commission_paid",
-                    reference_id=invoice_id,
-                    description=f"Settled Platform Billing Invoice {inv['invoice_number']}",
-                    lines=journal_lines,
+                post_commission_invoice_payment_journal(
+                    ctx,
+                    invoice_id=invoice_id,
+                    invoice_number=str(inv["invoice_number"]),
+                    due_cents=due_cents,
+                    commission_due_cents=commission_due_cents,
                     conn=conn,
                 )
 
-        paid_inv = self._billing.mark_invoice_paid(invoice_id, idempotency_key)
+        paid_inv = mark_invoice_paid(invoice_id, idempotency_key)
         return {
             "status": "processed",
             "invoice": paid_inv,
@@ -349,38 +302,29 @@ class SqlAlchemyPaymentWebhookRepository:
         if event_type != PaymentEventType.SUCCEEDED.value:
             return {"status": "failed", "plan_code": plan_code}
 
-        plan = self._companies.switch_subscription_plan(ctx.company_id, plan_code)
+        plan = update_subscription(ctx.company_id, plan_code)
         amount = int(plan["monthly_price_cents"])
 
         with company_session(ctx) as conn:
-            conn.execute(
-                text(
-                    "INSERT INTO payment_ledger (id, company_id, flow_type, reference_id, "
-                    "intent_id, event_type, amount_cents, currency, idempotency_key, status) "
-                    "VALUES (:id, :cid, :ft, :rid, :iid, :et, :amt, 'USD', :ikey, 'captured')"
-                ),
-                {
-                    "id": uuid4(),
-                    "cid": ctx.company_id,
-                    "ft": PaymentFlowType.SUBSCRIPTION.value,
-                    "rid": reference_id,
-                    "iid": intent_id,
-                    "et": event_type,
-                    "amt": amount,
-                    "ikey": idempotency_key,
-                },
+            self.record_payment_ledger_entry(
+                ctx,
+                branch_id=None,
+                flow_type=PaymentFlowType.SUBSCRIPTION.value,
+                reference_id=reference_id,
+                intent_id=intent_id,
+                event_type=event_type,
+                amount_cents=amount,
+                currency="USD",
+                idempotency_key=idempotency_key,
+                status="captured",
+                conn=conn,
             )
             if amount > 0 and ctx.has_module(ModuleKey.ACCOUNTING):
-                self._accounting.post_balanced_journal(
-                    ctx=ctx,
-                    branch_id=None,
-                    reference_type="platform_subscription",
+                post_subscription_payment_journal(
+                    ctx,
                     reference_id=reference_id,
-                    description=f"Platform subscription plan '{plan['name']}'",
-                    lines=[
-                        ("5100", amount, 0, f"SaaS Subscription ({plan['name']})"),
-                        ("1120", 0, amount, f"Paid platform subscription ({plan['name']})"),
-                    ],
+                    plan_name=str(plan["name"]),
+                    amount_cents=amount,
                     conn=conn,
                 )
 
@@ -399,83 +343,37 @@ class SqlAlchemyPaymentWebhookRepository:
         idempotency_key: str,
     ) -> dict[str, Any]:
         with company_session(ctx) as conn:
-            row = (
-                conn.execute(
-                    text(
-                        "SELECT id, record_code, requester_email, fee_cents "
-                        "FROM lookup_orders WHERE id = :id FOR UPDATE"
-                    ),
-                    {"id": lookup_order_id},
-                )
-                .mappings()
-                .first()
+            lookup_res = unlock_lookup_order_from_webhook(
+                ctx,
+                lookup_order_id,
+                event_type=event_type,
+                conn=conn,
             )
-            if not row:
-                raise NotFoundError("Lookup order not found")
-
-            fee = int(row["fee_cents"])
-            new_st = (
-                PaymentStatus.PAID.value
-                if event_type == PaymentEventType.SUCCEEDED.value
-                else PaymentStatus.FAILED.value
-            )
-            if new_st == PaymentStatus.PAID.value:
-                conn.execute(
-                    text(
-                        "UPDATE lookup_orders SET payment_status = :st, unlocked_at = NOW() "
-                        "WHERE id = :id"
-                    ),
-                    {"st": new_st, "id": lookup_order_id},
-                )
-            else:
-                conn.execute(
-                    text("UPDATE lookup_orders SET payment_status = :st WHERE id = :id"),
-                    {"st": new_st, "id": lookup_order_id},
-                )
-            conn.execute(
-                text(
-                    "INSERT INTO payment_ledger (id, company_id, flow_type, reference_id, "
-                    "intent_id, event_type, amount_cents, currency, idempotency_key, status) "
-                    "VALUES (:id, :cid, :ft, :rid, :iid, :et, :amt, 'USD', :ikey, :st)"
-                ),
-                {
-                    "id": uuid4(),
-                    "cid": ctx.company_id,
-                    "ft": PaymentFlowType.LOOKUP.value,
-                    "rid": lookup_order_id,
-                    "iid": intent_id,
-                    "et": event_type,
-                    "amt": fee,
-                    "ikey": idempotency_key,
-                    "st": "captured" if new_st == PaymentStatus.PAID.value else "failed",
-                },
-            )
-            record = (
-                conn.execute(
-                    text(
-                        "SELECT record_code, category, subject_name, status_badge, summary, "
-                        "details_json FROM lookup_records WHERE record_code = :code"
-                    ),
-                    {"code": row["record_code"]},
-                )
-                .mappings()
-                .first()
+            fee = int(lookup_res["fee_cents"])
+            new_st = str(lookup_res["payment_status"])
+            self.record_payment_ledger_entry(
+                ctx,
+                branch_id=None,
+                flow_type=PaymentFlowType.LOOKUP.value,
+                reference_id=lookup_order_id,
+                intent_id=intent_id,
+                event_type=event_type,
+                amount_cents=fee,
+                currency="USD",
+                idempotency_key=idempotency_key,
+                status="captured" if new_st == PaymentStatus.PAID.value else "failed",
+                conn=conn,
             )
             if (
                 new_st == PaymentStatus.PAID.value
                 and fee > 0
                 and ctx.has_module(ModuleKey.ACCOUNTING)
             ):
-                self._accounting.post_balanced_journal(
-                    ctx=ctx,
-                    branch_id=None,
-                    reference_type="paid_lookup",
-                    reference_id=lookup_order_id,
-                    description=f"Paid lookup verification for {row['record_code']}",
-                    lines=[
-                        ("1120", fee, 0, f"Lookup fee {row['record_code']}"),
-                        ("4100", 0, fee, f"Paid lookup revenue {row['record_code']}"),
-                    ],
+                post_lookup_fee_journal(
+                    ctx,
+                    lookup_order_id=lookup_order_id,
+                    record_code=str(lookup_res["record_code"]),
+                    fee_cents=fee,
                     conn=conn,
                 )
 
@@ -484,5 +382,5 @@ class SqlAlchemyPaymentWebhookRepository:
             "flow_type": PaymentFlowType.LOOKUP.value,
             "lookup_order_id": str(lookup_order_id),
             "payment_status": new_st,
-            "unlocked_record": dict(record) if (record and new_st == "paid") else None,
+            "unlocked_record": lookup_res["unlocked_record"],
         }

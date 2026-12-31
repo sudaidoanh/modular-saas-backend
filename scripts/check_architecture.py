@@ -43,25 +43,23 @@ SHARED_KERNEL_FORBIDDEN_APPS: frozenset[str] = frozenset(
     }
 )
 
-BOOTSTRAP_IMPORT_TEMP_ALLOWLIST: frozenset[str] = frozenset(
+MODULE_LAYER_DIRS: frozenset[str] = frozenset(
     {
-        "app/platform/application/service.py",
+        "application",
+        "presentation",
+        "infrastructure",
+        "domain",
     }
 )
 
-WAVE1_STRICT_BOUNDARY_PREFIXES: tuple[str, ...] = (
+STRICT_BOUNDARY_PREFIXES: tuple[str, ...] = (
     "app/organization/branches/",
     "app/organization/audit/",
     "app/organization/identity/",
+    "app/platform/",
 )
 
-WAVE1_STRICT_BOUNDARY_FILES: frozenset[str] = frozenset(
-    {
-        "app/platform/companies/public.py",
-    }
-)
-
-WAVE1_NO_RAW_TEXT_FILES: frozenset[str] = frozenset(
+NO_RAW_TEXT_FILES: frozenset[str] = frozenset(
     {
         "app/shared_kernel/infrastructure/db/idempotency_repository.py",
         "app/shared_kernel/infrastructure/security/principal_repository.py",
@@ -69,6 +67,13 @@ WAVE1_NO_RAW_TEXT_FILES: frozenset[str] = frozenset(
         "app/organization/audit/infrastructure/repository.py",
         "app/organization/identity/infrastructure/repository.py",
     }
+)
+
+NO_RAW_TEXT_REPO_PREFIXES: tuple[str, ...] = (
+    "app/organization/branches/",
+    "app/organization/audit/",
+    "app/organization/identity/",
+    "app/platform/",
 )
 
 DB_SESSION_ONLY_CALLS: frozenset[str] = frozenset(
@@ -825,12 +830,9 @@ def _check_validator_router_or_app_usage(
 
 def _extract_module_root(norm_rel: str) -> tuple[str, str] | None:
     parts = PurePosixPath(norm_rel).parts
-    if (
-        len(parts) >= 4
-        and parts[0] == "app"
-        and parts[1] in MODULE_GROUPS
-        and parts[2] not in {"application", "presentation", "infrastructure", "domain"}
-    ):
+    if len(parts) >= 4 and parts[0] == "app" and parts[1] in MODULE_GROUPS:
+        if parts[2] in MODULE_LAYER_DIRS:
+            return (parts[1], "__root__")
         return (parts[1], parts[2])
     return None
 
@@ -919,9 +921,18 @@ def _check_module_boundary(
                 continue
             if len(segs) >= 2 and segs[1] in {"shared_kernel", "bootstrap"}:
                 continue
-            if own_mod is not None and len(segs) >= 3 and (segs[1], segs[2]) == own_mod:
-                continue
-            if len(segs) >= 4 and segs[1] in MODULE_GROUPS and segs[3] == "public":
+            if own_mod is not None and len(segs) >= 3:
+                if own_mod[1] == "__root__":
+                    if segs[1] == own_mod[0] and segs[2] in MODULE_LAYER_DIRS:
+                        continue
+                elif (segs[1], segs[2]) == own_mod:
+                    continue
+            if (
+                len(segs) >= 4
+                and segs[1] in MODULE_GROUPS
+                and segs[2] not in MODULE_LAYER_DIRS
+                and segs[3] == "public"
+            ):
                 continue
             if entry.lineno not in seen_lines:
                 seen_lines.add(entry.lineno)
@@ -1254,21 +1265,18 @@ def scan_file(path: Path, rel_path: str) -> list[Violation]:
         violations.extend(_check_shared_kernel_isolation(imports, norm_rel))
 
     parts = PurePosixPath(norm_rel).parts
-    if (
-        len(parts) >= 2
-        and parts[0] == "app"
-        and parts[1] in MODULE_GROUPS
-        and norm_rel not in BOOTSTRAP_IMPORT_TEMP_ALLOWLIST
-    ):
+    if len(parts) >= 2 and parts[0] == "app" and parts[1] in MODULE_GROUPS:
         violations.extend(_check_runtime_bootstrap_imports(imports, norm_rel))
 
-    if role != "module_public_gateway" and (
-        norm_rel in WAVE1_STRICT_BOUNDARY_FILES
-        or any(norm_rel.startswith(prefix) for prefix in WAVE1_STRICT_BOUNDARY_PREFIXES)
+    if role != "module_public_gateway" and any(
+        norm_rel.startswith(prefix) for prefix in STRICT_BOUNDARY_PREFIXES
     ):
         violations.extend(_check_module_boundary(imports, norm_rel))
 
-    if norm_rel in WAVE1_NO_RAW_TEXT_FILES:
+    if norm_rel in NO_RAW_TEXT_FILES or (
+        role == "infrastructure_repository"
+        and any(norm_rel.startswith(prefix) for prefix in NO_RAW_TEXT_REPO_PREFIXES)
+    ):
         violations.extend(_check_no_raw_text(tree, imports, symbol_map, norm_rel))
 
     violations.sort(key=lambda v: (v.file, v.line, v.rule, v.message))

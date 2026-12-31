@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import text
+from sqlalchemy import Connection, text
 
 from app.modules.accounting.infrastructure.repository import SqlAlchemyAccountingRepository
 from app.organization.audit.infrastructure.repository import (
@@ -18,12 +18,15 @@ from app.platform.billing.infrastructure.repository import (
 )
 from app.shared_kernel.domain.constants import (
     DEFAULT_CURRENCY,
+    PLATFORM_COMMISSION_RATE_BPS,
     ModuleKey,
     OrderStatus,
+    PaymentEventType,
     PaymentStatus,
 )
 from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError, ValidationError
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
 from app.shared_kernel.infrastructure.db.session import company_session
 
 
@@ -710,3 +713,234 @@ class SqlAlchemyOrderRepository:
             "commission_reversal_cents": comm_reversal,
             "journal": journal_res,
         }
+
+    def settle_order_from_webhook(
+        self,
+        ctx: CompanyContext,
+        order_id: UUID,
+        *,
+        event_type: str,
+        commission_rate_bps: int = PLATFORM_COMMISSION_RATE_BPS,
+        conn: Connection | None = None,
+    ) -> dict[str, Any]:
+        def _settle(active_conn: Connection) -> dict[str, Any]:
+            order = (
+                active_conn.execute(
+                    text(
+                        "SELECT id, branch_id, order_number, customer_email, customer_name, "
+                        "total_cents, refunded_cents, currency "
+                        "FROM orders WHERE id = :oid FOR UPDATE"
+                    ),
+                    {"oid": order_id},
+                )
+                .mappings()
+                .first()
+            )
+            if not order:
+                raise NotFoundError("Order not found in company schema")
+
+            total_cents = int(order["total_cents"])
+            already_refunded = int(order["refunded_cents"])
+            ledger_amount = total_cents
+            comm_cents = calculate_commission_cents(total_cents, commission_rate_bps)
+
+            if event_type == PaymentEventType.SUCCEEDED.value:
+                ost, pst, lst = OrderStatus.PAID.value, PaymentStatus.PAID.value, "captured"
+                active_conn.execute(
+                    text(
+                        "UPDATE orders SET status = :ost, payment_status = :pst, "
+                        "commission_cents = :comm, updated_at = NOW() WHERE id = :oid"
+                    ),
+                    {"ost": ost, "pst": pst, "comm": comm_cents, "oid": order_id},
+                )
+            elif event_type == PaymentEventType.REFUNDED.value:
+                refundable = max(total_cents - already_refunded, 0)
+                if refundable <= 0:
+                    raise ValidationError("Order is already fully refunded")
+                ledger_amount = refundable
+                comm_cents = calculate_commission_cents(refundable, commission_rate_bps)
+                ost, pst, lst = (
+                    OrderStatus.REFUNDED.value,
+                    PaymentStatus.REFUNDED.value,
+                    "refunded",
+                )
+                active_conn.execute(
+                    text(
+                        "UPDATE orders SET status = :ost, payment_status = :pst, "
+                        "refunded_cents = :rc, updated_at = NOW() WHERE id = :oid"
+                    ),
+                    {"ost": ost, "pst": pst, "rc": total_cents, "oid": order_id},
+                )
+            else:
+                ost, pst, lst = (
+                    OrderStatus.PENDING_PAYMENT.value,
+                    PaymentStatus.FAILED.value,
+                    "failed",
+                )
+                comm_cents = 0
+                active_conn.execute(
+                    text(
+                        "UPDATE orders SET status = :ost, payment_status = :pst, "
+                        "commission_cents = :comm, updated_at = NOW() WHERE id = :oid"
+                    ),
+                    {"ost": ost, "pst": pst, "comm": comm_cents, "oid": order_id},
+                )
+
+            return {
+                "order_id": str(order_id),
+                "branch_id": str(order["branch_id"]),
+                "order_number": str(order["order_number"]),
+                "customer_email": str(order["customer_email"]),
+                "customer_name": str(order["customer_name"]),
+                "total_cents": total_cents,
+                "ledger_amount": ledger_amount,
+                "currency": str(order["currency"]),
+                "order_status": ost,
+                "payment_status": pst,
+                "ledger_status": lst,
+                "commission_cents": comm_cents,
+            }
+
+        if conn is not None:
+            return _settle(conn)
+        with company_session(ctx) as session_conn:
+            return _settle(session_conn)
+
+    def aggregate_orders_for_billing(
+        self,
+        ctx: CompanyContext,
+        *,
+        period_start: datetime,
+        period_end: datetime,
+        conn: Connection | None = None,
+    ) -> dict[str, Any]:
+        def _aggregate(active_conn: Connection) -> dict[str, Any]:
+            if not table_exists(active_conn, ctx.schema_name, "orders"):
+                return {
+                    "gross_sales_cents": 0,
+                    "refunds_cents": 0,
+                    "net_sales_cents": 0,
+                    "by_branch": [],
+                }
+
+            refunds_exists = table_exists(active_conn, ctx.schema_name, "order_refunds")
+
+            order_rows = (
+                active_conn.execute(
+                    text(
+                        "SELECT branch_id, COALESCE(SUM(total_cents), 0) AS gross_cents "
+                        "FROM orders "
+                        "WHERE payment_status IN ('paid', 'partially_refunded', 'refunded') "
+                        "AND created_at >= :p_start AND created_at < :p_end "
+                        "GROUP BY branch_id"
+                    ),
+                    {"p_start": period_start, "p_end": period_end},
+                )
+                .mappings()
+                .all()
+            )
+
+            refund_by_branch: dict[str, int] = {}
+            if refunds_exists:
+                ref_rows = (
+                    active_conn.execute(
+                        text(
+                            "SELECT branch_id, COALESCE(SUM(amount_cents), 0) AS refund_cents "
+                            "FROM order_refunds "
+                            "WHERE created_at >= :r_start AND created_at < :r_end "
+                            "GROUP BY branch_id"
+                        ),
+                        {"r_start": period_start, "r_end": period_end},
+                    )
+                    .mappings()
+                    .all()
+                )
+                for rr in ref_rows:
+                    refund_by_branch[str(rr["branch_id"])] = int(rr["refund_cents"])
+
+                webhook_ref_rows = (
+                    active_conn.execute(
+                        text(
+                            "SELECT o.branch_id, "
+                            "COALESCE("
+                            "    SUM("
+                            "        GREATEST("
+                            "            o.refunded_cents - COALESCE("
+                            "                ("
+                            "                    SELECT SUM(r.amount_cents) "
+                            "                    FROM order_refunds r "
+                            "                    WHERE r.order_id = o.id"
+                            "                ), "
+                            "                0"
+                            "            ), "
+                            "            0"
+                            "        )"
+                            "    ), "
+                            "    0"
+                            ") AS refund_cents "
+                            "FROM orders o "
+                            "WHERE o.refunded_cents > 0 "
+                            "AND o.updated_at >= :wr_start AND o.updated_at < :wr_end "
+                            "GROUP BY o.branch_id"
+                        ),
+                        {"wr_start": period_start, "wr_end": period_end},
+                    )
+                    .mappings()
+                    .all()
+                )
+                for wr in webhook_ref_rows:
+                    bkey = str(wr["branch_id"])
+                    refund_by_branch[bkey] = refund_by_branch.get(bkey, 0) + int(wr["refund_cents"])
+            else:
+                direct_ref_rows = (
+                    active_conn.execute(
+                        text(
+                            "SELECT branch_id, COALESCE(SUM(refunded_cents), 0) AS refund_cents "
+                            "FROM orders "
+                            "WHERE refunded_cents > 0 "
+                            "AND updated_at >= :wr_start AND updated_at < :wr_end "
+                            "GROUP BY branch_id"
+                        ),
+                        {"wr_start": period_start, "wr_end": period_end},
+                    )
+                    .mappings()
+                    .all()
+                )
+                for dr in direct_ref_rows:
+                    refund_by_branch[str(dr["branch_id"])] = int(dr["refund_cents"])
+
+            branch_map: dict[str, dict[str, Any]] = {}
+            gross_total = 0
+            for row in order_rows:
+                bkey = str(row["branch_id"])
+                g_cents = int(row["gross_cents"])
+                gross_total += g_cents
+                branch_map[bkey] = {
+                    "branch_id": bkey,
+                    "gross_sales_cents": g_cents,
+                    "refunds_cents": 0,
+                }
+
+            refunds_total = 0
+            for bkey, r_cents in refund_by_branch.items():
+                refunds_total += r_cents
+                if bkey not in branch_map:
+                    branch_map[bkey] = {
+                        "branch_id": bkey,
+                        "gross_sales_cents": 0,
+                        "refunds_cents": 0,
+                    }
+                branch_map[bkey]["refunds_cents"] += r_cents
+
+            net_total = max(gross_total - refunds_total, 0)
+            return {
+                "gross_sales_cents": gross_total,
+                "refunds_cents": refunds_total,
+                "net_sales_cents": net_total,
+                "by_branch": list(branch_map.values()),
+            }
+
+        if conn is not None:
+            return _aggregate(conn)
+        with company_session(ctx) as session_conn:
+            return _aggregate(session_conn)

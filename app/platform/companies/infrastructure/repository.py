@@ -1,22 +1,33 @@
 from __future__ import annotations
 
-import json
 from collections.abc import Sequence
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import Connection, text
+from sqlalchemy import Connection, and_, func, insert, not_, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from app.modules.accounting.infrastructure.repository import SqlAlchemyAccountingRepository
-from app.platform.plans.infrastructure.repository import SqlAlchemyPlanRepository
+from app.modules.accounting.public import ensure_default_chart_of_accounts
+from app.platform.companies.infrastructure.models import (
+    CompanyModel,
+    CompanyModuleSubscriptionModel,
+    CompanySubscriptionModel,
+)
+from app.platform.plans.public import (
+    calculate_discounted_module_price,
+    get_module_catalog_item,
+    get_module_catalog_map,
+    get_plan,
+    get_plans_map,
+    list_module_catalog,
+)
 from app.shared_kernel.domain.constants import DB_OWNER_ROLE, ModuleKey, PlanCode
 from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError, ValidationError
 from app.shared_kernel.domain.rules import (
     DEFAULT_RETENTION_DAYS,
     add_calendar_months,
-    calculate_discounted_module_price,
     days_remaining_until,
 )
 from app.shared_kernel.domain.value_objects import CompanyContext, schema_name_for_company
@@ -28,66 +39,121 @@ from app.shared_kernel.infrastructure.db.migrations import (
     record_company_migrations,
     record_company_module_migration,
 )
+from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.session import control_session, owner_transaction
 
 
 def _sync_enabled_modules(conn: Connection, company_id: UUID) -> list[str]:
-    active_rows = (
-        conn.execute(
-            text(
-                "SELECT module_code FROM public.company_module_subscriptions "
-                "WHERE company_id = :cid AND status = 'active' "
-                "ORDER BY module_code ASC"
-            ),
-            {"cid": company_id},
+    db = orm_session(conn)
+    active_rows = db.scalars(
+        select(CompanyModuleSubscriptionModel.module_code)
+        .where(
+            CompanyModuleSubscriptionModel.company_id == company_id,
+            CompanyModuleSubscriptionModel.status == "active",
         )
-        .scalars()
-        .all()
-    )
+        .order_by(CompanyModuleSubscriptionModel.module_code.asc())
+    ).all()
     enabled = [str(code) for code in active_rows]
-    conn.execute(
-        text(
-            "UPDATE public.company_subscriptions "
-            "SET enabled_modules = CAST(:mods AS jsonb), updated_at = NOW() "
-            "WHERE company_id = :cid"
-        ),
-        {"mods": json.dumps(enabled), "cid": company_id},
+    db.execute(
+        update(CompanySubscriptionModel)
+        .where(CompanySubscriptionModel.company_id == company_id)
+        .values(enabled_modules=enabled, updated_at=func.now())
     )
     return enabled
 
 
+def _serialize_company_with_subscription(
+    company: CompanyModel,
+    sub: CompanySubscriptionModel,
+    plan: dict[str, Any] | None,
+) -> dict[str, Any]:
+    return {
+        "id": str(company.id),
+        "slug": str(company.slug),
+        "name": str(company.name),
+        "industry": str(company.industry),
+        "schema_name": str(company.schema_name),
+        "owner_email": str(company.owner_email),
+        "status": str(company.status),
+        "version_lock": int(company.version_lock),
+        "created_at": company.created_at.isoformat(),
+        "plan_code": str(sub.plan_code),
+        "enabled_modules": list(sub.enabled_modules or []),
+        "monthly_price_cents": int(plan["monthly_price_cents"]) if plan else 0,
+        "max_branches": int(plan["max_branches"]) if plan else 1,
+        "module_discount_pct": int(plan["module_discount_pct"]) if plan else 0,
+    }
+
+
+def _serialize_company_brief(company: CompanyModel) -> dict[str, Any]:
+    return {
+        "id": str(company.id),
+        "slug": str(company.slug),
+        "name": str(company.name),
+        "industry": str(company.industry),
+        "schema_name": str(company.schema_name),
+        "owner_email": str(company.owner_email),
+        "status": str(company.status),
+    }
+
+
 class SqlAlchemyCompanyRepository:
-    def get_active_company_by_slug(self, slug: str) -> CompanyContext:
-        with control_session() as conn:
+    def get_active_company_by_slug(
+        self, slug: str, *, conn: Connection | None = None
+    ) -> CompanyContext:
+        def _query(active_conn: Connection) -> CompanyContext:
             row = (
-                conn.execute(
-                    text(
-                        "SELECT c.id, c.slug, c.name, c.industry, c.schema_name, c.owner_email, "
-                        "s.plan_code, s.enabled_modules, p.max_branches "
-                        "FROM public.companies c "
-                        "JOIN public.company_subscriptions s ON s.company_id = c.id "
-                        "JOIN public.plans p ON p.code = s.plan_code "
-                        "WHERE c.slug = :slug AND c.status = 'active'"
-                    ),
-                    {"slug": slug},
+                orm_session(active_conn)
+                .execute(
+                    select(CompanyModel, CompanySubscriptionModel)
+                    .join(
+                        CompanySubscriptionModel,
+                        CompanySubscriptionModel.company_id == CompanyModel.id,
+                    )
+                    .where(CompanyModel.slug == slug, CompanyModel.status == "active")
                 )
-                .mappings()
                 .first()
             )
-            if not row:
+            if row is None:
                 raise NotFoundError(f"Company '{slug}' not found")
-            modules = frozenset(ModuleKey(m) for m in (row["enabled_modules"] or []))
+            company, sub = row
+            plan = get_plan(str(sub.plan_code), conn=active_conn)
+            if plan is None:
+                raise NotFoundError(f"Company '{slug}' plan '{sub.plan_code}' not found")
+            modules = frozenset(ModuleKey(m) for m in (sub.enabled_modules or []))
             return CompanyContext(
-                company_id=row["id"],
-                slug=str(row["slug"]),
-                name=str(row["name"]),
-                industry=str(row["industry"]),
-                schema_name=str(row["schema_name"]),
-                plan_code=str(row["plan_code"]),
-                max_branches=int(row["max_branches"]),
+                company_id=company.id,
+                slug=str(company.slug),
+                name=str(company.name),
+                industry=str(company.industry),
+                schema_name=str(company.schema_name),
+                plan_code=str(sub.plan_code),
+                max_branches=int(plan["max_branches"]),
                 enabled_modules=modules,
-                owner_email=str(row["owner_email"]),
+                owner_email=str(company.owner_email),
             )
+
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)
+
+    def get_company_by_id(
+        self,
+        company_id: UUID,
+        *,
+        conn: Connection | None = None,
+    ) -> dict[str, Any] | None:
+        def _query(active_conn: Connection) -> dict[str, Any] | None:
+            company = orm_session(active_conn).scalar(
+                select(CompanyModel).where(CompanyModel.id == company_id)
+            )
+            return _serialize_company_brief(company) if company is not None else None
+
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)
 
     def get_companies_by_ids(
         self,
@@ -101,64 +167,42 @@ class SqlAlchemyCompanyRepository:
             return {}
 
         def _query(active_conn: Connection) -> dict[UUID, dict[str, Any]]:
-            status_clause = " AND status = 'active'" if active_only else ""
-            rows = (
-                active_conn.execute(
-                    text(
-                        "SELECT id, slug, name, industry, schema_name, owner_email, status "
-                        f"FROM public.companies WHERE id = ANY(:ids){status_clause}"
-                    ),
-                    {"ids": unique_ids},
-                )
-                .mappings()
-                .all()
-            )
-            return {
-                UUID(str(r["id"])): {
-                    "id": str(r["id"]),
-                    "slug": str(r["slug"]),
-                    "name": str(r["name"]),
-                    "industry": str(r["industry"]),
-                    "schema_name": str(r["schema_name"]),
-                    "owner_email": str(r["owner_email"]),
-                    "status": str(r["status"]),
-                }
-                for r in rows
-            }
+            stmt = select(CompanyModel).where(CompanyModel.id.in_(unique_ids))
+            if active_only:
+                stmt = stmt.where(CompanyModel.status == "active")
+            rows = orm_session(active_conn).scalars(stmt).all()
+            return {c.id: _serialize_company_brief(c) for c in rows}
 
         if conn is not None:
             return _query(conn)
         with control_session() as session_conn:
             return _query(session_conn)
 
-    def list_companies(self) -> list[dict[str, Any]]:
-        with control_session() as conn:
+    def list_companies(self, *, conn: Connection | None = None) -> list[dict[str, Any]]:
+        def _query(active_conn: Connection) -> list[dict[str, Any]]:
             rows = (
-                conn.execute(
-                    text(
-                        "SELECT c.id, c.slug, c.name, c.industry, c.schema_name, c.owner_email, "
-                        "c.status, c.version_lock, c.created_at, s.plan_code, s.enabled_modules, "
-                        "p.monthly_price_cents, p.max_branches, p.module_discount_pct "
-                        "FROM public.companies c "
-                        "JOIN public.company_subscriptions s ON s.company_id = c.id "
-                        "JOIN public.plans p ON p.code = s.plan_code "
-                        "WHERE c.status <> 'purged' "
-                        "ORDER BY c.created_at ASC"
+                orm_session(active_conn)
+                .execute(
+                    select(CompanyModel, CompanySubscriptionModel)
+                    .join(
+                        CompanySubscriptionModel,
+                        CompanySubscriptionModel.company_id == CompanyModel.id,
                     )
+                    .where(CompanyModel.status != "purged")
+                    .order_by(CompanyModel.created_at.asc())
                 )
-                .mappings()
                 .all()
             )
+            plans_map = get_plans_map(conn=active_conn)
             return [
-                {
-                    **dict(r),
-                    "id": str(r["id"]),
-                    "module_discount_pct": int(r["module_discount_pct"]),
-                    "version_lock": int(r["version_lock"]),
-                    "created_at": r["created_at"].isoformat(),
-                }
-                for r in rows
+                _serialize_company_with_subscription(c, s, plans_map.get(str(s.plan_code)))
+                for c, s in rows
             ]
+
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)
 
     def list_companies_paginated(
         self,
@@ -169,62 +213,58 @@ class SqlAlchemyCompanyRepository:
         page: int = 1,
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
-        from_clause = (
-            "FROM public.companies c "
-            "JOIN public.company_subscriptions s ON s.company_id = c.id "
-            "JOIN public.plans p ON p.code = s.plan_code "
-        )
-        where_clauses = ["1=1"]
-        params: dict[str, Any] = {}
+        conditions: list[Any] = []
         clean_status = status.strip().lower() if status else ""
         if clean_status:
-            where_clauses.append("c.status = :st_val")
-            params["st_val"] = clean_status
+            conditions.append(CompanyModel.status == clean_status)
         else:
-            where_clauses.append("c.status <> 'purged'")
+            conditions.append(CompanyModel.status != "purged")
+
         clean_plan = plan_code.strip().lower() if plan_code else ""
         if clean_plan:
-            where_clauses.append("s.plan_code = :pc_val")
-            params["pc_val"] = clean_plan
+            conditions.append(CompanySubscriptionModel.plan_code == clean_plan)
+
         clean_q = q.strip() if q else ""
         if clean_q:
             pattern = f"%{clean_q}%"
-            where_clauses.append(
-                "(c.name ILIKE :q_name OR c.slug ILIKE :q_slug OR c.owner_email ILIKE :q_email)"
+            conditions.append(
+                or_(
+                    CompanyModel.name.ilike(pattern),
+                    CompanyModel.slug.ilike(pattern),
+                    CompanyModel.owner_email.ilike(pattern),
+                )
             )
-            params["q_name"] = pattern
-            params["q_slug"] = pattern
-            params["q_email"] = pattern
 
-        where_sql = "WHERE " + " AND ".join(where_clauses)
         offset = (page - 1) * page_size
         with control_session() as conn:
+            db = orm_session(conn)
             total_count = int(
-                conn.execute(text(f"SELECT COUNT(*) {from_clause}{where_sql}"), params).scalar_one()
-            )
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT c.id, c.slug, c.name, c.industry, c.schema_name, c.owner_email, "
-                        "c.status, c.version_lock, c.created_at, s.plan_code, s.enabled_modules, "
-                        "p.monthly_price_cents, p.max_branches, p.module_discount_pct "
-                        f"{from_clause}{where_sql} "
-                        "ORDER BY c.created_at ASC, c.id ASC LIMIT :limit_val OFFSET :offset_val"
-                    ),
-                    {**params, "limit_val": page_size, "offset_val": offset},
+                db.scalar(
+                    select(func.count())
+                    .select_from(CompanyModel)
+                    .join(
+                        CompanySubscriptionModel,
+                        CompanySubscriptionModel.company_id == CompanyModel.id,
+                    )
+                    .where(*conditions)
                 )
-                .mappings()
-                .all()
+                or 0
             )
+            rows = db.execute(
+                select(CompanyModel, CompanySubscriptionModel)
+                .join(
+                    CompanySubscriptionModel,
+                    CompanySubscriptionModel.company_id == CompanyModel.id,
+                )
+                .where(*conditions)
+                .order_by(CompanyModel.created_at.asc(), CompanyModel.id.asc())
+                .limit(page_size)
+                .offset(offset)
+            ).all()
+            plans_map = get_plans_map(conn=conn)
             items = [
-                {
-                    **dict(r),
-                    "id": str(r["id"]),
-                    "module_discount_pct": int(r["module_discount_pct"]),
-                    "version_lock": int(r["version_lock"]),
-                    "created_at": r["created_at"].isoformat(),
-                }
-                for r in rows
+                _serialize_company_with_subscription(c, s, plans_map.get(str(s.plan_code)))
+                for c, s in rows
             ]
             return items, total_count
 
@@ -242,8 +282,7 @@ class SqlAlchemyCompanyRepository:
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
 
-        plan_repo = SqlAlchemyPlanRepository()
-        plan = plan_repo.get_plan(plan_code)
+        plan = get_plan(plan_code)
         if not plan:
             raise ValidationError(f"Unknown subscription plan '{plan_code}'")
 
@@ -254,44 +293,35 @@ class SqlAlchemyCompanyRepository:
         next_billing_at = add_calendar_months(now, 1, anchor_day=anchor_day)
 
         with owner_transaction() as conn:
-            exists = conn.execute(
-                text("SELECT 1 FROM public.companies WHERE slug = :slug"), {"slug": clean_slug}
-            ).first()
-            if exists:
+            db = orm_session(conn)
+            exists = db.scalar(select(CompanyModel.id).where(CompanyModel.slug == clean_slug))
+            if exists is not None:
                 raise ConflictError(f"Company slug '{clean_slug}' already exists")
 
-            conn.execute(
-                text(
-                    "INSERT INTO public.companies "
-                    "(id, slug, name, industry, schema_name, owner_email, status) "
-                    "VALUES (:id, :slug, :name, :ind, :sname, :email, 'active')"
-                ),
-                {
-                    "id": company_id,
-                    "slug": clean_slug,
-                    "name": name.strip(),
-                    "ind": industry.strip().lower(),
-                    "sname": schema_name,
-                    "email": owner_email.strip().lower(),
-                },
+            db.execute(
+                insert(CompanyModel).values(
+                    id=company_id,
+                    slug=clean_slug,
+                    name=name.strip(),
+                    industry=industry.strip().lower(),
+                    schema_name=schema_name,
+                    owner_email=owner_email.strip().lower(),
+                    status="active",
+                )
             )
-            conn.execute(
-                text(
-                    "INSERT INTO public.company_subscriptions "
-                    "(id, company_id, plan_code, enabled_modules, status, "
-                    "registered_at, billing_anchor_day, next_billing_at) "
-                    "VALUES (:id, :cid, :pcode, CAST(:mods AS jsonb), 'active', "
-                    ":reg_at, :anchor_day, :next_bill)"
-                ),
-                {
-                    "id": uuid4(),
-                    "cid": company_id,
-                    "pcode": plan_code,
-                    "mods": json.dumps(default_modules),
-                    "reg_at": now,
-                    "anchor_day": anchor_day,
-                    "next_bill": next_billing_at,
-                },
+            db.execute(
+                insert(CompanySubscriptionModel).values(
+                    id=uuid4(),
+                    company_id=company_id,
+                    plan_code=plan_code,
+                    enabled_modules=default_modules,
+                    status="active",
+                    current_period_start=now.date(),
+                    current_period_end=(now + timedelta(days=30)).date(),
+                    registered_at=now,
+                    billing_anchor_day=anchor_day,
+                    next_billing_at=next_billing_at,
+                )
             )
 
             upgrade_company_core(conn, schema_name)
@@ -301,21 +331,23 @@ class SqlAlchemyCompanyRepository:
                 mk = ModuleKey(mod_code)
                 upgrade_company_module(conn, schema_name, mk)
                 record_company_module_migration(conn, schema_name, mk)
-                conn.execute(
-                    text(
-                        "INSERT INTO public.company_module_subscriptions "
-                        "(id, company_id, module_code, status, effective_price_cents, "
-                        "subscribed_at, migrated_at) "
-                        "VALUES (:id, :cid, :mcode, 'active', 0, :sub_at, :mig_at) "
-                        "ON CONFLICT (company_id, module_code) DO NOTHING"
-                    ),
-                    {
-                        "id": uuid4(),
-                        "cid": company_id,
-                        "mcode": mk.value,
-                        "sub_at": now,
-                        "mig_at": now,
-                    },
+                db.execute(
+                    pg_insert(CompanyModuleSubscriptionModel)
+                    .values(
+                        id=uuid4(),
+                        company_id=company_id,
+                        module_code=mk.value,
+                        status="active",
+                        effective_price_cents=0,
+                        subscribed_at=now,
+                        migrated_at=now,
+                    )
+                    .on_conflict_do_nothing(
+                        index_elements=[
+                            CompanyModuleSubscriptionModel.company_id,
+                            CompanyModuleSubscriptionModel.module_code,
+                        ]
+                    )
                 )
 
         return CompanyContext(
@@ -331,143 +363,228 @@ class SqlAlchemyCompanyRepository:
         )
 
     def switch_subscription_plan(self, company_id: UUID, plan_code: str) -> dict[str, Any]:
-        plan = SqlAlchemyPlanRepository().get_plan(plan_code)
+        plan = get_plan(plan_code)
         if not plan:
             raise ValidationError(f"Unknown subscription plan '{plan_code}'")
         discount_pct = int(plan["module_discount_pct"])
 
         with control_session() as conn:
-            conn.execute(
-                text(
-                    "UPDATE public.company_subscriptions "
-                    "SET plan_code = :pcode, status = 'active', "
-                    "cancelled_at = NULL, purge_after = NULL, warning_email_sent_at = NULL, "
-                    "updated_at = NOW() "
-                    "WHERE company_id = :cid"
-                ),
-                {"pcode": plan_code, "cid": company_id},
-            )
-            active_mods = (
-                conn.execute(
-                    text(
-                        "SELECT cms.id, mc.base_monthly_price_cents, mc.is_default_free "
-                        "FROM public.company_module_subscriptions cms "
-                        "JOIN public.module_catalog mc ON mc.code = cms.module_code "
-                        "WHERE cms.company_id = :cid AND cms.status = 'active'"
-                    ),
-                    {"cid": company_id},
+            db = orm_session(conn)
+            db.execute(
+                update(CompanySubscriptionModel)
+                .where(CompanySubscriptionModel.company_id == company_id)
+                .values(
+                    plan_code=plan_code,
+                    status="active",
+                    cancelled_at=None,
+                    purge_after=None,
+                    warning_email_sent_at=None,
+                    updated_at=func.now(),
                 )
-                .mappings()
-                .all()
             )
+            catalog_map = get_module_catalog_map(conn=conn)
+            active_mods = db.scalars(
+                select(CompanyModuleSubscriptionModel).where(
+                    CompanyModuleSubscriptionModel.company_id == company_id,
+                    CompanyModuleSubscriptionModel.status == "active",
+                )
+            ).all()
             for mod in active_mods:
-                new_price = (
-                    0
-                    if bool(mod["is_default_free"])
-                    else calculate_discounted_module_price(
-                        int(mod["base_monthly_price_cents"]), discount_pct
-                    )
+                cat_item = catalog_map.get(str(mod.module_code))
+                if cat_item is None:
+                    continue
+                new_price = calculate_discounted_module_price(
+                    int(cat_item["base_monthly_price_cents"]),
+                    discount_pct,
+                    bool(cat_item["is_default_free"]),
                 )
-                conn.execute(
-                    text(
-                        "UPDATE public.company_module_subscriptions "
-                        "SET effective_price_cents = :price, version_lock = version_lock + 1 "
-                        "WHERE id = :id"
-                    ),
-                    {"price": new_price, "id": mod["id"]},
+                db.execute(
+                    update(CompanyModuleSubscriptionModel)
+                    .where(CompanyModuleSubscriptionModel.id == mod.id)
+                    .values(
+                        effective_price_cents=new_price,
+                        version_lock=CompanyModuleSubscriptionModel.version_lock + 1,
+                    )
                 )
         return plan
 
-    def get_company_subscription_details(self, company_id: UUID) -> dict[str, Any]:
-        with control_session() as conn:
-            row = (
-                conn.execute(
-                    text(
-                        "SELECT s.plan_code, s.status AS plan_status, s.registered_at, "
-                        "s.billing_anchor_day, s.next_billing_at, s.cancelled_at, "
-                        "s.purge_after, s.warning_email_sent_at, "
-                        "p.name AS plan_name, p.monthly_price_cents, p.max_branches, "
-                        "p.module_discount_pct "
-                        "FROM public.company_subscriptions s "
-                        "JOIN public.plans p ON p.code = s.plan_code "
-                        "WHERE s.company_id = :cid"
-                    ),
-                    {"cid": company_id},
+    def recalculate_module_prices_for_plan(
+        self,
+        plan_code: str,
+        new_discount_pct: int,
+        catalog_map: dict[str, dict[str, Any]],
+        *,
+        conn: Connection | None = None,
+    ) -> int:
+        def _recalc(active_conn: Connection) -> int:
+            db = orm_session(active_conn)
+            rows = db.scalars(
+                select(CompanyModuleSubscriptionModel)
+                .join(
+                    CompanySubscriptionModel,
+                    CompanySubscriptionModel.company_id
+                    == CompanyModuleSubscriptionModel.company_id,
                 )
-                .mappings()
-                .first()
+                .where(
+                    CompanySubscriptionModel.plan_code == plan_code,
+                    CompanyModuleSubscriptionModel.status == "active",
+                )
+            ).all()
+            updated_count = 0
+            for mod in rows:
+                cat_item = catalog_map.get(str(mod.module_code))
+                if cat_item is None:
+                    continue
+                new_price = calculate_discounted_module_price(
+                    int(cat_item["base_monthly_price_cents"]),
+                    new_discount_pct,
+                    bool(cat_item["is_default_free"]),
+                )
+                db.execute(
+                    update(CompanyModuleSubscriptionModel)
+                    .where(CompanyModuleSubscriptionModel.id == mod.id)
+                    .values(
+                        effective_price_cents=new_price,
+                        version_lock=CompanyModuleSubscriptionModel.version_lock + 1,
+                    )
+                )
+                updated_count += 1
+            return updated_count
+
+        if conn is not None:
+            return _recalc(conn)
+        with control_session() as session_conn:
+            return _recalc(session_conn)
+
+    def get_company_subscription_details(
+        self, company_id: UUID, *, conn: Connection | None = None
+    ) -> dict[str, Any]:
+        def _query(active_conn: Connection) -> dict[str, Any]:
+            sub = orm_session(active_conn).scalar(
+                select(CompanySubscriptionModel).where(
+                    CompanySubscriptionModel.company_id == company_id
+                )
             )
-            if not row:
+            if sub is None:
                 raise NotFoundError(f"Subscription for company '{company_id}' not found")
-            purge_after = row["purge_after"]
+            plan = get_plan(str(sub.plan_code), conn=active_conn)
+            if plan is None:
+                raise NotFoundError(f"Plan '{sub.plan_code}' not found")
+            purge_after = sub.purge_after
             return {
-                "plan_code": str(row["plan_code"]),
-                "plan_name": str(row["plan_name"]),
-                "plan_status": str(row["plan_status"]),
-                "monthly_price_cents": int(row["monthly_price_cents"]),
-                "max_branches": int(row["max_branches"]),
-                "module_discount_pct": int(row["module_discount_pct"]),
-                "registered_at": row["registered_at"].isoformat() if row["registered_at"] else None,
-                "billing_anchor_day": int(row["billing_anchor_day"]),
-                "next_billing_at": (
-                    row["next_billing_at"].isoformat() if row["next_billing_at"] else None
-                ),
-                "plan_cancelled_at": (
-                    row["cancelled_at"].isoformat() if row["cancelled_at"] else None
-                ),
+                "plan_code": str(sub.plan_code),
+                "plan_name": str(plan["name"]),
+                "plan_status": str(sub.status),
+                "monthly_price_cents": int(plan["monthly_price_cents"]),
+                "max_branches": int(plan["max_branches"]),
+                "module_discount_pct": int(plan["module_discount_pct"]),
+                "registered_at": sub.registered_at.isoformat() if sub.registered_at else None,
+                "billing_anchor_day": int(sub.billing_anchor_day),
+                "next_billing_at": sub.next_billing_at.isoformat() if sub.next_billing_at else None,
+                "plan_cancelled_at": sub.cancelled_at.isoformat() if sub.cancelled_at else None,
                 "plan_purge_after": purge_after.isoformat() if purge_after else None,
                 "plan_days_remaining": (
                     days_remaining_until(purge_after)
-                    if purge_after and str(row["plan_status"]) == "pending_deletion"
+                    if purge_after and str(sub.status) == "pending_deletion"
                     else None
                 ),
-                "plan_warning_email_sent": row["warning_email_sent_at"] is not None,
+                "plan_warning_email_sent": sub.warning_email_sent_at is not None,
             }
+
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)
+
+    def get_subscription_snapshot(
+        self, company_id: UUID, *, conn: Connection | None = None
+    ) -> dict[str, Any]:
+        def _query(active_conn: Connection) -> dict[str, Any]:
+            details = self.get_company_subscription_details(company_id, conn=active_conn)
+            active_mods = self.list_company_module_subscriptions(
+                company_id, status="active", conn=active_conn
+            )
+            return {
+                **details,
+                "active_modules": active_mods,
+            }
+
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)
+
+    def list_company_module_subscriptions(
+        self,
+        company_id: UUID,
+        *,
+        status: str | None = None,
+        conn: Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        def _query(active_conn: Connection) -> list[dict[str, Any]]:
+            stmt = select(CompanyModuleSubscriptionModel).where(
+                CompanyModuleSubscriptionModel.company_id == company_id
+            )
+            if status is not None:
+                stmt = stmt.where(CompanyModuleSubscriptionModel.status == status)
+            rows = orm_session(active_conn).scalars(stmt).all()
+            catalog_map = get_module_catalog_map(conn=active_conn)
+            enriched: list[dict[str, Any]] = [
+                {
+                    "id": str(r.id),
+                    "company_id": str(r.company_id),
+                    "module_code": str(r.module_code),
+                    "module_name": str(
+                        catalog_map.get(str(r.module_code), {}).get("name", r.module_code)
+                    ),
+                    "sort_order": int(
+                        catalog_map.get(str(r.module_code), {}).get("sort_order", 99)
+                    ),
+                    "status": str(r.status),
+                    "effective_price_cents": int(r.effective_price_cents),
+                    "subscribed_at": r.subscribed_at.isoformat() if r.subscribed_at else None,
+                    "cancelled_at": r.cancelled_at.isoformat() if r.cancelled_at else None,
+                    "purge_after": r.purge_after.isoformat() if r.purge_after else None,
+                    "migrated_at": r.migrated_at.isoformat() if r.migrated_at else None,
+                    "version_lock": int(r.version_lock),
+                }
+                for r in rows
+            ]
+            enriched.sort(key=lambda m: (int(m["sort_order"]), str(m["module_code"])))
+            return enriched
+
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)
 
     def list_company_module_catalog(self, ctx: CompanyContext) -> list[dict[str, Any]]:
         with control_session() as conn:
-            plan_row = (
-                conn.execute(
-                    text(
-                        "SELECT p.module_discount_pct "
-                        "FROM public.company_subscriptions s "
-                        "JOIN public.plans p ON p.code = s.plan_code "
-                        "WHERE s.company_id = :cid"
-                    ),
-                    {"cid": ctx.company_id},
+            db = orm_session(conn)
+            sub = db.scalar(
+                select(CompanySubscriptionModel).where(
+                    CompanySubscriptionModel.company_id == ctx.company_id
                 )
-                .mappings()
-                .first()
             )
-            discount_pct = int(plan_row["module_discount_pct"]) if plan_row else 0
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT mc.code, mc.name, mc.description, mc.base_monthly_price_cents, "
-                        "mc.depends_on, mc.is_default_free, mc.sort_order, "
-                        "cms.status AS sub_status, cms.effective_price_cents, "
-                        "cms.subscribed_at, cms.cancelled_at, cms.purge_after, "
-                        "cms.warning_email_sent_at, cms.migrated_at "
-                        "FROM public.module_catalog mc "
-                        "LEFT JOIN public.company_module_subscriptions cms "
-                        "  ON cms.module_code = mc.code AND cms.company_id = :cid "
-                        "ORDER BY mc.sort_order ASC, mc.code ASC"
-                    ),
-                    {"cid": ctx.company_id},
+            plan = get_plan(str(sub.plan_code), conn=conn) if sub is not None else None
+            discount_pct = int(plan["module_discount_pct"]) if plan else 0
+            catalog_items = list_module_catalog(conn=conn)
+            sub_rows = db.scalars(
+                select(CompanyModuleSubscriptionModel).where(
+                    CompanyModuleSubscriptionModel.company_id == ctx.company_id
                 )
-                .mappings()
-                .all()
-            )
+            ).all()
+            subs_by_code = {str(s.module_code): s for s in sub_rows}
 
         items: list[dict[str, Any]] = []
-        for r in rows:
-            base_price = int(r["base_monthly_price_cents"])
-            is_free = bool(r["is_default_free"])
-            computed_price = (
-                0 if is_free else calculate_discounted_module_price(base_price, discount_pct)
-            )
-            sub_status = str(r["sub_status"]) if r["sub_status"] else "not_subscribed"
-            purge_after = r["purge_after"]
+        for cat in catalog_items:
+            code = str(cat["code"])
+            base_price = int(cat["base_monthly_price_cents"])
+            is_free = bool(cat["is_default_free"])
+            computed_price = calculate_discounted_module_price(base_price, discount_pct, is_free)
+            mod_sub = subs_by_code.get(code)
+            sub_status = str(mod_sub.status) if mod_sub is not None else "not_subscribed"
+            purge_after = mod_sub.purge_after if mod_sub is not None else None
             days_left = (
                 days_remaining_until(purge_after)
                 if sub_status == "pending_deletion" and purge_after is not None
@@ -475,23 +592,35 @@ class SqlAlchemyCompanyRepository:
             )
             items.append(
                 {
-                    "code": str(r["code"]),
-                    "name": str(r["name"]),
-                    "description": str(r["description"]),
+                    "code": code,
+                    "name": str(cat["name"]),
+                    "description": str(cat["description"]),
                     "base_monthly_price_cents": base_price,
                     "effective_price_cents": computed_price,
                     "is_default_free": is_free,
-                    "depends_on": list(r["depends_on"] or []),
-                    "sort_order": int(r["sort_order"]),
+                    "depends_on": list(cat["depends_on"] or []),
+                    "sort_order": int(cat["sort_order"]),
                     "status": sub_status,
                     "subscribed_at": (
-                        r["subscribed_at"].isoformat() if r["subscribed_at"] else None
+                        mod_sub.subscribed_at.isoformat()
+                        if mod_sub is not None and mod_sub.subscribed_at
+                        else None
                     ),
-                    "cancelled_at": (r["cancelled_at"].isoformat() if r["cancelled_at"] else None),
+                    "cancelled_at": (
+                        mod_sub.cancelled_at.isoformat()
+                        if mod_sub is not None and mod_sub.cancelled_at
+                        else None
+                    ),
                     "purge_after": purge_after.isoformat() if purge_after else None,
                     "days_remaining": days_left,
-                    "warning_email_sent": r["warning_email_sent_at"] is not None,
-                    "migrated_at": r["migrated_at"].isoformat() if r["migrated_at"] else None,
+                    "warning_email_sent": (
+                        mod_sub.warning_email_sent_at is not None if mod_sub is not None else False
+                    ),
+                    "migrated_at": (
+                        mod_sub.migrated_at.isoformat()
+                        if mod_sub is not None and mod_sub.migrated_at
+                        else None
+                    ),
                 }
             )
         return items
@@ -499,77 +628,70 @@ class SqlAlchemyCompanyRepository:
     def list_retention_notices(self, company_id: UUID) -> list[dict[str, Any]]:
         notices: list[dict[str, Any]] = []
         with control_session() as conn:
-            plan_row = (
-                conn.execute(
-                    text(
-                        "SELECT s.plan_code, p.name AS plan_name, s.cancelled_at, s.purge_after, "
-                        "s.warning_email_sent_at "
-                        "FROM public.company_subscriptions s "
-                        "JOIN public.plans p ON p.code = s.plan_code "
-                        "WHERE s.company_id = :cid AND s.status = 'pending_deletion' "
-                        "AND s.purge_after IS NOT NULL"
-                    ),
-                    {"cid": company_id},
+            db = orm_session(conn)
+            plan_sub = db.scalar(
+                select(CompanySubscriptionModel).where(
+                    CompanySubscriptionModel.company_id == company_id,
+                    CompanySubscriptionModel.status == "pending_deletion",
+                    CompanySubscriptionModel.purge_after.is_not(None),
                 )
-                .mappings()
-                .first()
             )
-            if plan_row:
+            if plan_sub is not None and plan_sub.purge_after is not None:
+                plan = get_plan(str(plan_sub.plan_code), conn=conn)
+                plan_name = str(plan["name"]) if plan else str(plan_sub.plan_code)
                 notices.append(
                     {
                         "scope": "plan",
-                        "target_code": str(plan_row["plan_code"]),
-                        "target_name": str(plan_row["plan_name"]),
+                        "target_code": str(plan_sub.plan_code),
+                        "target_name": plan_name,
                         "status": "pending_deletion",
                         "cancelled_at": (
-                            plan_row["cancelled_at"].isoformat()
-                            if plan_row["cancelled_at"]
-                            else None
+                            plan_sub.cancelled_at.isoformat() if plan_sub.cancelled_at else None
                         ),
-                        "purge_after": plan_row["purge_after"].isoformat(),
-                        "days_remaining": days_remaining_until(plan_row["purge_after"]),
-                        "warning_email_sent": plan_row["warning_email_sent_at"] is not None,
+                        "purge_after": plan_sub.purge_after.isoformat(),
+                        "days_remaining": days_remaining_until(plan_sub.purge_after),
+                        "warning_email_sent": plan_sub.warning_email_sent_at is not None,
                     }
                 )
 
-            mod_rows = (
-                conn.execute(
-                    text(
-                        "SELECT cms.module_code, mc.name AS module_name, cms.cancelled_at, "
-                        "cms.purge_after, cms.warning_email_sent_at "
-                        "FROM public.company_module_subscriptions cms "
-                        "JOIN public.module_catalog mc ON mc.code = cms.module_code "
-                        "WHERE cms.company_id = :cid AND cms.status = 'pending_deletion' "
-                        "AND cms.purge_after IS NOT NULL "
-                        "ORDER BY cms.purge_after ASC, cms.module_code ASC"
-                    ),
-                    {"cid": company_id},
+            mod_rows = db.scalars(
+                select(CompanyModuleSubscriptionModel)
+                .where(
+                    CompanyModuleSubscriptionModel.company_id == company_id,
+                    CompanyModuleSubscriptionModel.status == "pending_deletion",
+                    CompanyModuleSubscriptionModel.purge_after.is_not(None),
                 )
-                .mappings()
-                .all()
-            )
-            for m in mod_rows:
-                notices.append(
-                    {
-                        "scope": "module",
-                        "target_code": str(m["module_code"]),
-                        "target_name": str(m["module_name"]),
-                        "status": "pending_deletion",
-                        "cancelled_at": (
-                            m["cancelled_at"].isoformat() if m["cancelled_at"] else None
-                        ),
-                        "purge_after": m["purge_after"].isoformat(),
-                        "days_remaining": days_remaining_until(m["purge_after"]),
-                        "warning_email_sent": m["warning_email_sent_at"] is not None,
-                    }
+                .order_by(
+                    CompanyModuleSubscriptionModel.purge_after.asc(),
+                    CompanyModuleSubscriptionModel.module_code.asc(),
                 )
+            ).all()
+            if mod_rows:
+                catalog_map = get_module_catalog_map(conn=conn)
+                for m in mod_rows:
+                    if m.purge_after is None:
+                        continue
+                    mcode = str(m.module_code)
+                    mname = str(catalog_map.get(mcode, {}).get("name", mcode))
+                    notices.append(
+                        {
+                            "scope": "module",
+                            "target_code": mcode,
+                            "target_name": mname,
+                            "status": "pending_deletion",
+                            "cancelled_at": m.cancelled_at.isoformat() if m.cancelled_at else None,
+                            "purge_after": m.purge_after.isoformat(),
+                            "days_remaining": days_remaining_until(m.purge_after),
+                            "warning_email_sent": m.warning_email_sent_at is not None,
+                        }
+                    )
 
         notices.sort(key=lambda n: str(n["purge_after"]))
         return notices
 
     def subscribe_module(self, ctx: CompanyContext, module_code: str) -> dict[str, Any]:
         clean_code = module_code.strip().lower()
-        catalog_item = SqlAlchemyPlanRepository().get_module_catalog_item(clean_code)
+        catalog_item = get_module_catalog_item(clean_code)
         if not catalog_item:
             raise NotFoundError(f"Module '{module_code}' not found in catalog")
         module_key = ModuleKey(clean_code)
@@ -577,80 +699,73 @@ class SqlAlchemyCompanyRepository:
         now = datetime.now(UTC)
 
         with owner_transaction() as conn:
-            plan_row = (
-                conn.execute(
-                    text(
-                        "SELECT s.status AS sub_status, p.module_discount_pct "
-                        "FROM public.company_subscriptions s "
-                        "JOIN public.plans p ON p.code = s.plan_code "
-                        "WHERE s.company_id = :cid "
-                        "FOR UPDATE OF s"
-                    ),
-                    {"cid": ctx.company_id},
-                )
-                .mappings()
-                .first()
+            db = orm_session(conn)
+            sub = db.scalar(
+                select(CompanySubscriptionModel)
+                .where(CompanySubscriptionModel.company_id == ctx.company_id)
+                .with_for_update()
             )
-            if not plan_row:
+            if sub is None:
                 raise NotFoundError(f"Subscription for company '{ctx.company_id}' not found")
-            if str(plan_row["sub_status"]) != "active":
+            if str(sub.status) != "active":
                 raise ConflictError(
                     "Cannot subscribe to modules while workspace plan is pending deletion"
                 )
-            discount_pct = int(plan_row["module_discount_pct"])
+            plan = get_plan(str(sub.plan_code), conn=conn)
+            discount_pct = int(plan["module_discount_pct"]) if plan else 0
+
             active_set = {
                 str(code)
-                for code in conn.execute(
-                    text(
-                        "SELECT module_code FROM public.company_module_subscriptions "
-                        "WHERE company_id = :cid AND status = 'active'"
-                    ),
-                    {"cid": ctx.company_id},
-                )
-                .scalars()
-                .all()
+                for code in db.scalars(
+                    select(CompanyModuleSubscriptionModel.module_code).where(
+                        CompanyModuleSubscriptionModel.company_id == ctx.company_id,
+                        CompanyModuleSubscriptionModel.status == "active",
+                    )
+                ).all()
             }
-
             missing_deps = [dep for dep in required_deps if dep not in active_set]
             if missing_deps:
                 raise ConflictError(
                     f"Module '{clean_code}' requires active module(s): {', '.join(missing_deps)}"
                 )
 
-            effective_price = (
-                0
-                if bool(catalog_item["is_default_free"])
-                else calculate_discounted_module_price(
-                    int(catalog_item["base_monthly_price_cents"]), discount_pct
-                )
+            effective_price = calculate_discounted_module_price(
+                int(catalog_item["base_monthly_price_cents"]),
+                discount_pct,
+                bool(catalog_item["is_default_free"]),
             )
 
             upgrade_company_module(conn, ctx.schema_name, module_key)
             record_company_module_migration(conn, ctx.schema_name, module_key)
-            conn.execute(
-                text(
-                    "INSERT INTO public.company_module_subscriptions "
-                    "(id, company_id, module_code, status, effective_price_cents, "
-                    "subscribed_at, cancelled_at, purge_after, warning_email_sent_at, migrated_at) "
-                    "VALUES (:id, :cid, :mcode, 'active', :price, :sub_at, "
-                    "NULL, NULL, NULL, :mig_at) "
-                    "ON CONFLICT (company_id, module_code) DO UPDATE SET "
-                    "status = 'active', "
-                    "effective_price_cents = EXCLUDED.effective_price_cents, "
-                    "cancelled_at = NULL, "
-                    "purge_after = NULL, "
-                    "warning_email_sent_at = NULL, "
-                    "migrated_at = EXCLUDED.migrated_at, "
-                    "version_lock = public.company_module_subscriptions.version_lock + 1"
-                ),
-                {
-                    "id": uuid4(),
-                    "cid": ctx.company_id,
-                    "mcode": clean_code,
-                    "price": effective_price,
-                    "sub_at": now,
-                    "mig_at": now,
-                },
+
+            upsert_stmt = pg_insert(CompanyModuleSubscriptionModel).values(
+                id=uuid4(),
+                company_id=ctx.company_id,
+                module_code=clean_code,
+                status="active",
+                effective_price_cents=effective_price,
+                subscribed_at=now,
+                cancelled_at=None,
+                purge_after=None,
+                warning_email_sent_at=None,
+                migrated_at=now,
+            )
+            db.execute(
+                upsert_stmt.on_conflict_do_update(
+                    index_elements=[
+                        CompanyModuleSubscriptionModel.company_id,
+                        CompanyModuleSubscriptionModel.module_code,
+                    ],
+                    set_={
+                        "status": "active",
+                        "effective_price_cents": upsert_stmt.excluded.effective_price_cents,
+                        "cancelled_at": None,
+                        "purge_after": None,
+                        "warning_email_sent_at": None,
+                        "migrated_at": upsert_stmt.excluded.migrated_at,
+                        "version_lock": CompanyModuleSubscriptionModel.version_lock + 1,
+                    },
+                )
             )
             enabled_modules = _sync_enabled_modules(conn, ctx.company_id)
 
@@ -658,7 +773,7 @@ class SqlAlchemyCompanyRepository:
             updated_ctx = replace(
                 ctx, enabled_modules=frozenset(ModuleKey(m) for m in enabled_modules)
             )
-            SqlAlchemyAccountingRepository().seed_chart_of_accounts(updated_ctx)
+            ensure_default_chart_of_accounts(updated_ctx)
 
         return {
             "module_code": clean_code,
@@ -677,7 +792,7 @@ class SqlAlchemyCompanyRepository:
         retention_days: int = DEFAULT_RETENTION_DAYS,
     ) -> dict[str, Any]:
         clean_code = module_code.strip().lower()
-        catalog_item = SqlAlchemyPlanRepository().get_module_catalog_item(clean_code)
+        catalog_item = get_module_catalog_item(clean_code)
         if not catalog_item:
             raise NotFoundError(f"Module '{module_code}' not found in catalog")
 
@@ -685,44 +800,38 @@ class SqlAlchemyCompanyRepository:
         purge_after = now + timedelta(days=retention_days)
 
         with control_session() as conn:
-            conn.execute(
-                text(
-                    "SELECT s.id FROM public.company_subscriptions s "
-                    "WHERE s.company_id = :cid FOR UPDATE OF s"
-                ),
-                {"cid": ctx.company_id},
-            ).first()
-            current = (
-                conn.execute(
-                    text(
-                        "SELECT id, status FROM public.company_module_subscriptions "
-                        "WHERE company_id = :cid AND module_code = :mcode "
-                        "FOR UPDATE"
-                    ),
-                    {"cid": ctx.company_id, "mcode": clean_code},
-                )
-                .mappings()
-                .first()
+            db = orm_session(conn)
+            db.scalar(
+                select(CompanySubscriptionModel.id)
+                .where(CompanySubscriptionModel.company_id == ctx.company_id)
+                .with_for_update()
             )
-            if not current or str(current["status"]) != "active":
+            current = db.scalar(
+                select(CompanyModuleSubscriptionModel)
+                .where(
+                    CompanyModuleSubscriptionModel.company_id == ctx.company_id,
+                    CompanyModuleSubscriptionModel.module_code == clean_code,
+                )
+                .with_for_update()
+            )
+            if current is None or str(current.status) != "active":
                 raise ValidationError(f"Module '{clean_code}' is not currently active")
 
-            dep_rows = (
-                conn.execute(
-                    text(
-                        "SELECT cms.module_code, mc.depends_on "
-                        "FROM public.company_module_subscriptions cms "
-                        "JOIN public.module_catalog mc ON mc.code = cms.module_code "
-                        "WHERE cms.company_id = :cid AND cms.status = 'active' "
-                        "AND cms.module_code <> :mcode"
-                    ),
-                    {"cid": ctx.company_id, "mcode": clean_code},
-                )
-                .mappings()
-                .all()
-            )
+            other_active_codes = [
+                str(c)
+                for c in db.scalars(
+                    select(CompanyModuleSubscriptionModel.module_code).where(
+                        CompanyModuleSubscriptionModel.company_id == ctx.company_id,
+                        CompanyModuleSubscriptionModel.status == "active",
+                        CompanyModuleSubscriptionModel.module_code != clean_code,
+                    )
+                ).all()
+            ]
+            catalog_map = get_module_catalog_map(conn=conn)
             active_dependents = [
-                str(r["module_code"]) for r in dep_rows if clean_code in list(r["depends_on"] or [])
+                code
+                for code in other_active_codes
+                if clean_code in list(catalog_map.get(code, {}).get("depends_on") or [])
             ]
             if active_dependents:
                 raise ConflictError(
@@ -730,15 +839,16 @@ class SqlAlchemyCompanyRepository:
                     f"{', '.join(sorted(active_dependents))}"
                 )
 
-            conn.execute(
-                text(
-                    "UPDATE public.company_module_subscriptions "
-                    "SET status = 'pending_deletion', cancelled_at = :cat, "
-                    "purge_after = :pat, warning_email_sent_at = NULL, "
-                    "version_lock = version_lock + 1 "
-                    "WHERE id = :id"
-                ),
-                {"cat": now, "pat": purge_after, "id": current["id"]},
+            db.execute(
+                update(CompanyModuleSubscriptionModel)
+                .where(CompanyModuleSubscriptionModel.id == current.id)
+                .values(
+                    status="pending_deletion",
+                    cancelled_at=now,
+                    purge_after=purge_after,
+                    warning_email_sent_at=None,
+                    version_lock=CompanyModuleSubscriptionModel.version_lock + 1,
+                )
             )
             enabled_modules = _sync_enabled_modules(conn, ctx.company_id)
 
@@ -754,57 +864,41 @@ class SqlAlchemyCompanyRepository:
 
     def restore_module(self, ctx: CompanyContext, module_code: str) -> dict[str, Any]:
         clean_code = module_code.strip().lower()
-        catalog_item = SqlAlchemyPlanRepository().get_module_catalog_item(clean_code)
+        catalog_item = get_module_catalog_item(clean_code)
         if not catalog_item:
             raise NotFoundError(f"Module '{module_code}' not found in catalog")
         required_deps = list(catalog_item["depends_on"])
         now = datetime.now(UTC)
 
         with control_session() as conn:
-            plan_row = (
-                conn.execute(
-                    text(
-                        "SELECT p.module_discount_pct "
-                        "FROM public.company_subscriptions s "
-                        "JOIN public.plans p ON p.code = s.plan_code "
-                        "WHERE s.company_id = :cid "
-                        "FOR UPDATE OF s"
-                    ),
-                    {"cid": ctx.company_id},
-                )
-                .mappings()
-                .first()
+            db = orm_session(conn)
+            sub = db.scalar(
+                select(CompanySubscriptionModel)
+                .where(CompanySubscriptionModel.company_id == ctx.company_id)
+                .with_for_update()
             )
-            current = (
-                conn.execute(
-                    text(
-                        "SELECT id, status, purge_after "
-                        "FROM public.company_module_subscriptions "
-                        "WHERE company_id = :cid AND module_code = :mcode "
-                        "FOR UPDATE"
-                    ),
-                    {"cid": ctx.company_id, "mcode": clean_code},
+            current = db.scalar(
+                select(CompanyModuleSubscriptionModel)
+                .where(
+                    CompanyModuleSubscriptionModel.company_id == ctx.company_id,
+                    CompanyModuleSubscriptionModel.module_code == clean_code,
                 )
-                .mappings()
-                .first()
+                .with_for_update()
             )
-            if not current or str(current["status"]) != "pending_deletion":
+            if current is None or str(current.status) != "pending_deletion":
                 raise ValidationError(f"Module '{clean_code}' is not pending deletion")
-            purge_after = current["purge_after"]
+            purge_after = current.purge_after
             if purge_after is None or purge_after <= now:
                 raise ConflictError(f"Retention window for module '{clean_code}' has expired")
 
             active_set = {
                 str(code)
-                for code in conn.execute(
-                    text(
-                        "SELECT module_code FROM public.company_module_subscriptions "
-                        "WHERE company_id = :cid AND status = 'active'"
-                    ),
-                    {"cid": ctx.company_id},
-                )
-                .scalars()
-                .all()
+                for code in db.scalars(
+                    select(CompanyModuleSubscriptionModel.module_code).where(
+                        CompanyModuleSubscriptionModel.company_id == ctx.company_id,
+                        CompanyModuleSubscriptionModel.status == "active",
+                    )
+                ).all()
             }
             missing_deps = [dep for dep in required_deps if dep not in active_set]
             if missing_deps:
@@ -812,24 +906,25 @@ class SqlAlchemyCompanyRepository:
                     f"Module '{clean_code}' requires active module(s): {', '.join(missing_deps)}"
                 )
 
-            discount_pct = int(plan_row["module_discount_pct"]) if plan_row else 0
-            effective_price = (
-                0
-                if bool(catalog_item["is_default_free"])
-                else calculate_discounted_module_price(
-                    int(catalog_item["base_monthly_price_cents"]), discount_pct
-                )
+            plan = get_plan(str(sub.plan_code), conn=conn) if sub is not None else None
+            discount_pct = int(plan["module_discount_pct"]) if plan else 0
+            effective_price = calculate_discounted_module_price(
+                int(catalog_item["base_monthly_price_cents"]),
+                discount_pct,
+                bool(catalog_item["is_default_free"]),
             )
 
-            conn.execute(
-                text(
-                    "UPDATE public.company_module_subscriptions "
-                    "SET status = 'active', effective_price_cents = :price, "
-                    "cancelled_at = NULL, purge_after = NULL, warning_email_sent_at = NULL, "
-                    "version_lock = version_lock + 1 "
-                    "WHERE id = :id"
-                ),
-                {"price": effective_price, "id": current["id"]},
+            db.execute(
+                update(CompanyModuleSubscriptionModel)
+                .where(CompanyModuleSubscriptionModel.id == current.id)
+                .values(
+                    status="active",
+                    effective_price_cents=effective_price,
+                    cancelled_at=None,
+                    purge_after=None,
+                    warning_email_sent_at=None,
+                    version_lock=CompanyModuleSubscriptionModel.version_lock + 1,
+                )
             )
             enabled_modules = _sync_enabled_modules(conn, ctx.company_id)
 
@@ -852,29 +947,26 @@ class SqlAlchemyCompanyRepository:
         now = datetime.now(UTC)
         purge_after = now + timedelta(days=retention_days)
         with control_session() as conn:
-            current = (
-                conn.execute(
-                    text(
-                        "SELECT status FROM public.company_subscriptions "
-                        "WHERE company_id = :cid FOR UPDATE"
-                    ),
-                    {"cid": ctx.company_id},
-                )
-                .mappings()
-                .first()
+            db = orm_session(conn)
+            current = db.scalar(
+                select(CompanySubscriptionModel)
+                .where(CompanySubscriptionModel.company_id == ctx.company_id)
+                .with_for_update()
             )
-            if not current:
+            if current is None:
                 raise NotFoundError("Company subscription not found")
-            if str(current["status"]) == "pending_deletion":
+            if str(current.status) == "pending_deletion":
                 raise ValidationError("Subscription plan is already pending deletion")
-            conn.execute(
-                text(
-                    "UPDATE public.company_subscriptions "
-                    "SET status = 'pending_deletion', cancelled_at = :cat, "
-                    "purge_after = :pat, warning_email_sent_at = NULL, updated_at = NOW() "
-                    "WHERE company_id = :cid"
-                ),
-                {"cat": now, "pat": purge_after, "cid": ctx.company_id},
+            db.execute(
+                update(CompanySubscriptionModel)
+                .where(CompanySubscriptionModel.company_id == ctx.company_id)
+                .values(
+                    status="pending_deletion",
+                    cancelled_at=now,
+                    purge_after=purge_after,
+                    warning_email_sent_at=None,
+                    updated_at=func.now(),
+                )
             )
         return {
             "plan_code": ctx.plan_code,
@@ -887,30 +979,27 @@ class SqlAlchemyCompanyRepository:
     def restore_plan(self, ctx: CompanyContext) -> dict[str, Any]:
         now = datetime.now(UTC)
         with control_session() as conn:
-            current = (
-                conn.execute(
-                    text(
-                        "SELECT status, purge_after FROM public.company_subscriptions "
-                        "WHERE company_id = :cid FOR UPDATE"
-                    ),
-                    {"cid": ctx.company_id},
-                )
-                .mappings()
-                .first()
+            db = orm_session(conn)
+            current = db.scalar(
+                select(CompanySubscriptionModel)
+                .where(CompanySubscriptionModel.company_id == ctx.company_id)
+                .with_for_update()
             )
-            if not current or str(current["status"]) != "pending_deletion":
+            if current is None or str(current.status) != "pending_deletion":
                 raise ValidationError("Subscription plan is not pending deletion")
-            purge_after = current["purge_after"]
+            purge_after = current.purge_after
             if purge_after is None or purge_after <= now:
                 raise ConflictError("Subscription plan retention window has expired")
-            conn.execute(
-                text(
-                    "UPDATE public.company_subscriptions "
-                    "SET status = 'active', cancelled_at = NULL, purge_after = NULL, "
-                    "warning_email_sent_at = NULL, updated_at = NOW() "
-                    "WHERE company_id = :cid"
-                ),
-                {"cid": ctx.company_id},
+            db.execute(
+                update(CompanySubscriptionModel)
+                .where(CompanySubscriptionModel.company_id == ctx.company_id)
+                .values(
+                    status="active",
+                    cancelled_at=None,
+                    purge_after=None,
+                    warning_email_sent_at=None,
+                    updated_at=func.now(),
+                )
             )
         return {
             "plan_code": ctx.plan_code,
@@ -930,44 +1019,514 @@ class SqlAlchemyCompanyRepository:
             raise ValidationError(
                 f"Invalid company status '{status}': expected 'active' or 'suspended'"
             )
-        params: dict[str, Any] = {"st": status, "id": company_id}
-        where_sql = "WHERE id = :id"
-        if expected_version is not None:
-            where_sql += " AND version_lock = :expected_version"
-            params["expected_version"] = int(expected_version)
 
         with control_session() as conn:
-            row = (
-                conn.execute(
-                    text(
-                        "UPDATE public.companies "
-                        "SET status = :st, version_lock = version_lock + 1 "
-                        f"{where_sql} "
-                        "RETURNING id, slug, name, industry, schema_name, owner_email, "
-                        "status, version_lock"
-                    ),
-                    params,
-                )
-                .mappings()
-                .first()
+            db = orm_session(conn)
+            stmt = update(CompanyModel).where(CompanyModel.id == company_id)
+            if expected_version is not None:
+                stmt = stmt.where(CompanyModel.version_lock == int(expected_version))
+            updated = db.scalar(
+                stmt.values(
+                    status=status,
+                    version_lock=CompanyModel.version_lock + 1,
+                ).returning(CompanyModel)
             )
-            if not row:
-                cur = (
-                    conn.execute(
-                        text("SELECT version_lock FROM public.companies WHERE id = :id"),
-                        {"id": company_id},
-                    )
-                    .mappings()
-                    .first()
+            if updated is None:
+                cur_ver = db.scalar(
+                    select(CompanyModel.version_lock).where(CompanyModel.id == company_id)
                 )
-                if cur:
+                if cur_ver is not None:
                     raise ConflictError(
                         f"Stale record version: expected v{expected_version}, "
-                        f"current v{int(cur['version_lock'])} — reload and retry"
+                        f"current v{int(cur_ver)} — reload and retry"
                     )
                 raise NotFoundError(f"Company '{company_id}' not found")
             return {
-                **dict(row),
-                "id": str(row["id"]),
-                "version_lock": int(row["version_lock"]),
+                "id": str(updated.id),
+                "slug": str(updated.slug),
+                "name": str(updated.name),
+                "industry": str(updated.industry),
+                "schema_name": str(updated.schema_name),
+                "owner_email": str(updated.owner_email),
+                "status": str(updated.status),
+                "version_lock": int(updated.version_lock),
             }
+
+    # ── Gateway helpers for billing, anniversary & retention workers ──────
+
+    def list_due_anniversary_subscriptions(
+        self,
+        as_of: datetime,
+        *,
+        conn: Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        def _query(active_conn: Connection) -> list[dict[str, Any]]:
+            rows = (
+                orm_session(active_conn)
+                .execute(
+                    select(CompanyModel, CompanySubscriptionModel)
+                    .join(
+                        CompanySubscriptionModel,
+                        CompanySubscriptionModel.company_id == CompanyModel.id,
+                    )
+                    .where(
+                        CompanyModel.status == "active",
+                        CompanySubscriptionModel.status == "active",
+                        CompanySubscriptionModel.next_billing_at.is_not(None),
+                        CompanySubscriptionModel.next_billing_at <= as_of,
+                    )
+                    .order_by(
+                        CompanySubscriptionModel.next_billing_at.asc(),
+                        CompanyModel.created_at.asc(),
+                    )
+                )
+                .all()
+            )
+            plans_map = get_plans_map(conn=active_conn)
+            result: list[dict[str, Any]] = []
+            for comp, sub in rows:
+                plan = plans_map.get(str(sub.plan_code))
+                if plan is None:
+                    continue
+                result.append(
+                    {
+                        "id": comp.id,
+                        "slug": str(comp.slug),
+                        "name": str(comp.name),
+                        "industry": str(comp.industry),
+                        "schema_name": str(comp.schema_name),
+                        "owner_email": str(comp.owner_email),
+                        "plan_code": str(sub.plan_code),
+                        "enabled_modules": list(sub.enabled_modules or []),
+                        "billing_anchor_day": int(sub.billing_anchor_day),
+                        "next_billing_at": sub.next_billing_at,
+                        "plan_name": str(plan["name"]),
+                        "monthly_price_cents": int(plan["monthly_price_cents"]),
+                        "max_branches": int(plan["max_branches"]),
+                        "commission_rate_bps": int(plan["commission_rate_bps"]),
+                    }
+                )
+            return result
+
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)
+
+    def advance_subscription_billing_cycle(
+        self,
+        company_id: UUID,
+        *,
+        next_billing_at: datetime,
+        current_period_start: date,
+        current_period_end: date,
+        conn: Connection | None = None,
+    ) -> None:
+        def _advance(active_conn: Connection) -> None:
+            orm_session(active_conn).execute(
+                update(CompanySubscriptionModel)
+                .where(CompanySubscriptionModel.company_id == company_id)
+                .values(
+                    next_billing_at=next_billing_at,
+                    current_period_start=current_period_start,
+                    current_period_end=current_period_end,
+                    updated_at=func.now(),
+                )
+            )
+
+        if conn is not None:
+            _advance(conn)
+            return
+        with control_session() as session_conn:
+            _advance(session_conn)
+
+    def list_pending_module_warnings(
+        self,
+        as_of: datetime,
+        warning_cutoff: datetime,
+        *,
+        conn: Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        def _query(active_conn: Connection) -> list[dict[str, Any]]:
+            rows = (
+                orm_session(active_conn)
+                .execute(
+                    select(CompanyModuleSubscriptionModel, CompanyModel, CompanySubscriptionModel)
+                    .join(
+                        CompanyModel, CompanyModel.id == CompanyModuleSubscriptionModel.company_id
+                    )
+                    .join(
+                        CompanySubscriptionModel,
+                        CompanySubscriptionModel.company_id == CompanyModel.id,
+                    )
+                    .where(
+                        CompanyModuleSubscriptionModel.status == "pending_deletion",
+                        CompanyModuleSubscriptionModel.warning_email_sent_at.is_(None),
+                        CompanyModuleSubscriptionModel.purge_after.is_not(None),
+                        CompanyModuleSubscriptionModel.purge_after > as_of,
+                        CompanyModuleSubscriptionModel.purge_after <= warning_cutoff,
+                        CompanyModel.status != "purged",
+                        not_(
+                            and_(
+                                CompanySubscriptionModel.status == "pending_deletion",
+                                CompanySubscriptionModel.purge_after.is_not(None),
+                                CompanySubscriptionModel.purge_after <= as_of,
+                            )
+                        ),
+                    )
+                    .order_by(CompanyModuleSubscriptionModel.purge_after.asc())
+                )
+                .all()
+            )
+            catalog_map = get_module_catalog_map(conn=active_conn)
+            return [
+                {
+                    "id": cms.id,
+                    "company_id": cms.company_id,
+                    "module_code": str(cms.module_code),
+                    "purge_after": cms.purge_after,
+                    "slug": str(comp.slug),
+                    "company_name": str(comp.name),
+                    "owner_email": str(comp.owner_email),
+                    "module_name": str(
+                        catalog_map.get(str(cms.module_code), {}).get("name", cms.module_code)
+                    ),
+                }
+                for cms, comp, _sub in rows
+            ]
+
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)
+
+    def mark_module_warning_sent(
+        self,
+        module_sub_id: UUID,
+        sent_at: datetime,
+        *,
+        conn: Connection | None = None,
+    ) -> None:
+        def _mark(active_conn: Connection) -> None:
+            orm_session(active_conn).execute(
+                update(CompanyModuleSubscriptionModel)
+                .where(
+                    CompanyModuleSubscriptionModel.id == module_sub_id,
+                    CompanyModuleSubscriptionModel.warning_email_sent_at.is_(None),
+                )
+                .values(warning_email_sent_at=sent_at)
+            )
+
+        if conn is not None:
+            _mark(conn)
+            return
+        with control_session() as session_conn:
+            _mark(session_conn)
+
+    def list_expired_module_purges(
+        self,
+        as_of: datetime,
+        *,
+        conn: Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        def _query(active_conn: Connection) -> list[dict[str, Any]]:
+            rows = (
+                orm_session(active_conn)
+                .execute(
+                    select(CompanyModuleSubscriptionModel, CompanyModel)
+                    .join(
+                        CompanyModel, CompanyModel.id == CompanyModuleSubscriptionModel.company_id
+                    )
+                    .where(
+                        CompanyModuleSubscriptionModel.status == "pending_deletion",
+                        CompanyModuleSubscriptionModel.purge_after.is_not(None),
+                        CompanyModuleSubscriptionModel.purge_after <= as_of,
+                    )
+                )
+                .all()
+            )
+            catalog_map = get_module_catalog_map(conn=active_conn)
+            return [
+                {
+                    "id": cms.id,
+                    "company_id": cms.company_id,
+                    "module_code": str(cms.module_code),
+                    "slug": str(comp.slug),
+                    "company_name": str(comp.name),
+                    "schema_name": str(comp.schema_name),
+                    "owner_email": str(comp.owner_email),
+                    "module_name": str(
+                        catalog_map.get(str(cms.module_code), {}).get("name", cms.module_code)
+                    ),
+                }
+                for cms, comp in rows
+            ]
+
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)
+
+    def lock_and_verify_module_purge(
+        self,
+        company_id: UUID,
+        module_sub_id: UUID,
+        as_of: datetime,
+        *,
+        conn: Connection,
+    ) -> bool:
+        db = orm_session(conn)
+        sub_lock = db.scalar(
+            select(CompanySubscriptionModel)
+            .where(CompanySubscriptionModel.company_id == company_id)
+            .with_for_update()
+        )
+        if sub_lock is None or str(sub_lock.status) == "purged":
+            return False
+        locked_mod = db.scalar(
+            select(CompanyModuleSubscriptionModel)
+            .where(
+                CompanyModuleSubscriptionModel.id == module_sub_id,
+                CompanyModuleSubscriptionModel.status == "pending_deletion",
+                CompanyModuleSubscriptionModel.purge_after.is_not(None),
+                CompanyModuleSubscriptionModel.purge_after <= as_of,
+            )
+            .with_for_update()
+        )
+        return locked_mod is not None
+
+    def mark_module_purged(
+        self,
+        company_id: UUID,
+        module_sub_id: UUID,
+        *,
+        conn: Connection | None = None,
+    ) -> list[str]:
+        def _mark(active_conn: Connection) -> list[str]:
+            orm_session(active_conn).execute(
+                update(CompanyModuleSubscriptionModel)
+                .where(CompanyModuleSubscriptionModel.id == module_sub_id)
+                .values(
+                    status="purged",
+                    version_lock=CompanyModuleSubscriptionModel.version_lock + 1,
+                )
+            )
+            return _sync_enabled_modules(active_conn, company_id)
+
+        if conn is not None:
+            return _mark(conn)
+        with control_session() as session_conn:
+            return _mark(session_conn)
+
+    def list_pending_company_warnings(
+        self,
+        as_of: datetime,
+        warning_cutoff: datetime,
+        *,
+        conn: Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        def _query(active_conn: Connection) -> list[dict[str, Any]]:
+            rows = (
+                orm_session(active_conn)
+                .execute(
+                    select(CompanySubscriptionModel, CompanyModel)
+                    .join(CompanyModel, CompanyModel.id == CompanySubscriptionModel.company_id)
+                    .where(
+                        CompanySubscriptionModel.status == "pending_deletion",
+                        CompanySubscriptionModel.warning_email_sent_at.is_(None),
+                        CompanySubscriptionModel.purge_after.is_not(None),
+                        CompanySubscriptionModel.purge_after > as_of,
+                        CompanySubscriptionModel.purge_after <= warning_cutoff,
+                        CompanyModel.status != "purged",
+                    )
+                    .order_by(CompanySubscriptionModel.purge_after.asc())
+                )
+                .all()
+            )
+            plans_map = get_plans_map(conn=active_conn)
+            return [
+                {
+                    "id": sub.id,
+                    "company_id": sub.company_id,
+                    "plan_code": str(sub.plan_code),
+                    "purge_after": sub.purge_after,
+                    "slug": str(comp.slug),
+                    "company_name": str(comp.name),
+                    "owner_email": str(comp.owner_email),
+                    "plan_name": str(
+                        plans_map.get(str(sub.plan_code), {}).get("name", sub.plan_code)
+                    ),
+                }
+                for sub, comp in rows
+            ]
+
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)
+
+    def mark_company_warning_sent(
+        self,
+        sub_id: UUID,
+        sent_at: datetime,
+        *,
+        conn: Connection | None = None,
+    ) -> None:
+        def _mark(active_conn: Connection) -> None:
+            orm_session(active_conn).execute(
+                update(CompanySubscriptionModel)
+                .where(
+                    CompanySubscriptionModel.id == sub_id,
+                    CompanySubscriptionModel.warning_email_sent_at.is_(None),
+                )
+                .values(warning_email_sent_at=sent_at)
+            )
+
+        if conn is not None:
+            _mark(conn)
+            return
+        with control_session() as session_conn:
+            _mark(session_conn)
+
+    def list_expired_company_purges(
+        self,
+        as_of: datetime,
+        *,
+        conn: Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        def _query(active_conn: Connection) -> list[dict[str, Any]]:
+            rows = (
+                orm_session(active_conn)
+                .execute(
+                    select(CompanySubscriptionModel, CompanyModel)
+                    .join(CompanyModel, CompanyModel.id == CompanySubscriptionModel.company_id)
+                    .where(
+                        CompanySubscriptionModel.status == "pending_deletion",
+                        CompanySubscriptionModel.purge_after.is_not(None),
+                        CompanySubscriptionModel.purge_after <= as_of,
+                    )
+                )
+                .all()
+            )
+            return [
+                {
+                    "id": sub.id,
+                    "company_id": sub.company_id,
+                    "plan_code": str(sub.plan_code),
+                    "slug": str(comp.slug),
+                    "company_name": str(comp.name),
+                    "schema_name": str(comp.schema_name),
+                    "owner_email": str(comp.owner_email),
+                }
+                for sub, comp in rows
+            ]
+
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)
+
+    def lock_and_verify_company_purge(
+        self,
+        sub_id: UUID,
+        as_of: datetime,
+        *,
+        conn: Connection,
+    ) -> bool:
+        locked = orm_session(conn).scalar(
+            select(CompanySubscriptionModel)
+            .where(
+                CompanySubscriptionModel.id == sub_id,
+                CompanySubscriptionModel.status == "pending_deletion",
+                CompanySubscriptionModel.purge_after.is_not(None),
+                CompanySubscriptionModel.purge_after <= as_of,
+            )
+            .with_for_update()
+        )
+        return locked is not None
+
+    def mark_company_purged(
+        self,
+        company_id: UUID,
+        sub_id: UUID,
+        *,
+        conn: Connection | None = None,
+    ) -> None:
+        def _mark(active_conn: Connection) -> None:
+            db = orm_session(active_conn)
+            db.execute(
+                update(CompanySubscriptionModel)
+                .where(CompanySubscriptionModel.id == sub_id)
+                .values(status="purged", enabled_modules=[], updated_at=func.now())
+            )
+            db.execute(
+                update(CompanyModuleSubscriptionModel)
+                .where(
+                    CompanyModuleSubscriptionModel.company_id == company_id,
+                    CompanyModuleSubscriptionModel.status != "purged",
+                )
+                .values(
+                    status="purged",
+                    version_lock=CompanyModuleSubscriptionModel.version_lock + 1,
+                )
+            )
+            db.execute(
+                update(CompanyModel)
+                .where(CompanyModel.id == company_id)
+                .values(
+                    status="purged",
+                    version_lock=CompanyModel.version_lock + 1,
+                )
+            )
+
+        if conn is not None:
+            _mark(conn)
+            return
+        with control_session() as session_conn:
+            _mark(session_conn)
+
+    def count_subscriptions_by_plan(
+        self,
+        *,
+        active_only: bool = True,
+        conn: Connection | None = None,
+    ) -> dict[str, int]:
+        def _query(active_conn: Connection) -> dict[str, int]:
+            stmt = select(
+                CompanySubscriptionModel.plan_code,
+                func.count(CompanySubscriptionModel.id),
+            ).group_by(CompanySubscriptionModel.plan_code)
+            if active_only:
+                stmt = stmt.where(CompanySubscriptionModel.status == "active")
+            rows = orm_session(active_conn).execute(stmt).all()
+            return {str(code): int(cnt) for code, cnt in rows}
+
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)
+
+    def count_active_module_subscriptions_map(
+        self,
+        *,
+        conn: Connection | None = None,
+    ) -> dict[str, int]:
+        def _query(active_conn: Connection) -> dict[str, int]:
+            rows = (
+                orm_session(active_conn)
+                .execute(
+                    select(
+                        CompanyModuleSubscriptionModel.module_code,
+                        func.count(CompanyModuleSubscriptionModel.id),
+                    )
+                    .where(CompanyModuleSubscriptionModel.status == "active")
+                    .group_by(CompanyModuleSubscriptionModel.module_code)
+                )
+                .all()
+            )
+            return {str(code): int(cnt) for code, cnt in rows}
+
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)

@@ -4,10 +4,10 @@ import json
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import RowMapping, text
+from sqlalchemy import Connection, RowMapping, text
 from sqlalchemy.exc import IntegrityError
 
-from app.shared_kernel.domain.constants import PaymentStatus
+from app.shared_kernel.domain.constants import PaymentEventType, PaymentStatus
 from app.shared_kernel.domain.exceptions import (
     ConflictError,
     NotFoundError,
@@ -409,3 +409,73 @@ class SqlAlchemyLookupRepository:
             "intent_id": intent_id,
             "payment_status": PaymentStatus.UNPAID.value,
         }
+
+    def unlock_lookup_order_from_webhook(
+        self,
+        ctx: CompanyContext,
+        lookup_order_id: UUID,
+        *,
+        event_type: str = PaymentEventType.SUCCEEDED.value,
+        conn: Connection | None = None,
+    ) -> dict[str, Any]:
+        def _unlock(active_conn: Connection) -> dict[str, Any]:
+            row = (
+                active_conn.execute(
+                    text(
+                        "SELECT id, record_code, requester_email, fee_cents "
+                        "FROM lookup_orders WHERE id = :id FOR UPDATE"
+                    ),
+                    {"id": lookup_order_id},
+                )
+                .mappings()
+                .first()
+            )
+            if not row:
+                raise NotFoundError("Lookup order not found")
+
+            fee = int(row["fee_cents"])
+            new_st = (
+                PaymentStatus.PAID.value
+                if event_type == PaymentEventType.SUCCEEDED.value
+                else PaymentStatus.FAILED.value
+            )
+            if new_st == PaymentStatus.PAID.value:
+                active_conn.execute(
+                    text(
+                        "UPDATE lookup_orders SET payment_status = :st, unlocked_at = NOW() "
+                        "WHERE id = :id"
+                    ),
+                    {"st": new_st, "id": lookup_order_id},
+                )
+            else:
+                active_conn.execute(
+                    text("UPDATE lookup_orders SET payment_status = :st WHERE id = :id"),
+                    {"st": new_st, "id": lookup_order_id},
+                )
+
+            record = (
+                active_conn.execute(
+                    text(
+                        "SELECT record_code, category, subject_name, status_badge, summary, "
+                        "details_json FROM lookup_records WHERE record_code = :code"
+                    ),
+                    {"code": row["record_code"]},
+                )
+                .mappings()
+                .first()
+            )
+            return {
+                "lookup_order_id": str(lookup_order_id),
+                "record_code": str(row["record_code"]),
+                "requester_email": str(row["requester_email"]),
+                "fee_cents": fee,
+                "payment_status": new_st,
+                "unlocked_record": (
+                    dict(record) if (record and new_st == PaymentStatus.PAID.value) else None
+                ),
+            }
+
+        if conn is not None:
+            return _unlock(conn)
+        with company_session(ctx) as session_conn:
+            return _unlock(session_conn)

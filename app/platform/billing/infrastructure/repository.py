@@ -1,15 +1,26 @@
 from __future__ import annotations
 
 import html
-import json
 from datetime import UTC, date, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import text
+from sqlalchemy import func, insert, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
+from app.platform.billing.infrastructure.models import (
+    CommissionAccrualModel,
+    MonthlyCommissionInvoiceModel,
+)
+from app.platform.companies.public import (
+    count_subscriptions_by_plan,
+    get_companies_by_ids,
+    get_subscription_snapshot,
+)
+from app.platform.plans.public import get_plans_map
 from app.shared_kernel.domain.constants import PLATFORM_COMMISSION_RATE_BPS
 from app.shared_kernel.domain.exceptions import NotFoundError, ValidationError
+from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.session import control_session
 
 
@@ -38,6 +49,37 @@ def _format_usd(cents: int) -> str:
     return f"{sign}${abs(cents) / 100:,.2f}"
 
 
+def serialize_invoice_model(inv: MonthlyCommissionInvoiceModel) -> dict[str, Any]:
+    plan_fee = int(inv.plan_fee_cents or 0)
+    modules_fee = int(inv.modules_fee_cents or 0)
+    commission_due = int(inv.commission_due_cents)
+    raw_total = int(inv.total_due_cents or 0)
+    total_due = raw_total if raw_total > 0 else (plan_fee + modules_fee + commission_due)
+    return {
+        "id": str(inv.id),
+        "invoice_number": str(inv.invoice_number),
+        "company_id": str(inv.company_id),
+        "billing_month": str(inv.billing_month),
+        "invoice_type": str(inv.invoice_type or "commission"),
+        "due_date": inv.due_date.isoformat(),
+        "gross_sales_cents": int(inv.gross_sales_cents),
+        "refunds_cents": int(inv.refunds_cents),
+        "net_sales_cents": int(inv.net_sales_cents),
+        "commission_rate_bps": int(inv.commission_rate_bps),
+        "commission_due_cents": commission_due,
+        "plan_fee_cents": plan_fee,
+        "modules_fee_cents": modules_fee,
+        "total_due_cents": total_due,
+        "period_start": inv.period_start.isoformat() if inv.period_start else None,
+        "period_end": inv.period_end.isoformat() if inv.period_end else None,
+        "status": str(inv.status),
+        "branch_breakdown": list(inv.branch_breakdown_json or []),
+        "module_breakdown": list(inv.module_breakdown_json or []),
+        "calculated_by_role": str(inv.calculated_by_role or "app_runtime"),
+        "paid_at": inv.paid_at.isoformat() if inv.paid_at else None,
+    }
+
+
 class SqlAlchemyBillingRepository:
     def record_commission_accrual(
         self,
@@ -57,28 +99,20 @@ class SqlAlchemyBillingRepository:
         accrual_id = uuid4()
 
         with control_session() as conn:
-            conn.execute(
-                text(
-                    "INSERT INTO public.commission_accruals "
-                    "(id, company_id, branch_id, branch_name, order_id, order_number, "
-                    "billing_month, entry_type, gross_amount_cents, commission_rate_bps, "
-                    "commission_cents) "
-                    "VALUES (:id, :cid, :bid, :bname, :oid, :onum, :bm, :etype, "
-                    ":gross, :bps, :comm)"
-                ),
-                {
-                    "id": accrual_id,
-                    "cid": company_id,
-                    "bid": branch_id,
-                    "bname": branch_name,
-                    "oid": order_id,
-                    "onum": order_number,
-                    "bm": month,
-                    "etype": entry_type,
-                    "gross": signed_gross,
-                    "bps": PLATFORM_COMMISSION_RATE_BPS,
-                    "comm": signed_commission,
-                },
+            orm_session(conn).execute(
+                insert(CommissionAccrualModel).values(
+                    id=accrual_id,
+                    company_id=company_id,
+                    branch_id=branch_id,
+                    branch_name=branch_name,
+                    order_id=order_id,
+                    order_number=order_number,
+                    billing_month=month,
+                    entry_type=entry_type,
+                    gross_amount_cents=signed_gross,
+                    commission_rate_bps=PLATFORM_COMMISSION_RATE_BPS,
+                    commission_cents=signed_commission,
+                )
             )
         return {
             "id": str(accrual_id),
@@ -95,248 +129,242 @@ class SqlAlchemyBillingRepository:
         due_dt = first_day_of_next_month(month)
 
         with control_session() as conn:
-            accruals = (
-                conn.execute(
-                    text(
-                        "SELECT id, branch_id, branch_name, entry_type, gross_amount_cents, "
-                        "commission_cents FROM public.commission_accruals "
-                        "WHERE company_id = :cid AND billing_month = :bm"
-                    ),
-                    {"cid": company_id, "bm": month},
+            db = orm_session(conn)
+            accruals = db.scalars(
+                select(CommissionAccrualModel).where(
+                    CommissionAccrualModel.company_id == company_id,
+                    CommissionAccrualModel.billing_month == month,
                 )
-                .mappings()
-                .all()
-            )
+            ).all()
 
             gross_sales = sum(
-                int(a["gross_amount_cents"]) for a in accruals if a["entry_type"] == "sale"
+                int(a.gross_amount_cents) for a in accruals if str(a.entry_type) == "sale"
             )
             refunds = sum(
-                abs(int(a["gross_amount_cents"]))
+                abs(int(a.gross_amount_cents))
                 for a in accruals
-                if a["entry_type"] == "refund_reversal"
+                if str(a.entry_type) == "refund_reversal"
             )
             net_sales = max(gross_sales - refunds, 0)
-            commission_due = max(sum(int(a["commission_cents"]) for a in accruals), 0)
+            commission_due = max(sum(int(a.commission_cents) for a in accruals), 0)
 
             branch_map: dict[str, dict[str, Any]] = {}
             for a in accruals:
-                bkey = str(a["branch_id"])
+                bkey = str(a.branch_id)
                 if bkey not in branch_map:
                     branch_map[bkey] = {
                         "branch_id": bkey,
-                        "branch_name": str(a["branch_name"]) or "Branch",
+                        "branch_name": str(a.branch_name) or "Branch",
                         "net_sales_cents": 0,
                         "commission_cents": 0,
                     }
-                branch_map[bkey]["net_sales_cents"] += int(a["gross_amount_cents"])
-                branch_map[bkey]["commission_cents"] += int(a["commission_cents"])
+                branch_map[bkey]["net_sales_cents"] += int(a.gross_amount_cents)
+                branch_map[bkey]["commission_cents"] += int(a.commission_cents)
             breakdown = list(branch_map.values())
 
-            plan_row = (
-                conn.execute(
-                    text(
-                        "SELECT p.monthly_price_cents "
-                        "FROM public.company_subscriptions s "
-                        "JOIN public.plans p ON p.code = s.plan_code "
-                        "WHERE s.company_id = :cid"
-                    ),
-                    {"cid": company_id},
-                )
-                .mappings()
-                .first()
-            )
-            plan_fee_cents = int(plan_row["monthly_price_cents"]) if plan_row else 0
+            plan_fee_cents = 0
+            module_breakdown: list[dict[str, Any]] = []
+            try:
+                snapshot = get_subscription_snapshot(company_id, conn=conn)
+                plan_fee_cents = int(snapshot.get("monthly_price_cents") or 0)
+                module_breakdown = [
+                    {
+                        "module_code": str(m["module_code"]),
+                        "module_name": str(m["module_name"]),
+                        "effective_price_cents": int(m["effective_price_cents"]),
+                    }
+                    for m in (snapshot.get("active_modules") or [])
+                ]
+            except NotFoundError:
+                plan_fee_cents = 0
+                module_breakdown = []
 
-            mod_rows = (
-                conn.execute(
-                    text(
-                        "SELECT cms.module_code, mc.name AS module_name, "
-                        "cms.effective_price_cents "
-                        "FROM public.company_module_subscriptions cms "
-                        "JOIN public.module_catalog mc ON mc.code = cms.module_code "
-                        "WHERE cms.company_id = :cid AND cms.status = 'active' "
-                        "ORDER BY mc.sort_order ASC, cms.module_code ASC"
-                    ),
-                    {"cid": company_id},
-                )
-                .mappings()
-                .all()
-            )
-            module_breakdown: list[dict[str, Any]] = [
-                {
-                    "module_code": str(m["module_code"]),
-                    "module_name": str(m["module_name"]),
-                    "effective_price_cents": int(m["effective_price_cents"]),
-                }
-                for m in mod_rows
-            ]
             modules_fee_cents = sum(int(m["effective_price_cents"]) for m in module_breakdown)
             total_due_cents = plan_fee_cents + modules_fee_cents + commission_due
 
-            existing = (
-                conn.execute(
-                    text(
-                        "SELECT id, invoice_number, status FROM public.monthly_commission_invoices "
-                        "WHERE company_id = :cid AND billing_month = :bm "
-                        "AND invoice_type = 'commission'"
-                    ),
-                    {"cid": company_id, "bm": month},
+            existing = db.scalar(
+                select(MonthlyCommissionInvoiceModel).where(
+                    MonthlyCommissionInvoiceModel.company_id == company_id,
+                    MonthlyCommissionInvoiceModel.billing_month == month,
+                    MonthlyCommissionInvoiceModel.invoice_type == "commission",
                 )
-                .mappings()
-                .first()
             )
+            if existing is not None and str(existing.status) == "paid":
+                raise ValidationError(
+                    f"Invoice {existing.invoice_number} for {month} is already paid"
+                )
 
-            if existing:
-                if existing["status"] == "paid":
-                    raise ValidationError(
-                        f"Invoice {existing['invoice_number']} for {month} is already paid"
+            inv_number = f"INV-1PCT-{company_slug[:6].upper()}-{month.replace('-', '')}"
+            upsert_stmt = pg_insert(MonthlyCommissionInvoiceModel).values(
+                id=uuid4(),
+                invoice_number=inv_number,
+                company_id=company_id,
+                billing_month=month,
+                invoice_type="commission",
+                due_date=due_dt,
+                gross_sales_cents=gross_sales,
+                refunds_cents=refunds,
+                net_sales_cents=net_sales,
+                commission_rate_bps=PLATFORM_COMMISSION_RATE_BPS,
+                commission_due_cents=commission_due,
+                plan_fee_cents=plan_fee_cents,
+                modules_fee_cents=modules_fee_cents,
+                total_due_cents=total_due_cents,
+                status="issued",
+                branch_breakdown_json=breakdown,
+                module_breakdown_json=module_breakdown,
+            )
+            inv_id = db.scalar(
+                upsert_stmt.on_conflict_do_update(
+                    index_elements=[
+                        MonthlyCommissionInvoiceModel.company_id,
+                        MonthlyCommissionInvoiceModel.billing_month,
+                        MonthlyCommissionInvoiceModel.invoice_type,
+                    ],
+                    set_={
+                        "gross_sales_cents": upsert_stmt.excluded.gross_sales_cents,
+                        "refunds_cents": upsert_stmt.excluded.refunds_cents,
+                        "net_sales_cents": upsert_stmt.excluded.net_sales_cents,
+                        "commission_due_cents": upsert_stmt.excluded.commission_due_cents,
+                        "plan_fee_cents": upsert_stmt.excluded.plan_fee_cents,
+                        "modules_fee_cents": upsert_stmt.excluded.modules_fee_cents,
+                        "total_due_cents": upsert_stmt.excluded.total_due_cents,
+                        "branch_breakdown_json": upsert_stmt.excluded.branch_breakdown_json,
+                        "module_breakdown_json": upsert_stmt.excluded.module_breakdown_json,
+                        "due_date": upsert_stmt.excluded.due_date,
+                    },
+                    where=(MonthlyCommissionInvoiceModel.status != "paid"),
+                ).returning(MonthlyCommissionInvoiceModel.id)
+            )
+            if inv_id is None:
+                paid_row = db.scalar(
+                    select(MonthlyCommissionInvoiceModel).where(
+                        MonthlyCommissionInvoiceModel.company_id == company_id,
+                        MonthlyCommissionInvoiceModel.billing_month == month,
+                        MonthlyCommissionInvoiceModel.invoice_type == "commission",
                     )
-                inv_id = existing["id"]
-                inv_number = str(existing["invoice_number"])
-                conn.execute(
-                    text(
-                        "UPDATE public.monthly_commission_invoices "
-                        "SET gross_sales_cents = :gross, refunds_cents = :ref, "
-                        "net_sales_cents = :net, commission_due_cents = :due, "
-                        "plan_fee_cents = :pfee, modules_fee_cents = :mfee, "
-                        "total_due_cents = :tdue, "
-                        "branch_breakdown_json = CAST(:brk AS jsonb), "
-                        "module_breakdown_json = CAST(:mbrk AS jsonb), due_date = :dd "
-                        "WHERE id = :id"
-                    ),
-                    {
-                        "gross": gross_sales,
-                        "ref": refunds,
-                        "net": net_sales,
-                        "due": commission_due,
-                        "pfee": plan_fee_cents,
-                        "mfee": modules_fee_cents,
-                        "tdue": total_due_cents,
-                        "brk": json.dumps(breakdown),
-                        "mbrk": json.dumps(module_breakdown),
-                        "dd": due_dt,
-                        "id": inv_id,
-                    },
                 )
-            else:
-                inv_id = uuid4()
-                inv_number = f"INV-1PCT-{company_slug[:6].upper()}-{month.replace('-', '')}"
-                conn.execute(
-                    text(
-                        "INSERT INTO public.monthly_commission_invoices "
-                        "(id, invoice_number, company_id, billing_month, invoice_type, due_date, "
-                        "gross_sales_cents, refunds_cents, net_sales_cents, commission_rate_bps, "
-                        "commission_due_cents, plan_fee_cents, modules_fee_cents, "
-                        "total_due_cents, status, branch_breakdown_json, module_breakdown_json) "
-                        "VALUES (:id, :num, :cid, :bm, 'commission', :dd, :gross, :ref, :net, "
-                        ":bps, :due, :pfee, :mfee, :tdue, 'issued', CAST(:brk AS jsonb), "
-                        "CAST(:mbrk AS jsonb))"
-                    ),
-                    {
-                        "id": inv_id,
-                        "num": inv_number,
-                        "cid": company_id,
-                        "bm": month,
-                        "dd": due_dt,
-                        "gross": gross_sales,
-                        "ref": refunds,
-                        "net": net_sales,
-                        "bps": PLATFORM_COMMISSION_RATE_BPS,
-                        "due": commission_due,
-                        "pfee": plan_fee_cents,
-                        "mfee": modules_fee_cents,
-                        "tdue": total_due_cents,
-                        "brk": json.dumps(breakdown),
-                        "mbrk": json.dumps(module_breakdown),
-                    },
-                )
+                paid_num = paid_row.invoice_number if paid_row is not None else inv_number
+                raise ValidationError(f"Invoice {paid_num} for {month} is already paid")
 
-            conn.execute(
-                text(
-                    "UPDATE public.commission_accruals SET invoice_id = :inv_id "
-                    "WHERE company_id = :cid AND billing_month = :bm"
-                ),
-                {"inv_id": inv_id, "cid": company_id, "bm": month},
+            db.execute(
+                update(CommissionAccrualModel)
+                .where(
+                    CommissionAccrualModel.company_id == company_id,
+                    CommissionAccrualModel.billing_month == month,
+                )
+                .values(invoice_id=inv_id)
             )
 
         return self.get_invoice(inv_id)
 
     def get_invoice(self, invoice_id: UUID) -> dict[str, Any]:
         with control_session() as conn:
-            row = (
-                conn.execute(
-                    text("SELECT * FROM public.monthly_commission_invoices WHERE id = :id"),
-                    {"id": invoice_id},
+            inv = orm_session(conn).scalar(
+                select(MonthlyCommissionInvoiceModel).where(
+                    MonthlyCommissionInvoiceModel.id == invoice_id
                 )
-                .mappings()
-                .first()
             )
-            if not row:
+            if inv is None:
                 raise NotFoundError("Monthly commission invoice not found")
-            return self._serialize_invoice(dict(row))
+            return serialize_invoice_model(inv)
+
+    def list_company_invoices(self, company_id: UUID) -> list[dict[str, Any]]:
+        with control_session() as conn:
+            invoices = (
+                orm_session(conn)
+                .scalars(
+                    select(MonthlyCommissionInvoiceModel)
+                    .where(MonthlyCommissionInvoiceModel.company_id == company_id)
+                    .order_by(
+                        MonthlyCommissionInvoiceModel.billing_month.desc(),
+                        MonthlyCommissionInvoiceModel.created_at.desc(),
+                    )
+                )
+                .all()
+            )
+            return [serialize_invoice_model(i) for i in invoices]
+
+    def list_all_invoices(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        with control_session() as conn:
+            invoices = (
+                orm_session(conn)
+                .scalars(
+                    select(MonthlyCommissionInvoiceModel)
+                    .order_by(MonthlyCommissionInvoiceModel.created_at.desc())
+                    .limit(limit)
+                )
+                .all()
+            )
+            company_ids = [i.company_id for i in invoices]
+            company_map = get_companies_by_ids(company_ids, conn=conn) if company_ids else {}
+            return [
+                {
+                    **serialize_invoice_model(i),
+                    "company_name": str(company_map.get(i.company_id, {}).get("name", "")),
+                    "company_slug": str(company_map.get(i.company_id, {}).get("slug", "")),
+                }
+                for i in invoices
+            ]
 
     def list_company_billing(self, company_id: UUID) -> dict[str, Any]:
         month = current_billing_month()
         with control_session() as conn:
-            invoices = (
-                conn.execute(
-                    text(
-                        "SELECT * FROM public.monthly_commission_invoices "
-                        "WHERE company_id = :cid ORDER BY billing_month DESC, created_at DESC"
-                    ),
-                    {"cid": company_id},
+            db = orm_session(conn)
+            invoices = db.scalars(
+                select(MonthlyCommissionInvoiceModel)
+                .where(MonthlyCommissionInvoiceModel.company_id == company_id)
+                .order_by(
+                    MonthlyCommissionInvoiceModel.billing_month.desc(),
+                    MonthlyCommissionInvoiceModel.created_at.desc(),
                 )
-                .mappings()
-                .all()
-            )
-            accruals = (
-                conn.execute(
-                    text(
-                        "SELECT id, branch_name, order_number, billing_month, entry_type, "
-                        "gross_amount_cents, commission_cents, invoice_id, created_at "
-                        "FROM public.commission_accruals WHERE company_id = :cid "
-                        "ORDER BY created_at DESC LIMIT 30"
-                    ),
-                    {"cid": company_id},
-                )
-                .mappings()
-                .all()
-            )
+            ).all()
+            accruals = db.scalars(
+                select(CommissionAccrualModel)
+                .where(CommissionAccrualModel.company_id == company_id)
+                .order_by(CommissionAccrualModel.created_at.desc())
+                .limit(30)
+            ).all()
 
-        current_month_net = sum(
-            int(a["gross_amount_cents"]) for a in accruals if a["billing_month"] == month
-        )
-        current_month_fee = max(
-            sum(int(a["commission_cents"]) for a in accruals if a["billing_month"] == month), 0
-        )
-        return {
-            "current_billing_month": month,
-            "next_settlement_date": first_day_of_next_month(month).isoformat(),
-            "commission_rate_bps": PLATFORM_COMMISSION_RATE_BPS,
-            "current_month_net_sales_cents": current_month_net,
-            "current_month_estimated_fee_cents": current_month_fee,
-            "invoices": [self._serialize_invoice(dict(i)) for i in invoices],
-            "recent_accruals": [
-                {
-                    **dict(a),
-                    "id": str(a["id"]),
-                    "invoice_id": str(a["invoice_id"]) if a["invoice_id"] else None,
-                    "created_at": a["created_at"].isoformat(),
-                }
-                for a in accruals
-            ],
-        }
+            current_month_net = sum(
+                int(a.gross_amount_cents) for a in accruals if str(a.billing_month) == month
+            )
+            current_month_fee = max(
+                sum(int(a.commission_cents) for a in accruals if str(a.billing_month) == month), 0
+            )
+            return {
+                "current_billing_month": month,
+                "next_settlement_date": first_day_of_next_month(month).isoformat(),
+                "commission_rate_bps": PLATFORM_COMMISSION_RATE_BPS,
+                "current_month_net_sales_cents": current_month_net,
+                "current_month_estimated_fee_cents": current_month_fee,
+                "invoices": [serialize_invoice_model(i) for i in invoices],
+                "recent_accruals": [
+                    {
+                        "id": str(a.id),
+                        "branch_name": str(a.branch_name),
+                        "order_number": str(a.order_number),
+                        "billing_month": str(a.billing_month),
+                        "entry_type": str(a.entry_type),
+                        "gross_amount_cents": int(a.gross_amount_cents),
+                        "commission_cents": int(a.commission_cents),
+                        "invoice_id": str(a.invoice_id) if a.invoice_id else None,
+                        "created_at": a.created_at.isoformat(),
+                    }
+                    for a in accruals
+                ],
+            }
 
     def mark_invoice_paid(self, invoice_id: UUID, idempotency_key: str) -> dict[str, Any]:
         with control_session() as conn:
-            conn.execute(
-                text(
-                    "UPDATE public.monthly_commission_invoices "
-                    "SET status = 'paid', paid_at = NOW(), payment_idempotency_key = :ikey "
-                    "WHERE id = :id"
-                ),
-                {"id": invoice_id, "ikey": idempotency_key},
+            orm_session(conn).execute(
+                update(MonthlyCommissionInvoiceModel)
+                .where(MonthlyCommissionInvoiceModel.id == invoice_id)
+                .values(
+                    status="paid",
+                    paid_at=func.now(),
+                    payment_idempotency_key=idempotency_key,
+                )
             )
         return self.get_invoice(invoice_id)
 
@@ -344,19 +372,19 @@ class SqlAlchemyBillingRepository:
         cutoff = as_of_date or datetime.now(UTC).date()
         with control_session() as conn:
             rows = (
-                conn.execute(
-                    text(
-                        "UPDATE public.monthly_commission_invoices "
-                        "SET status = 'overdue' "
-                        "WHERE status = 'issued' AND due_date < :cutoff "
-                        "RETURNING *"
-                    ),
-                    {"cutoff": cutoff},
+                orm_session(conn)
+                .scalars(
+                    update(MonthlyCommissionInvoiceModel)
+                    .where(
+                        MonthlyCommissionInvoiceModel.status == "issued",
+                        MonthlyCommissionInvoiceModel.due_date < cutoff,
+                    )
+                    .values(status="overdue")
+                    .returning(MonthlyCommissionInvoiceModel)
                 )
-                .mappings()
                 .all()
             )
-        return [self._serialize_invoice(dict(r)) for r in rows]
+            return [serialize_invoice_model(r) for r in rows]
 
     def render_printable_invoice_html(
         self, invoice: dict[str, Any], company_name: str, company_slug: str
@@ -676,84 +704,52 @@ class SqlAlchemyBillingRepository:
 
     def platform_revenue_summary(self) -> dict[str, Any]:
         with control_session() as conn:
-            sub_mrr = int(
-                conn.execute(
-                    text(
-                        "SELECT COALESCE(SUM(p.monthly_price_cents), 0) "
-                        "FROM public.company_subscriptions s "
-                        "JOIN public.plans p ON p.code = s.plan_code WHERE s.status = 'active'"
-                    )
-                ).scalar_one()
+            db = orm_session(conn)
+            plan_counts = count_subscriptions_by_plan(active_only=True, conn=conn)
+            plans_map = get_plans_map(conn=conn)
+            sub_mrr = sum(
+                int(cnt) * int(plans_map[code]["monthly_price_cents"])
+                for code, cnt in plan_counts.items()
+                if code in plans_map
             )
             comm_collected = int(
-                conn.execute(
-                    text(
-                        "SELECT COALESCE(SUM(commission_due_cents), 0) "
-                        "FROM public.monthly_commission_invoices WHERE status = 'paid'"
-                    )
-                ).scalar_one()
+                db.scalar(
+                    select(
+                        func.coalesce(
+                            func.sum(MonthlyCommissionInvoiceModel.commission_due_cents), 0
+                        )
+                    ).where(MonthlyCommissionInvoiceModel.status == "paid")
+                )
+                or 0
             )
             comm_outstanding = int(
-                conn.execute(
-                    text(
-                        "SELECT COALESCE(SUM(commission_due_cents), 0) "
-                        "FROM public.monthly_commission_invoices "
-                        "WHERE status IN ('issued', 'overdue')"
-                    )
-                ).scalar_one()
-            )
-            invoices = (
-                conn.execute(
-                    text(
-                        "SELECT i.*, c.name AS company_name, c.slug AS company_slug "
-                        "FROM public.monthly_commission_invoices i "
-                        "JOIN public.companies c ON c.id = i.company_id "
-                        "ORDER BY i.created_at DESC LIMIT 20"
-                    )
+                db.scalar(
+                    select(
+                        func.coalesce(
+                            func.sum(MonthlyCommissionInvoiceModel.commission_due_cents), 0
+                        )
+                    ).where(MonthlyCommissionInvoiceModel.status.in_(("issued", "overdue")))
                 )
-                .mappings()
-                .all()
+                or 0
             )
-        return {
-            "subscription_mrr_cents": sub_mrr,
-            "commission_collected_cents": comm_collected,
-            "commission_outstanding_cents": comm_outstanding,
-            "invoices": [
-                {
-                    **self._serialize_invoice(dict(i)),
-                    "company_name": str(i["company_name"]),
-                    "company_slug": str(i["company_slug"]),
-                }
-                for i in invoices
-            ],
-        }
+            invoices = db.scalars(
+                select(MonthlyCommissionInvoiceModel)
+                .order_by(MonthlyCommissionInvoiceModel.created_at.desc())
+                .limit(20)
+            ).all()
+            company_ids = [i.company_id for i in invoices]
+            company_map = get_companies_by_ids(company_ids, conn=conn) if company_ids else {}
 
-    def _serialize_invoice(self, row: dict[str, Any]) -> dict[str, Any]:
-        plan_fee = int(row.get("plan_fee_cents") or 0)
-        modules_fee = int(row.get("modules_fee_cents") or 0)
-        commission_due = int(row["commission_due_cents"])
-        raw_total = int(row.get("total_due_cents") or 0)
-        total_due = raw_total if raw_total > 0 else (plan_fee + modules_fee + commission_due)
-        return {
-            "id": str(row["id"]),
-            "invoice_number": str(row["invoice_number"]),
-            "company_id": str(row["company_id"]),
-            "billing_month": str(row["billing_month"]),
-            "invoice_type": str(row.get("invoice_type") or "commission"),
-            "due_date": row["due_date"].isoformat(),
-            "gross_sales_cents": int(row["gross_sales_cents"]),
-            "refunds_cents": int(row["refunds_cents"]),
-            "net_sales_cents": int(row["net_sales_cents"]),
-            "commission_rate_bps": int(row["commission_rate_bps"]),
-            "commission_due_cents": commission_due,
-            "plan_fee_cents": plan_fee,
-            "modules_fee_cents": modules_fee,
-            "total_due_cents": total_due,
-            "period_start": row["period_start"].isoformat() if row.get("period_start") else None,
-            "period_end": row["period_end"].isoformat() if row.get("period_end") else None,
-            "status": str(row["status"]),
-            "branch_breakdown": row["branch_breakdown_json"],
-            "module_breakdown": row.get("module_breakdown_json") or [],
-            "calculated_by_role": str(row.get("calculated_by_role") or "app_runtime"),
-            "paid_at": row["paid_at"].isoformat() if row.get("paid_at") else None,
-        }
+            return {
+                "subscription_mrr_cents": sub_mrr,
+                "commission_collected_cents": comm_collected,
+                "commission_outstanding_cents": comm_outstanding,
+                "invoices": [
+                    {
+                        **serialize_invoice_model(i),
+                        "company_name": str(company_map.get(i.company_id, {}).get("name", "")),
+                        "company_slug": str(company_map.get(i.company_id, {}).get("slug", "")),
+                    }
+                    for i in invoices
+                ],
+            }

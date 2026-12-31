@@ -90,3 +90,10 @@ def list_temp_maintenance_memberships(
     conn: Connection | None = None,
 ) -> list[dict[str, Any]]:
     return SqlAlchemyIdentityRepository().list_temp_maintenance_memberships(company_id, conn=conn)
+
+
+def list_platform_admins(
+    *,
+    conn: Connection | None = None,
+) -> list[dict[str, Any]]:
+    return SqlAlchemyIdentityRepository().list_platform_admins(conn=conn)
