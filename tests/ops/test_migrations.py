@@ -56,9 +56,9 @@ def test_platform_migrations_status_and_rbac(client: TestClient) -> None:
     body = resp.json()
 
     assert body["latest_control_version"] == "0007_phase4c_messaging_and_support_kanban"
-    assert body["latest_company_version"] == "0008_phase4c_tenant_messages"
+    assert body["latest_company_version"] == "0009_portal_custom_pages"
     assert body["total_control_migrations"] == 7
-    assert body["total_company_migrations"] == 8
+    assert body["total_company_migrations"] == 9
     assert body["tenant_migrations_managed_by"] == DB_OWNER_ROLE
 
     schemas_by_name = {s["target_schema"]: s for s in body["schemas"]}
@@ -77,9 +77,9 @@ def test_platform_migrations_status_and_rbac(client: TestClient) -> None:
     for schema_name, entry in schemas_by_name.items():
         if schema_name == "public":
             continue
-        assert entry["applied_count"] == 8
-        assert entry["expected_count"] == 8
-        assert entry["latest_version"] == "0008_phase4c_tenant_messages"
+        assert entry["applied_count"] == 9
+        assert entry["expected_count"] == 9
+        assert entry["latest_version"] == "0009_portal_custom_pages"
         assert entry["up_to_date"] is True
         assert entry["last_applied_at"] is not None
         assert entry["executed_by_role"] == DB_OWNER_ROLE
@@ -99,7 +99,7 @@ def test_platform_migrations_run_idempotent_and_migrates_suspended_companies(
     assert second_body["applied_count"] == 0
     assert second_body["skipped_count"] == 7
     assert second_body["latest_control_version"] == "0007_phase4c_messaging_and_support_kanban"
-    assert second_body["latest_company_version"] == "0008_phase4c_tenant_messages"
+    assert second_body["latest_company_version"] == "0009_portal_custom_pages"
     assert len(second_body["schemas"]) == 1
     assert second_body["schemas"][0]["target_schema"] == "public"
 
@@ -120,7 +120,7 @@ def test_platform_migrations_run_idempotent_and_migrates_suspended_companies(
                 text(
                     "DELETE FROM public.schema_migration_history "
                     "WHERE target_schema = :schema "
-                    "AND version = '0008_phase4c_tenant_messages'"
+                    "AND version = '0009_portal_custom_pages'"
                 ),
                 {"schema": volt.schema_name},
             )
@@ -132,7 +132,7 @@ def test_platform_migrations_run_idempotent_and_migrates_suspended_companies(
         )
         assert volt_before["status"] == "suspended"
         assert volt_before["up_to_date"] is False
-        assert volt_before["applied_count"] == 7
+        assert volt_before["applied_count"] == 8
 
         # Platform Admin run only checks public -> 0 applied on tenant schema
         plat_run = client.post("/api/platform/migrations/run", headers=platform_headers)
@@ -153,7 +153,7 @@ def test_platform_migrations_run_idempotent_and_migrates_suspended_companies(
         )
         assert volt_after["status"] == "suspended"
         assert volt_after["up_to_date"] is True
-        assert volt_after["applied_count"] == 8
+        assert volt_after["applied_count"] == 9
         assert volt_after["executed_by_role"] == DB_OWNER_ROLE
     finally:
         client.patch(
@@ -177,7 +177,7 @@ def test_migration_cli_prints_json_summary(
     payload = json.loads(captured.out)
     assert payload["applied_count"] == 0
     assert payload["latest_control_version"] == "0007_phase4c_messaging_and_support_kanban"
-    assert payload["latest_company_version"] == "0008_phase4c_tenant_messages"
+    assert payload["latest_company_version"] == "0009_portal_custom_pages"
     assert payload["tenant_migrations_managed_by"] == DB_OWNER_ROLE
     assert isinstance(payload["schemas"], list)
     assert any(s["target_schema"] == "public" for s in payload["schemas"])

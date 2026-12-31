@@ -53,6 +53,7 @@ class SqlAlchemyWorkspaceRepository:
                 "dashboard_panels": row["dashboard_panels_json"],
                 "show_storefront_sidebar": bool(row["show_storefront_sidebar"]),
                 "storefront_sidebar": row["storefront_sidebar_json"] or [],
+                "custom_pages": row["custom_pages_json"] or [],
                 "home_featured_limit": int(row["home_featured_limit"]),
                 "home_blog_limit": int(row["home_blog_limit"]),
                 "home_lookup_limit": int(row["home_lookup_limit"]),
@@ -99,12 +100,18 @@ class SqlAlchemyWorkspaceRepository:
                     {"slug": str(r["slug"]), "published_at": r["published_at"].isoformat()}
                     for r in blog_rows
                 ]
+        custom_page_slugs = [
+            {"slug": str(p["slug"]), "updated_at": ui["updated_at"]}
+            for p in (ui.get("custom_pages") or [])
+            if isinstance(p, dict) and p.get("published", True) is True and p.get("slug")
+        ]
         return {
             "company_slug": ctx.slug,
             "brand_name": ui["brand_name"],
             "updated_at": ui["updated_at"],
             "product_skus": product_skus,
             "blog_slugs": blog_slugs,
+            "custom_page_slugs": custom_page_slugs,
         }
 
     def update_config(
@@ -151,6 +158,9 @@ class SqlAlchemyWorkspaceRepository:
         if "storefront_sidebar" in payload:
             set_clauses.append("storefront_sidebar_json = CAST(:sf_sb AS jsonb)")
             params["sf_sb"] = json.dumps(payload.get("storefront_sidebar", []))
+        if "custom_pages" in payload:
+            set_clauses.append("custom_pages_json = CAST(:custom_pages AS jsonb)")
+            params["custom_pages"] = json.dumps(payload.get("custom_pages", []))
         if "home_featured_limit" in payload:
             set_clauses.append("home_featured_limit = :hfl")
             params["hfl"] = int(payload["home_featured_limit"])

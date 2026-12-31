@@ -135,6 +135,7 @@ def _core_ddl(safe: str) -> str:
             home_blog_limit INTEGER NOT NULL DEFAULT 3,
             home_lookup_limit INTEGER NOT NULL DEFAULT 3,
             translations_json JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+            custom_pages_json JSONB NOT NULL DEFAULT '[]'::jsonb,
             version_lock INTEGER NOT NULL DEFAULT 1,
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
@@ -155,6 +156,8 @@ def _core_ddl(safe: str) -> str:
             ADD COLUMN IF NOT EXISTS home_lookup_limit INTEGER NOT NULL DEFAULT 3;
         ALTER TABLE {safe}.workspace_ui_configs
             ADD COLUMN IF NOT EXISTS translations_json JSONB NOT NULL DEFAULT '{{}}'::jsonb;
+        ALTER TABLE {safe}.workspace_ui_configs
+            ADD COLUMN IF NOT EXISTS custom_pages_json JSONB NOT NULL DEFAULT '[]'::jsonb;
 
         CREATE TABLE IF NOT EXISTS {safe}.payment_ledger (
             id UUID PRIMARY KEY,
