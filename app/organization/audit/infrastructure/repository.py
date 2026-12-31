@@ -403,11 +403,15 @@ class SqlAlchemyOutboxRepository:
         attempted_ids: list[UUID] = []
 
         target_uuid: UUID | None = None
-        if target_event_id:
+        if target_event_id is not None and str(target_event_id).strip() != "":
             try:
                 target_uuid = UUID(str(target_event_id))
             except ValueError:
-                target_uuid = None
+                return {
+                    "relayed_count": 0,
+                    "failed_count": 0,
+                    "dead_lettered_count": 0,
+                }
 
         iterations = 1 if target_uuid is not None else max(0, int(max_batch))
         for _ in range(iterations):

@@ -93,6 +93,7 @@ class SqlAlchemyCompanyRepository:
         self,
         company_ids: Sequence[UUID],
         *,
+        active_only: bool = False,
         conn: Connection | None = None,
     ) -> dict[UUID, dict[str, Any]]:
         unique_ids = list(dict.fromkeys(company_ids))
@@ -100,11 +101,12 @@ class SqlAlchemyCompanyRepository:
             return {}
 
         def _query(active_conn: Connection) -> dict[UUID, dict[str, Any]]:
+            status_clause = " AND status = 'active'" if active_only else ""
             rows = (
                 active_conn.execute(
                     text(
                         "SELECT id, slug, name, industry, schema_name, owner_email, status "
-                        "FROM public.companies WHERE id = ANY(:ids)"
+                        f"FROM public.companies WHERE id = ANY(:ids){status_clause}"
                     ),
                     {"ids": unique_ids},
                 )

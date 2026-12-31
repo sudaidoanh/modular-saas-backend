@@ -7,9 +7,10 @@ from uuid import UUID, uuid4
 
 import pytest
 from scripts.check_architecture import Violation, classify_file, scan_file
-from sqlalchemy import delete, select
+from sqlalchemy import delete, insert, select, text
 
 from app.organization.audit import public as audit_public
+from app.organization.audit.infrastructure.models import OutboxEventModel
 from app.organization.branches import public as branches_public
 from app.organization.branches.infrastructure.models import BranchModel
 from app.organization.identity import public as identity_public
@@ -272,7 +273,7 @@ def test_core_public_gateways_batch_lookups_and_atomic_rollback(
                 )
                 conn.execute(delete(UserModel).where(UserModel.id == temp_uid))
 
-    # 3. Audit & Outbox public gateway: rollback reverts writes & suppresses dispatch
+    # 3. Audit & Outbox public gateway: rollback suppresses dispatch; commit dispatches once
     dispatched: list[tuple[str, str | None]] = []
 
     def _capture_dispatch(slug: str, event_id: str | None = None) -> str | None:
@@ -312,24 +313,137 @@ def test_core_public_gateways_batch_lookups_and_atomic_rollback(
 
     assert audit_public.count_audit_logs(ctx) >= 0
 
-    # Verify process_single_outbox_event / process_pending_outbox via public gateway (with cleanup)
-    probe_id = f"wave1-outbox-{uuid4().hex[:8]}"
-    ev = audit_public.enqueue_outbox_event(
-        ctx,
-        aggregate_type="test_probe",
-        aggregate_id=probe_id,
-        event_type="wave1.noop_event",
-        payload={"probe": probe_id},
-    )
-    ev_uuid = UUID(str(ev["id"]))
-    try:
-        assert audit_public.process_single_outbox_event(ctx, ev_uuid) is True
-        assert audit_public.process_pending_outbox(ctx, limit=5) >= 0
-    finally:
-        from app.organization.audit.infrastructure.models import OutboxEventModel
+    class _StubMail:
+        def __init__(self) -> None:
+            self.sent: list[dict[str, str]] = []
 
+        def send_email(
+            self,
+            to_email: str,
+            subject: str,
+            body_text: str,
+            html_body: str | None = None,
+        ) -> dict[str, object]:
+            self.sent.append({"to": to_email, "subject": subject, "body": body_text})
+            return {"delivered": True}
+
+    stub_mail = _StubMail()
+    probe_id = f"wave1-outbox-{uuid4().hex[:8]}"
+    with company_session(ctx) as conn:
+        ev = audit_public.enqueue_outbox_event(
+            ctx,
+            aggregate_type="test_probe",
+            aggregate_id=probe_id,
+            event_type="wave1.noop_event",
+            payload={"probe": probe_id},
+            conn=conn,
+        )
+    ev_uuid = UUID(str(ev["id"]))
+    assert dispatched == [(ctx.slug, str(ev_uuid))], (
+        "Committed company_session must invoke post-commit outbox dispatch exactly once"
+    )
+    try:
+        # Malformed target_event_id must return zero counts and NOT drain pending events
+        bad_res = audit_public.relay_outbox_events(
+            ctx,
+            max_batch=10,
+            target_event_id="not-a-valid-uuid",
+            mail=stub_mail,
+        )
+        assert bad_res == {"relayed_count": 0, "failed_count": 0, "dead_lettered_count": 0}
+        assert stub_mail.sent == []
+
+        # Single-event relay processes our probe event cleanly without touching unrelated rows
+        assert audit_public.process_single_outbox_event(ctx, ev_uuid, mail=stub_mail) is True
+        assert audit_public.process_pending_outbox(ctx, limit=0, mail=stub_mail) == 0
+    finally:
         with company_session(ctx) as conn:
             conn.execute(delete(OutboxEventModel).where(OutboxEventModel.id == ev_uuid))
+
+
+def test_identity_excludes_non_active_companies_and_protects_permanent_members() -> None:
+    ctx = companies_public.get_company_by_slug("kuro-group")
+    assert ctx is not None
+
+    # 1. Suspended company must be excluded from AuthPrincipal.memberships
+    temp_company_id = uuid4()
+    temp_slug = f"suspended-{uuid4().hex[:8]}"
+    temp_schema = f"company_{temp_slug.replace('-', '_')}"
+    temp_user_id = uuid4()
+    temp_email = f"suspended-user-{uuid4().hex[:8]}@example.test"
+    try:
+        with control_session() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO public.companies "
+                    "(id, slug, name, industry, schema_name, owner_email, status) "
+                    "VALUES (:id, :slug, :name, 'tech', :sname, :email, 'suspended')"
+                ),
+                {
+                    "id": temp_company_id,
+                    "slug": temp_slug,
+                    "name": "Suspended Test Co",
+                    "sname": temp_schema,
+                    "email": temp_email,
+                },
+            )
+            conn.execute(
+                insert(UserModel).values(
+                    id=temp_user_id,
+                    email=temp_email,
+                    full_name="Suspended User",
+                    password_hash=hash_password("TempPass123!"),
+                    is_platform_admin=False,
+                )
+            )
+            conn.execute(
+                insert(CompanyMembershipModel).values(
+                    id=uuid4(),
+                    user_id=temp_user_id,
+                    company_id=temp_company_id,
+                    role="company_owner",
+                    branch_id=None,
+                    is_temp_maintenance=False,
+                )
+            )
+
+        principal = identity_public.load_principal_by_user_id(temp_user_id)
+        assert principal is not None
+        assert temp_slug not in principal.memberships
+        assert principal.memberships == {}
+    finally:
+        with control_session() as conn:
+            conn.execute(
+                delete(CompanyMembershipModel).where(CompanyMembershipModel.user_id == temp_user_id)
+            )
+            conn.execute(delete(UserModel).where(UserModel.id == temp_user_id))
+            conn.execute(
+                text("DELETE FROM public.companies WHERE id = :id"),
+                {"id": temp_company_id},
+            )
+
+    # 2. upsert_temp_maintenance_membership must reject permanent members without mutating them
+    owner = identity_public.get_user_by_email("owner@kuro.dev")
+    assert owner is not None
+    owner_uid = UUID(owner["id"])
+    before_principal = identity_public.load_principal_by_user_id(owner_uid)
+    assert before_principal is not None
+    assert before_principal.memberships["kuro-group"].role.value == "company_owner"
+
+    with pytest.raises(ConflictError, match="permanent team member"):
+        identity_public.upsert_temp_maintenance_membership(
+            company_id=ctx.company_id,
+            email="owner@kuro.dev",
+            full_name="Hijack Attempt",
+            password_hash=hash_password("HijackPass123!"),
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+            notes="should fail",
+        )
+
+    after_principal = identity_public.load_principal_by_user_id(owner_uid)
+    assert after_principal is not None
+    assert after_principal.memberships["kuro-group"].role.value == "company_owner"
+    assert after_principal.memberships["kuro-group"].is_temp_maintenance is False
 
 
 def test_wave1_architecture_rules_classify_and_negative_ast(tmp_path: Path) -> None:

@@ -125,7 +125,7 @@ class SqlAlchemyIdentityRepository:
             return {}, False
 
         company_ids = [r.company_id for r in rows]
-        company_map = get_companies_by_ids(company_ids, conn=conn)
+        company_map = get_companies_by_ids(company_ids, active_only=True, conn=conn)
         db_now: datetime = conn.execute(select(func.now())).scalar_one()
 
         memberships: dict[str, MembershipClaim] = {}
@@ -133,7 +133,7 @@ class SqlAlchemyIdentityRepository:
 
         for r in rows:
             company = company_map.get(r.company_id)
-            if company is None:
+            if company is None or str(company.get("status", "")) != "active":
                 continue
             is_inactive = r.revoked_at is not None or (
                 r.expires_at is not None and r.expires_at <= db_now
@@ -769,7 +769,7 @@ class SqlAlchemyIdentityRepository:
                     .returning(UserModel)
                 ).one()
 
-            membership = db.scalars(
+            membership = db.scalar(
                 pg_insert(CompanyMembershipModel)
                 .values(
                     id=uuid4(),
@@ -795,9 +795,17 @@ class SqlAlchemyIdentityRepository:
                         "revoked_at": None,
                         "notes": clean_notes,
                     },
+                    where=or_(
+                        CompanyMembershipModel.is_temp_maintenance.is_(True),
+                        CompanyMembershipModel.role == Role.MAINTENANCE_TECH.value,
+                    ),
                 )
                 .returning(CompanyMembershipModel)
-            ).one()
+            )
+            if membership is None:
+                raise ConflictError(
+                    "Email already belongs to a permanent team member in this company"
+                )
             db_now: datetime = active_conn.execute(select(func.now())).scalar_one()
             return _serialize_temp_membership(membership, user, db_now)
 

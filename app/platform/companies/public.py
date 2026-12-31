@@ -21,9 +21,14 @@ def get_company_by_slug(slug: str) -> CompanyContext | None:
 def get_companies_by_ids(
     company_ids: Sequence[UUID],
     *,
+    active_only: bool = False,
     conn: Connection | None = None,
 ) -> dict[UUID, dict[str, Any]]:
-    return SqlAlchemyCompanyRepository().get_companies_by_ids(company_ids, conn=conn)
+    return SqlAlchemyCompanyRepository().get_companies_by_ids(
+        company_ids,
+        active_only=active_only,
+        conn=conn,
+    )
 
 
 def list_active_companies() -> list[dict[str, Any]]:
