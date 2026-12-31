@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.10.0](https://github.com/sudaidoanh/modular-saas-backend/compare/v0.9.0...v0.10.0) (2026-12-31)
+
+
+### Features
+
+* **db:** integrate Alembic multi-tenant migrations for control plane, company schemas & modules ([#22](https://github.com/sudaidoanh/modular-saas-backend/issues/22)) ([d6d05d9](https://github.com/sudaidoanh/modular-saas-backend/commit/d6d05d970d670233a0a29453c7d7156989c856a8))
+* **kanban:** add tenant-isolated Notion Kanban board module with FORCE RLS, atomic audit & WS events ([#21](https://github.com/sudaidoanh/modular-saas-backend/issues/21)) ([7cc4e18](https://github.com/sudaidoanh/modular-saas-backend/commit/7cc4e1812669d1ae3d14c460e96a63aa9bf54333))
+* **observability:** add end-to-end request_id trace logging, Alembic 0002 indexes & trace timeline API ([#28](https://github.com/sudaidoanh/modular-saas-backend/issues/28)) ([cdecc56](https://github.com/sudaidoanh/modular-saas-backend/commit/cdecc565b155913638a47aa0d9929b36555cc8e6))
+* **portal:** add tenant-isolated Custom Pages CMS storage, public SSR API & sitemap indexing ([#19](https://github.com/sudaidoanh/modular-saas-backend/issues/19)) ([7445dae](https://github.com/sudaidoanh/modular-saas-backend/commit/7445dae166fef40a105ef01a8a673a082403b565))
+
 ## [0.9.0](https://github.com/sudaidoanh/modular-saas-backend/compare/v0.8.0...v0.9.0) (2026-12-30)
 
 
