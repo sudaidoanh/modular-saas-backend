@@ -20,6 +20,7 @@ class PaymentWebhookEventModel(ControlBase):
     reference_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
     event_type: Mapped[str] = mapped_column(String(48), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
+    request_id: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
     received_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -40,6 +41,7 @@ class PaymentLedgerModel(TenantBase):
     currency: Mapped[str] = mapped_column(String(8), nullable=False, default="USD")
     idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
+    request_id: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

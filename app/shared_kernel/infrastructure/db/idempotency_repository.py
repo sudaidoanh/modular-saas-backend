@@ -15,6 +15,7 @@ from app.shared_kernel.infrastructure.db.models import (
 )
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.session import company_session, control_session
+from app.shared_kernel.infrastructure.observability.request_context import get_request_id
 
 
 def _decode_json_body(raw: Any) -> Any:
@@ -59,6 +60,7 @@ class SqlAlchemyIdempotencyRepository:
                         path=path,
                         request_hash=request_hash,
                         status="processing",
+                        request_id=get_request_id(),
                     )
                     .on_conflict_do_nothing(
                         index_elements=[
@@ -95,6 +97,7 @@ class SqlAlchemyIdempotencyRepository:
                         path=path,
                         request_hash=request_hash,
                         status="processing",
+                        request_id=get_request_id(),
                     )
                     .on_conflict_do_nothing(
                         index_elements=[PlatformIdempotencyKeyModel.idempotency_key]

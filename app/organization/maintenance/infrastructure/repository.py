@@ -619,7 +619,11 @@ class SqlAlchemyMaintenanceRepository:
         }
 
     def read_module_trace_logs(
-        self, ctx: CompanyContext, module_code: str, limit: int = 50
+        self,
+        ctx: CompanyContext,
+        module_code: str,
+        limit: int = 50,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         norm_module = _validate_module_code(module_code)
         safe_limit = max(1, min(int(limit), 100))
@@ -632,12 +636,14 @@ class SqlAlchemyMaintenanceRepository:
                 ctx,
                 limit=safe_limit,
                 action_prefixes=audit_prefixes or None,
+                request_id=request_id,
                 conn=conn,
             )
             outbox_rows = list_recent_outbox_events(
                 ctx,
                 limit=safe_limit,
                 aggregate_types=outbox_aggregates or None,
+                request_id=request_id,
                 conn=conn,
             )
 
@@ -651,6 +657,7 @@ class SqlAlchemyMaintenanceRepository:
                     "action": row["action"],
                     "resource_type": row["resource_type"],
                     "resource_id": row["resource_id"],
+                    "request_id": row.get("request_id"),
                     "metadata_json": row.get("metadata", {}),
                     "created_at": row["created_at"],
                 }
@@ -669,6 +676,7 @@ class SqlAlchemyMaintenanceRepository:
                     "attempts": row["attempts"],
                     "max_attempts": row["max_attempts"],
                     "last_error": row["last_error"],
+                    "request_id": row.get("request_id"),
                     "available_at": row["available_at"],
                     "processed_at": row["processed_at"],
                     "created_at": row["created_at"],

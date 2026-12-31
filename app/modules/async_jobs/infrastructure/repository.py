@@ -15,6 +15,7 @@ from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
 from app.shared_kernel.infrastructure.db.session import company_session
+from app.shared_kernel.infrastructure.observability.request_context import get_request_id
 
 
 class SqlAlchemyAsyncJobsRepository:
@@ -33,6 +34,7 @@ class SqlAlchemyAsyncJobsRepository:
             "summary_json": dict(model.summary_json) if model.summary_json else {},
             "error_message": str(model.error_message),
             "created_by": str(model.created_by),
+            "request_id": model.request_id,
             "created_at": model.created_at.isoformat(),
             "updated_at": model.updated_at.isoformat(),
         }
@@ -47,7 +49,9 @@ class SqlAlchemyAsyncJobsRepository:
         storage_key: str,
         message_id: str,
         actor_email: str,
+        request_id: str | None = None,
     ) -> None:
+        effective_req_id = request_id if request_id is not None else get_request_id()
         with company_session(ctx) as conn:
             db = orm_session(conn)
             db.add(
@@ -62,6 +66,7 @@ class SqlAlchemyAsyncJobsRepository:
                     queue_lane=QueueLane.FAST.value,
                     message_id=message_id,
                     created_by=actor_email,
+                    request_id=effective_req_id,
                 )
             )
             db.flush()
@@ -74,7 +79,9 @@ class SqlAlchemyAsyncJobsRepository:
         cloud_provider: str,
         message_id: str,
         actor_email: str,
+        request_id: str | None = None,
     ) -> None:
+        effective_req_id = request_id if request_id is not None else get_request_id()
         with company_session(ctx) as conn:
             db = orm_session(conn)
             db.add(
@@ -87,6 +94,7 @@ class SqlAlchemyAsyncJobsRepository:
                     queue_lane=QueueLane.BATCH.value,
                     message_id=message_id,
                     created_by=actor_email,
+                    request_id=effective_req_id,
                 )
             )
             db.flush()
@@ -178,6 +186,7 @@ class SqlAlchemyAsyncJobsRepository:
         *,
         status: str | None = None,
         job_type: str | None = None,
+        request_id: str | None = None,
         page: int = 1,
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
@@ -188,6 +197,9 @@ class SqlAlchemyAsyncJobsRepository:
         clean_type = job_type.strip() if job_type else ""
         if clean_type:
             conditions.append(AsyncJobModel.job_type == clean_type)
+        clean_req = request_id.strip() if request_id else ""
+        if clean_req:
+            conditions.append(AsyncJobModel.request_id.startswith(clean_req, autoescape=True))
 
         offset = (page - 1) * page_size
         with company_session(ctx) as conn:
@@ -212,6 +224,34 @@ class SqlAlchemyAsyncJobsRepository:
             if model is None or model.status != JobStatus.COMPLETED.value or not model.storage_key:
                 raise NotFoundError("Completed export artifact not found")
             return str(model.storage_key)
+
+    def list_jobs_by_request_id(
+        self,
+        ctx: CompanyContext,
+        request_id: str,
+        *,
+        limit: int = 200,
+        conn: Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        clean_req = request_id.strip()
+        if not clean_req:
+            return []
+        safe_limit = max(1, min(int(limit), 500))
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
+            if not table_exists(active_conn, ctx.schema_name, "async_jobs"):
+                return []
+            models = (
+                orm_session(active_conn)
+                .scalars(
+                    select(AsyncJobModel)
+                    .where(AsyncJobModel.request_id == clean_req)
+                    .order_by(AsyncJobModel.created_at.asc(), AsyncJobModel.id.asc())
+                    .limit(safe_limit)
+                )
+                .all()
+            )
+            return [self._serialize_job(m) for m in models]
 
     def count_jobs(
         self,

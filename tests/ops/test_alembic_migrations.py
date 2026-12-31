@@ -58,10 +58,10 @@ def _run_alembic_cli(*args: str) -> subprocess.CompletedProcess[str]:
 def test_alembic_heads_resolve_cleanly_with_no_branch_conflicts() -> None:
     heads = list_alembic_heads()
     expected = {
-        "control": "ctrl_0001",
-        "company": "comp_0001",
+        "control": "ctrl_0002",
+        "company": "comp_0002",
         "module_accounting": "mod_accounting_0001",
-        "module_async_jobs": "mod_async_jobs_0001",
+        "module_async_jobs": "mod_async_jobs_0002",
         "module_blog": "mod_blog_0001",
         "module_commerce": "mod_commerce_0001",
         "module_hrm": "mod_hrm_0001",
@@ -82,15 +82,15 @@ def test_control_plane_alembic_version_and_migration_status(client: TestClient) 
     ctrl = run_control_migrations()
     assert ctrl["migration_engine"] == "alembic"
     assert ctrl["schemas"][0]["target_schema"] == "public"
-    assert "ctrl_0001" in ctrl["schemas"][0]["alembic_revisions"]
+    assert "ctrl_0002" in ctrl["schemas"][0]["alembic_revisions"]
 
     status = get_migration_status()
     assert status["migration_engine"] == "alembic"
     schemas_by_name = {s["target_schema"]: s for s in status["schemas"]}
 
-    assert "ctrl_0001" in schemas_by_name["public"]["alembic_revisions"]
-    assert "comp_0001" in schemas_by_name["company_kuro_group"]["alembic_revisions"]
-    assert "comp_0001" in schemas_by_name["company_volt_labs"]["alembic_revisions"]
+    assert "ctrl_0002" in schemas_by_name["public"]["alembic_revisions"]
+    assert "comp_0002" in schemas_by_name["company_kuro_group"]["alembic_revisions"]
+    assert "comp_0002" in schemas_by_name["company_volt_labs"]["alembic_revisions"]
     assert len(schemas_by_name["company_kuro_group"]["alembic_revisions"]) >= 8
     assert len(schemas_by_name["company_volt_labs"]["alembic_revisions"]) >= 2
 
@@ -104,7 +104,10 @@ def test_company_alembic_versions_and_app_runtime_privilege_isolation(
     with owner_transaction() as conn:
         kuro_revs = set(get_alembic_revisions(conn, "company_kuro_group"))
 
-    expected_kuro_revs = {"comp_0001"} | {f"mod_{mk.value}_0001" for mk in MODULE_PROVISION_ORDER}
+    expected_kuro_revs = {"comp_0002"} | {
+        "mod_async_jobs_0002" if mk == ModuleKey.ASYNC_JOBS else f"mod_{mk.value}_0001"
+        for mk in MODULE_PROVISION_ORDER
+    }
     assert expected_kuro_revs.issubset(kuro_revs)
 
     kuro_ctx = SqlAlchemyCompanyRepository().get_active_company_by_slug("kuro-group")
@@ -155,7 +158,7 @@ def test_disposable_tenant_schema_cli_and_programmatic_upgrade_downgrade_cycle(
 
         with owner_transaction() as conn:
             revs = get_alembic_revisions(conn, disposable_schema)
-            assert revs == ["comp_0001"]
+            assert revs == ["comp_0002"]
 
             rls_rows = (
                 conn.execute(
@@ -188,7 +191,7 @@ def test_disposable_tenant_schema_cli_and_programmatic_upgrade_downgrade_cycle(
             )
             assert app_priv is False
 
-        # 2. CLI current reports comp_0001
+        # 2. CLI current reports comp_0002
         cur_proc = _run_alembic_cli(
             "-x",
             "scope=company",
@@ -197,13 +200,13 @@ def test_disposable_tenant_schema_cli_and_programmatic_upgrade_downgrade_cycle(
             "current",
         )
         assert cur_proc.returncode == 0, f"stdout={cur_proc.stdout}\nstderr={cur_proc.stderr}"
-        assert "comp_0001" in cur_proc.stdout
+        assert "comp_0002" in cur_proc.stdout
 
         # 3. Programmatic upgrade module_blog@head
         with owner_transaction() as conn:
             upgrade_company_module(conn, disposable_schema, ModuleKey.BLOG)
             revs_with_blog = set(get_alembic_revisions(conn, disposable_schema))
-            assert revs_with_blog == {"comp_0001", "mod_blog_0001"}
+            assert revs_with_blog == {"comp_0002", "mod_blog_0001"}
 
             blog_rls = conn.execute(
                 text(
@@ -224,7 +227,7 @@ def test_disposable_tenant_schema_cli_and_programmatic_upgrade_downgrade_cycle(
                 "module_blog@base",
                 schema_name=disposable_schema,
             )
-            assert get_alembic_revisions(conn, disposable_schema) == ["comp_0001"]
+            assert get_alembic_revisions(conn, disposable_schema) == ["comp_0002"]
             blog_exists = conn.execute(
                 text("SELECT to_regclass(:tbl)"),
                 {"tbl": f"{disposable_schema}.blog_posts"},
@@ -248,7 +251,7 @@ def test_disposable_tenant_schema_cli_and_programmatic_upgrade_downgrade_cycle(
         assert reup_blog.returncode == 0, f"stdout={reup_blog.stdout}\nstderr={reup_blog.stderr}"
         with owner_transaction() as conn:
             assert set(get_alembic_revisions(conn, disposable_schema)) == {
-                "comp_0001",
+                "comp_0002",
                 "mod_blog_0001",
             }
             blog_exists_again = conn.execute(
@@ -318,7 +321,7 @@ def test_migration_cli_supports_operator_flags(
     ctrl_out = json.loads(capsys.readouterr().out)
     assert ctrl_out["migration_engine"] == "alembic"
     assert ctrl_out["schemas"][0]["target_schema"] == "public"
-    assert "ctrl_0001" in ctrl_out["schemas"][0]["alembic_revisions"]
+    assert "ctrl_0002" in ctrl_out["schemas"][0]["alembic_revisions"]
 
     # Reject --schema / --module with non-company scopes
     with pytest.raises(SystemExit, match="--schema is only valid with --scope company"):
@@ -338,7 +341,7 @@ def test_migration_cli_supports_operator_flags(
         migration_cli_main(["--scope", "company", "--schema", f"  {cli_schema}  "])
         core_out = json.loads(capsys.readouterr().out)
         assert core_out["target_schema"] == cli_schema
-        assert "comp_0001" in core_out["alembic_revisions"]
+        assert "comp_0002" in core_out["alembic_revisions"]
 
         migration_cli_main(
             ["--scope", "company", "--schema", f" {cli_schema} ", "--module", "blog"]
@@ -346,7 +349,7 @@ def test_migration_cli_supports_operator_flags(
         mod_out = json.loads(capsys.readouterr().out)
         assert mod_out["target_schema"] == cli_schema
         assert mod_out["module"] == "blog"
-        assert set(mod_out["alembic_revisions"]) == {"comp_0001", "mod_blog_0001"}
+        assert set(mod_out["alembic_revisions"]) == {"comp_0002", "mod_blog_0001"}
     finally:
         with owner_transaction() as conn:
             conn.execute(text(f"DROP SCHEMA IF EXISTS {cli_schema} CASCADE"))
@@ -432,14 +435,14 @@ def test_company_repo_provision_subscribe_purge_and_resubscribe_tracks_alembic_r
     try:
         with owner_transaction() as conn:
             assert set(get_alembic_revisions(conn, ctx.schema_name)) == {
-                "comp_0001",
+                "comp_0002",
                 "mod_blog_0001",
             }
 
         repo.subscribe_module(ctx, ModuleKey.HRM.value)
         with owner_transaction() as conn:
             assert set(get_alembic_revisions(conn, ctx.schema_name)) == {
-                "comp_0001",
+                "comp_0002",
                 "mod_blog_0001",
                 "mod_hrm_0001",
             }

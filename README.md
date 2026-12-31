@@ -67,6 +67,15 @@ Domain mutations record tenant-scoped `audit_logs` and enqueue durable `outbox_e
 python -m app.organization.audit.application.outbox_worker_cli
 ```
 
+### Gateway-Owned `request_id` Distributed Tracing
+Request correlation IDs are strictly **Gateway/Edge-owned** (fail-closed) rather than accepted from untrusted browser clients:
+- The backend accepts upstream correlation headers **only** when `TRUST_GATEWAY_REQUEST_ID=true` and the ingress peer IP matches `TRUSTED_GATEWAY_IPS` (exact IPs, CIDRs, or `*`), checking `GATEWAY_REQUEST_ID_HEADERS` in priority order: `X-Request-ID`, `X-Correlation-ID`, `CF-Ray`, `X-Amzn-Trace-Id`.
+- Requests from untrusted peers (or without a valid gateway header) receive a backend-generated UUID4 (`request_id_source="generated"`). The authoritative `X-Request-ID` is echoed on all HTTP responses (including 4xx/5xx error JSON bodies) and exposed via `Access-Control-Expose-Headers: X-Request-ID` for frontend diagnostics and `GET /api/admin/audit/trace/{request_id}`.
+- **Edge Gateway examples:**
+  - **NGINX:** `proxy_set_header X-Request-ID $request_id;` (strip untrusted browser headers before setting).
+  - **Cloudflare:** Automatically injects `CF-Ray` (or configure Transform Rule to set `X-Request-ID`).
+  - **Envoy / Kong / AWS ALB:** Propagate `X-Request-ID`, `X-Correlation-ID`, or `X-Amzn-Trace-Id` from trusted VPC/cluster CIDRs configured in `TRUSTED_GATEWAY_IPS`.
+
 ### Kubernetes Deployment (`deploy/k8s/`)
 Production Kustomize manifests live in `deploy/k8s/` (non-root UID `10001`, dropped Linux capabilities, explicit CPU/memory limits, `/api/health/live` & `/api/health/ready` probes, `ALLOW_SANDBOX_OTP_HINT: "false"`, and `0 0 1 * *` monthly billing CronJob):
 

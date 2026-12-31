@@ -370,9 +370,12 @@ class MaintenanceApplicationService:
         module_code: str,
         *,
         limit: int = 50,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         grant = self._require_trace_grant(ctx, principal, module_code)
-        payload = self._repo.read_module_trace_logs(ctx, module_code, limit=limit)
+        payload = self._repo.read_module_trace_logs(
+            ctx, module_code, limit=limit, request_id=request_id
+        )
         record_audit_event(
             ctx,
             actor_email=principal.email,

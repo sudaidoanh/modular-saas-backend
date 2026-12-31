@@ -20,6 +20,11 @@ class Settings(BaseSettings):
     )
 
     environment: str = "development"
+    log_level: str = "INFO"
+    log_format: str = "json"
+    trust_gateway_request_id: bool = True
+    trusted_gateway_ips: str = "127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,testclient"
+    gateway_request_id_headers: str = "X-Request-ID,X-Correlation-ID,CF-Ray,X-Amzn-Trace-Id"
     max_request_body_bytes: int = 2_097_152
     rate_limit_enabled: bool = True
     login_rate_limit_max: int = 10

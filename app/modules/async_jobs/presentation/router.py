@@ -73,6 +73,7 @@ def list_jobs(
     response: Response,
     status: str | None = None,
     job_type: str | None = None,
+    request_id: str | None = Query(default=None),
     page: int = Query(default=1, ge=1, le=MAX_PAGE),
     page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.DASHBOARD_VIEW)),
@@ -84,6 +85,7 @@ def list_jobs(
         ctx,
         status=status,
         job_type=job_type,
+        request_id=request_id,
         page=page,
         page_size=page_size,
     )

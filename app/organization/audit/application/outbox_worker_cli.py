@@ -7,6 +7,7 @@ from app.organization.audit.infrastructure.repository import SqlAlchemyOutboxRep
 from app.platform.companies.public import get_company_by_slug, list_active_companies
 from app.shared_kernel.domain.ports import MailPort
 from app.shared_kernel.infrastructure.mail.smtp_mail import SmtpMailAdapter
+from app.shared_kernel.infrastructure.observability.request_context import bind_request_context
 
 
 def run_outbox_relay_cycle(
@@ -28,12 +29,13 @@ def run_outbox_relay_cycle(
             ctx = get_company_by_slug(slug)
             if ctx is None:
                 continue
-            res = outbox_repo.relay_pending_events(
-                ctx,
-                adapter,
-                max_batch=max_batch,
-                retry_backoff_seconds=retry_backoff_seconds,
-            )
+            with bind_request_context(company_slug=slug):
+                res = outbox_repo.relay_pending_events(
+                    ctx,
+                    adapter,
+                    max_batch=max_batch,
+                    retry_backoff_seconds=retry_backoff_seconds,
+                )
             companies_summary[slug] = res
             totals["relayed_count"] += res["relayed_count"]
             totals["failed_count"] += res["failed_count"]

@@ -10,6 +10,7 @@ from app.shared_kernel.domain.constants import PaymentEventType, PaymentFlowType
 from app.shared_kernel.domain.exceptions import InvalidWebhookSignatureError, ValidationError
 from app.shared_kernel.domain.ports import MailPort, PaymentGatewayPort
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.observability.request_context import get_request_id
 from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
 
 logger = logging.getLogger(__name__)
@@ -86,12 +87,16 @@ class UnifiedPaymentWebhookUseCase:
             event_type=event_type,
         )
         if not recorded:
-            return {
+            dup_result: dict[str, Any] = {
                 "status": "duplicate_ignored",
                 "flow_type": flow_type,
                 "idempotency_key": idempotency_key,
                 "reference_id": str(reference_id),
             }
+            req_id = get_request_id()
+            if req_id is not None:
+                dup_result["request_id"] = req_id
+            return dup_result
 
         try:
             if flow_type == PaymentFlowType.ORDER.value:
@@ -118,6 +123,9 @@ class UnifiedPaymentWebhookUseCase:
             raise
 
         self._repo.mark_idempotency_processed(idempotency_key)
+        req_id = get_request_id()
+        if req_id is not None:
+            result.setdefault("request_id", req_id)
         return result
 
     def _safe_send_email(self, to_email: str, subject: str, body_text: str) -> dict[str, Any]:

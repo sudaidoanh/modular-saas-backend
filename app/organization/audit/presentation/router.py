@@ -27,6 +27,7 @@ def list_audit_logs(
     q: str | None = None,
     action: str | None = None,
     branch_id: str | None = None,
+    request_id: str | None = Query(default=None),
     page: int = Query(default=1, ge=1, le=MAX_PAGE),
     page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
     ctx: CompanyContext = Depends(get_company_context),
@@ -39,6 +40,7 @@ def list_audit_logs(
             branch_id=effective_branch,
             q=q,
             action=action,
+            request_id=request_id,
             page=page,
             page_size=page_size,
         )
@@ -52,6 +54,7 @@ def list_audit_logs(
 def list_outbox_events(
     response: Response,
     status: str | None = None,
+    request_id: str | None = Query(default=None),
     page: int = Query(default=1, ge=1, le=MAX_PAGE),
     page_size: int = Query(default=50, ge=1, le=MAX_PAGE_SIZE),
     ctx: CompanyContext = Depends(get_company_context),
@@ -62,6 +65,7 @@ def list_outbox_events(
         items, total = AuditApplicationService().list_outbox_events_paginated(
             ctx,
             status=status,
+            request_id=request_id,
             page=page,
             page_size=page_size,
         )
@@ -69,6 +73,19 @@ def list_outbox_events(
         raise_http_from_domain(exc)
     response.headers["X-Total-Count"] = str(total)
     return items
+
+
+@router.get("/api/admin/audit/trace/{request_id}")
+def get_audit_request_trace(
+    request_id: str,
+    ctx: CompanyContext = Depends(get_company_context),
+    principal: AuthPrincipal = Depends(require_company_permission(Permission.ISOLATION_INSPECT)),
+) -> dict[str, Any]:
+    require_company_wide_outbox_scope(principal, ctx.slug)
+    try:
+        return AuditApplicationService().get_request_trace(ctx, request_id)
+    except DomainError as exc:
+        raise_http_from_domain(exc)
 
 
 @router.post("/api/admin/audit/outbox/relay")

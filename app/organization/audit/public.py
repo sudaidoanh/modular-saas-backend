@@ -68,6 +68,7 @@ def list_recent_audit_logs(
     branch_id: UUID | str | None = None,
     action: str | None = None,
     action_prefixes: Sequence[str] | None = None,
+    request_id: str | None = None,
     conn: Connection | None = None,
 ) -> list[dict[str, Any]]:
     return SqlAlchemyAuditRepository().list_recent_logs(
@@ -76,6 +77,7 @@ def list_recent_audit_logs(
         branch_id=branch_id,
         action=action,
         action_prefixes=action_prefixes,
+        request_id=request_id,
         conn=conn,
     )
 
@@ -86,6 +88,7 @@ def list_recent_outbox_events(
     limit: int = 50,
     status: str | None = None,
     aggregate_types: Sequence[str] | None = None,
+    request_id: str | None = None,
     conn: Connection | None = None,
 ) -> list[dict[str, Any]]:
     return SqlAlchemyOutboxRepository().list_recent_events(
@@ -93,6 +96,7 @@ def list_recent_outbox_events(
         limit=limit,
         status=status,
         aggregate_types=aggregate_types,
+        request_id=request_id,
         conn=conn,
     )
 

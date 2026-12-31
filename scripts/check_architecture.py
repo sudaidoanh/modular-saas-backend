@@ -92,6 +92,7 @@ SHARED_INFRA_ALLOWED_SUBDIRS: frozenset[str] = frozenset(
         "cloud",
         "db",
         "mail",
+        "observability",
         "payment",
         "realtime",
         "security",
