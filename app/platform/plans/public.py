@@ -10,6 +10,14 @@ from app.shared_kernel.domain.rules import (
 )
 
 
+def seed_default_plans() -> None:
+    SqlAlchemyPlanRepository().seed_default_plans()
+
+
+def seed_default_modules() -> None:
+    SqlAlchemyPlanRepository().seed_default_modules()
+
+
 def get_plan(code: str, *, conn: Connection | None = None) -> dict[str, Any] | None:
     return SqlAlchemyPlanRepository().get_plan(code, conn=conn)
 

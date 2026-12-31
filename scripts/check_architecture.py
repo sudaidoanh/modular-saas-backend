@@ -52,23 +52,14 @@ MODULE_LAYER_DIRS: frozenset[str] = frozenset(
     }
 )
 
-STRICT_BOUNDARY_PREFIXES: tuple[str, ...] = (
-    "app/modules/",
-    "app/organization/",
-    "app/platform/",
-)
+RUNTIME_APP_GROUPS: frozenset[str] = MODULE_GROUPS | frozenset({"shared_kernel"})
 
 NO_RAW_TEXT_FILES: frozenset[str] = frozenset(
     {
+        "app/bootstrap/seed.py",
         "app/shared_kernel/infrastructure/db/idempotency_repository.py",
         "app/shared_kernel/infrastructure/security/principal_repository.py",
     }
-)
-
-NO_RAW_TEXT_REPO_PREFIXES: tuple[str, ...] = (
-    "app/modules/",
-    "app/organization/",
-    "app/platform/",
 )
 
 RAW_SQL_PLUMBING_ALLOWLIST: frozenset[str] = frozenset(
@@ -951,6 +942,48 @@ def _check_module_boundary(
     return violations
 
 
+def _check_direct_repo_module_imports(
+    imports: list[_ImportEntry],
+    norm_rel: str,
+    rule: str,
+    role: str,
+) -> list[Violation]:
+    violations: list[Violation] = []
+    seen_lines: set[int] = set()
+    for entry in imports:
+        combined = (
+            f"{entry.resolved_module}.{entry.imported_name}"
+            if (entry.is_from and entry.resolved_module and entry.imported_name != "*")
+            else (entry.imported_name if entry.is_from else entry.resolved_module)
+        )
+        if (
+            _path_is_repo_module(entry.resolved_module) or _path_is_repo_module(combined)
+        ) and entry.lineno not in seen_lines:
+            seen_lines.add(entry.lineno)
+            violations.append(
+                Violation(
+                    file=norm_rel,
+                    line=entry.lineno,
+                    rule=rule,
+                    message=(
+                        f"Direct repository import '{entry.resolved_module}' is forbidden in "
+                        f"{role} (use module public.py gateways instead)"
+                    ),
+                )
+            )
+    return violations
+
+
+def _is_exec_driver_sql_call(call: ast.Call, symbol_map: dict[str, set[str]]) -> bool:
+    if isinstance(call.func, ast.Attribute) and call.func.attr == "exec_driver_sql":
+        return True
+    parts = _extract_dotted(call.func)
+    if parts and parts[-1] == "exec_driver_sql":
+        return True
+    candidates = _resolve_candidates(call.func, symbol_map)
+    return any(c == "exec_driver_sql" or c.endswith(".exec_driver_sql") for c in candidates)
+
+
 def _check_no_raw_text(
     tree: ast.AST,
     imports: list[_ImportEntry],
@@ -985,6 +1018,15 @@ def _check_no_raw_text(
                         line=node.lineno,
                         rule=rule,
                         message=f"Raw SQL text() call is forbidden in {role}",
+                    )
+                )
+            elif _is_exec_driver_sql_call(node, symbol_map):
+                violations.append(
+                    Violation(
+                        file=norm_rel,
+                        line=node.lineno,
+                        rule=rule,
+                        message=f"Raw SQL exec_driver_sql() call is forbidden in {role}",
                     )
                 )
     return violations
@@ -1060,6 +1102,25 @@ def _check_public_gateway_rules(
                     ),
                 )
             )
+        elif (
+            (entry.is_from and entry.imported_name in ORM_BASE_NAMES)
+            or any(
+                target.rsplit(".", 1)[-1] in ORM_BASE_NAMES
+                for target in _import_full_targets(entry)
+            )
+        ) and entry.lineno not in seen_model_lines:
+            seen_model_lines.add(entry.lineno)
+            violations.append(
+                Violation(
+                    file=norm_rel,
+                    line=entry.lineno,
+                    rule="ARCH905",
+                    message=(
+                        "ORM base class import is forbidden in module_public_gateway "
+                        "(gateways must not expose SQLAlchemy ORM models)"
+                    ),
+                )
+            )
 
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef) and any(
@@ -1130,6 +1191,7 @@ def scan_file(path: Path, rel_path: str) -> list[Violation]:
     if role in {"entrypoint", "bootstrap"}:
         violations.extend(_check_router_decorators(tree, router_vars, norm_rel, "ARCH801", role))
         violations.extend(_check_basemodel_subclasses(tree, symbol_map, norm_rel, "ARCH801", role))
+        violations.extend(_check_direct_repo_module_imports(imports, norm_rel, "ARCH801", role))
         if norm_rel not in BOOTSTRAP_DB_ALLOWLIST:
             violations.extend(
                 _check_sqlalchemy_and_db_calls(tree, imports, symbol_map, norm_rel, "ARCH801", role)
@@ -1221,7 +1283,6 @@ def scan_file(path: Path, rel_path: str) -> list[Violation]:
         violations.extend(
             _check_public_gateway_rules(tree, imports, symbol_map, router_vars, norm_rel)
         )
-        violations.extend(_check_module_boundary(imports, norm_rel))
 
     elif role == "shared_infrastructure":
         violations.extend(_check_fastapi_imports(imports, norm_rel, "ARCH605", role))
@@ -1261,27 +1322,21 @@ def scan_file(path: Path, rel_path: str) -> list[Violation]:
                     )
                 )
 
-    # Cross-cutting Modular Monolith & ORM isolation rules (ARCH901-ARCH904)
+    # Cross-cutting Modular Monolith & ORM isolation rules (ARCH901-ARCH904 — 100% repo-wide)
     if norm_rel.startswith("app/shared_kernel/"):
         violations.extend(_check_shared_kernel_isolation(imports, norm_rel))
 
     parts = PurePosixPath(norm_rel).parts
-    if len(parts) >= 2 and parts[0] == "app" and parts[1] in MODULE_GROUPS:
+    if len(parts) >= 2 and parts[0] == "app" and parts[1] in RUNTIME_APP_GROUPS:
         violations.extend(_check_runtime_bootstrap_imports(imports, norm_rel))
 
-    if role != "module_public_gateway" and any(
-        norm_rel.startswith(prefix) for prefix in STRICT_BOUNDARY_PREFIXES
-    ):
+    if len(parts) >= 2 and parts[0] == "app" and parts[1] in MODULE_GROUPS:
         violations.extend(_check_module_boundary(imports, norm_rel))
 
     if norm_rel not in RAW_SQL_PLUMBING_ALLOWLIST and (
-        norm_rel in NO_RAW_TEXT_FILES
-        or (
-            role == "infrastructure_repository"
-            and any(norm_rel.startswith(prefix) for prefix in NO_RAW_TEXT_REPO_PREFIXES)
-        )
+        norm_rel in NO_RAW_TEXT_FILES or role == "infrastructure_repository"
     ):
-        violations.extend(_check_no_raw_text(tree, imports, symbol_map, norm_rel))
+        violations.extend(_check_no_raw_text(tree, imports, symbol_map, norm_rel, "ARCH904", role))
 
     violations.sort(key=lambda v: (v.file, v.line, v.rule, v.message))
     return violations

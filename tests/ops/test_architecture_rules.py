@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 from scripts.check_architecture import (
+    RAW_SQL_PLUMBING_ALLOWLIST,
     Violation,
     classify_file,
     collect_files,
@@ -52,6 +53,12 @@ def _rules(violations: list[Violation]) -> set[str]:
         ("app/platform/billing/application/monthly_close_cli.py", "application"),
         ("app/modules/commerce/infrastructure/repository.py", "infrastructure_repository"),
         ("app/modules/commerce/infrastructure/orders_repository.py", "infrastructure_repository"),
+        ("app/modules/commerce/infrastructure/models.py", "infrastructure_models"),
+        ("app/organization/branches/infrastructure/models.py", "infrastructure_models"),
+        ("app/shared_kernel/infrastructure/db/models.py", "infrastructure_models"),
+        ("app/modules/commerce/public.py", "module_public_gateway"),
+        ("app/organization/branches/public.py", "module_public_gateway"),
+        ("app/platform/companies/public.py", "module_public_gateway"),
         ("app/shared_kernel/infrastructure/config.py", "shared_infrastructure"),
         ("app/shared_kernel/infrastructure/cloud/factory.py", "shared_infrastructure"),
         ("app/shared_kernel/infrastructure/db/session.py", "shared_infrastructure"),
@@ -68,6 +75,7 @@ def _rules(violations: list[Violation]) -> set[str]:
         ("app/shared_kernel/domain/value_objects.py", "domain"),
         ("app/shared_kernel/domain/exceptions.py", "domain"),
         ("app/shared_kernel/domain/ports.py", "domain"),
+        ("app/shared_kernel/domain/gateway_registry.py", "domain"),
         ("app/modules/commerce/domain/rules.py", "domain"),
     ],
 )
@@ -681,17 +689,17 @@ def test_arch801_entrypoint_and_bootstrap_restrictions(tmp_path: Path) -> None:
         tmp_path,
         seed_rel,
         (
-            "from sqlalchemy import text\n"
+            "from sqlalchemy import select\n"
             "from app.shared_kernel.infrastructure.db.session import (\n"
             "    admin_transaction, company_session, control_session\n"
             ")\n"
             "def seed(ctx: object) -> None:\n"
             "    with admin_transaction() as c:\n"
-            "        c.execute(text('SELECT 1'))\n"
+            "        c.execute(select(1))\n"
             "    with control_session() as c:\n"
-            "        c.execute(text('SELECT 1'))\n"
+            "        c.execute(select(1))\n"
             "    with company_session(ctx) as c:\n"
-            "        c.execute(text('SELECT 1'))\n"
+            "        c.execute(select(1))\n"
         ),
     )
     assert scan_file(seed_allowed, seed_rel) == []
@@ -842,6 +850,370 @@ def test_arch604_owner_transaction_allowlist(tmp_path: Path) -> None:
             ),
         )
         assert scan_file(ok_path, allowed_rel) == [], f"Expected 0 violations for {allowed_rel}"
+
+
+def test_arch901_strict_module_isolation_repo_wide(tmp_path: Path) -> None:
+    """ARCH901 blocks absolute, relative, and package cross-module imports repo-wide."""
+    bad_cases: list[tuple[str, str]] = [
+        # Absolute cross-module repo / service / model / domain / presentation imports
+        (
+            "app/modules/commerce/application/service.py",
+            "from app.modules.inventory.infrastructure.repository import (\n"
+            "    SqlAlchemyInventoryRepository,\n"
+            ")\n",
+        ),
+        (
+            "app/modules/commerce/infrastructure/repository.py",
+            "from app.organization.branches.infrastructure.models import BranchModel\n",
+        ),
+        (
+            "app/organization/kanban/application/service.py",
+            "from app.organization.identity.application.service import IdentityService\n",
+        ),
+        (
+            "app/platform/billing/application/service.py",
+            "from app.platform.companies.infrastructure.repository import (\n"
+            "    SqlAlchemyCompanyRepository,\n"
+            ")\n",
+        ),
+        (
+            "app/platform/application/service.py",
+            "from app.platform.plans.infrastructure.repository import SqlAlchemyPlanRepository\n",
+        ),
+        (
+            "app/modules/commerce/public.py",
+            "from app.modules.inventory.domain.entities import StockItem\n",
+        ),
+        # Relative cross-module bypasses
+        (
+            "app/modules/commerce/application/service.py",
+            "from ...inventory.infrastructure import repository\n",
+        ),
+        (
+            "app/organization/kanban/infrastructure/repository.py",
+            "from ...branches.infrastructure.models import BranchModel\n",
+        ),
+        (
+            "app/platform/billing/infrastructure/repository.py",
+            "from ...companies.infrastructure.repository import SqlAlchemyCompanyRepository\n",
+        ),
+        # Bare cross-module package imports
+        (
+            "app/modules/commerce/application/service.py",
+            "import app.organization.branches\n",
+        ),
+        (
+            "app/modules/commerce/application/service.py",
+            "from app.platform import companies\n",
+        ),
+    ]
+    for rel, snippet in bad_cases:
+        path = _write(tmp_path, rel, snippet)
+        assert "ARCH901" in _rules(scan_file(path, rel)), (
+            f"Expected ARCH901 in {rel} for:\n{snippet}"
+        )
+
+    # Valid cross-module public.py gateway imports + own module + shared_kernel
+    good_rel = "app/modules/commerce/application/service.py"
+    good_path = _write(
+        tmp_path,
+        good_rel,
+        (
+            "from app.organization.branches import public as branches_public\n"
+            "from app.organization.branches.public import get_branch_by_id\n"
+            "import app.modules.inventory.public as inventory_public\n"
+            "from app.modules.commerce.domain.entities import Order\n"
+            "from app.shared_kernel.domain.value_objects import CompanyContext\n"
+            "__all__ = ['branches_public', 'get_branch_by_id', 'inventory_public', "
+            "'Order', 'CompanyContext']\n"
+        ),
+    )
+    assert scan_file(good_path, good_rel) == []
+
+
+def test_arch902_shared_kernel_zero_reverse_dependencies(tmp_path: Path) -> None:
+    """ARCH902 blocks any import from shared_kernel into modules/organization/platform/bootstrap."""
+    for rel in (
+        "app/shared_kernel/presentation/dependencies.py",
+        "app/shared_kernel/infrastructure/db/session.py",
+        "app/shared_kernel/domain/value_objects.py",
+    ):
+        for snippet in (
+            "from app.platform.companies.public import get_company_by_slug\n",
+            "from app.organization.audit.public import record_audit_event\n",
+            "from app.modules.commerce.public import count_commerce_summary\n",
+            "from app.bootstrap.seed import bootstrap_and_seed\n",
+        ):
+            path = _write(tmp_path, rel, snippet)
+            assert "ARCH902" in _rules(scan_file(path, rel)), (
+                f"Expected ARCH902 in {rel} for:\n{snippet}"
+            )
+
+
+def test_arch903_zero_runtime_to_bootstrap_leaks(tmp_path: Path) -> None:
+    """ARCH903 blocks every runtime module (including shared_kernel) from importing bootstrap."""
+    for rel in (
+        "app/platform/application/service.py",
+        "app/modules/commerce/application/service.py",
+        "app/organization/workspace/infrastructure/repository.py",
+        "app/shared_kernel/presentation/dependencies.py",
+    ):
+        for snippet in (
+            "from app.bootstrap.seed import bootstrap_and_seed\n",
+            "from app.bootstrap.app_factory import create_app\n",
+            "import app.bootstrap\n",
+        ):
+            path = _write(tmp_path, rel, snippet)
+            assert "ARCH903" in _rules(scan_file(path, rel)), (
+                f"Expected ARCH903 in {rel} for:\n{snippet}"
+            )
+
+
+def test_arch904_zero_raw_sql_in_repos_models_and_seed(tmp_path: Path) -> None:
+    """ARCH904 blocks text() and exec_driver_sql() in all business repos, models, and seed.py."""
+    assert set(RAW_SQL_PLUMBING_ALLOWLIST) == {
+        "app/organization/isolation/infrastructure/repository.py"
+    }
+
+    for rel in (
+        "app/modules/commerce/infrastructure/repository.py",
+        "app/organization/branches/infrastructure/repository.py",
+        "app/platform/billing/infrastructure/repository.py",
+        "app/modules/commerce/infrastructure/models.py",
+        "app/shared_kernel/infrastructure/db/idempotency_repository.py",
+        "app/shared_kernel/infrastructure/security/principal_repository.py",
+        "app/bootstrap/seed.py",
+    ):
+        for snippet in (
+            (
+                "from sqlalchemy import text\n"
+                "def f(c: object) -> None:\n"
+                "    c.execute(text('SELECT 1'))\n"
+            ),
+            (
+                "import sqlalchemy as sa\n"
+                "def f(c: object) -> None:\n"
+                "    c.execute(sa.text('SELECT 1'))\n"
+            ),
+            "def f(conn: object) -> None:\n    conn.exec_driver_sql('SELECT 1')\n",
+            "def f(conn: object) -> None:\n    fn = conn.exec_driver_sql\n    fn('SELECT 1')\n",
+        ):
+            path = _write(tmp_path, rel, snippet)
+            assert "ARCH904" in _rules(scan_file(path, rel)), (
+                f"Expected ARCH904 in {rel} for:\n{snippet}"
+            )
+
+    # seed.py is also forbidden from directly importing module repositories
+    bad_seed_repo = _write(
+        tmp_path,
+        "app/bootstrap/seed.py",
+        (
+            "from app.platform.companies.infrastructure.repository import (\n"
+            "    SqlAlchemyCompanyRepository,\n"
+            ")\n"
+        ),
+    )
+    assert "ARCH801" in _rules(scan_file(bad_seed_repo, "app/bootstrap/seed.py"))
+
+    # Allowlisted isolation repository may still use text() for PostgreSQL RLS proof
+    iso_rel = "app/organization/isolation/infrastructure/repository.py"
+    iso_ok = _write(
+        tmp_path,
+        iso_rel,
+        (
+            "from sqlalchemy import text\n"
+            "from app.shared_kernel.infrastructure.db.session import company_session\n"
+            "def probe(ctx: object) -> None:\n"
+            "    with company_session(ctx) as conn:\n"
+            "        conn.execute(text('SELECT 1'))\n"
+        ),
+    )
+    assert scan_file(iso_ok, iso_rel) == []
+
+
+def test_arch905_strict_public_gateway_contract(tmp_path: Path) -> None:
+    """ARCH905 blocks FastAPI, Pydantic, text(), exec_driver_sql(), ORM models & ORM bases."""
+    for rel in (
+        "app/organization/branches/public.py",
+        "app/modules/commerce/public.py",
+    ):
+        for snippet in (
+            "from fastapi import HTTPException\n",
+            "from pydantic import BaseModel\n",
+            "from sqlalchemy import text\n",
+            "def f(conn: object) -> None:\n    conn.exec_driver_sql('SELECT 1')\n",
+            "from app.organization.branches.infrastructure.models import BranchModel\n",
+            "from app.organization.branches.infrastructure import models\n",
+            "from app.shared_kernel.infrastructure.db.orm import ControlBase\n",
+            (
+                "from app.shared_kernel.infrastructure.db.orm import TenantBase\n"
+                "class LeakModel(TenantBase):\n"
+                "    pass\n"
+            ),
+        ):
+            path = _write(tmp_path, rel, snippet)
+            assert "ARCH905" in _rules(scan_file(path, rel)), (
+                f"Expected ARCH905 in {rel} for:\n{snippet}"
+            )
+
+    # Cross-module internal import from public.py triggers ARCH901
+    bad_cross = _write(
+        tmp_path,
+        "app/organization/branches/public.py",
+        "from app.organization.audit.infrastructure.repository import SqlAlchemyAuditRepository\n",
+    )
+    assert "ARCH901" in _rules(scan_file(bad_cross, "app/organization/branches/public.py"))
+
+    # Clean public.py gateway passes
+    clean_rel = "app/organization/branches/public.py"
+    clean_path = _write(
+        tmp_path,
+        clean_rel,
+        (
+            "from typing import Any\n"
+            "from sqlalchemy import Connection\n"
+            "from app.organization.branches.infrastructure.repository import (\n"
+            "    SqlAlchemyBranchRepository,\n"
+            ")\n"
+            "from app.shared_kernel.domain.value_objects import CompanyContext\n"
+            "def count_branches(ctx: CompanyContext, *, conn: Connection | None = None) -> int:\n"
+            "    return SqlAlchemyBranchRepository().count_branches(ctx, conn=conn)\n"
+        ),
+    )
+    assert scan_file(clean_path, clean_rel) == []
+
+
+def test_bootstrap_seed_orm_idempotent_and_preserves_force_rls() -> None:
+    """bootstrap_and_seed() has zero raw text(), is 100% idempotent, and preserves FORCE RLS."""
+    from sqlalchemy import func, select
+
+    from app.bootstrap.seed import bootstrap_and_seed
+    from app.modules.blog.infrastructure.models import BlogPostModel
+    from app.modules.commerce.infrastructure.models import CategoryModel, ProductModel
+    from app.modules.hrm.infrastructure.models import EmployeeModel
+    from app.modules.inventory.infrastructure.models import BranchInventoryModel
+    from app.modules.lookup.infrastructure.models import LookupRecordModel
+    from app.organization.branches.infrastructure.models import BranchModel
+    from app.organization.identity.infrastructure.models import (
+        CompanyMembershipModel,
+        UserModel,
+    )
+    from app.organization.isolation import public as isolation_public
+    from app.organization.kanban.infrastructure.models import KanbanTaskModel
+    from app.organization.workspace.infrastructure.models import WorkspaceUiConfigModel
+    from app.platform.companies import public as companies_public
+    from app.platform.support.infrastructure.models import (
+        PlatformMessageModel,
+        SupportTicketMessageModel,
+        SupportTicketModel,
+    )
+    from app.shared_kernel.domain.constants import ModuleKey
+    from app.shared_kernel.domain.value_objects import CompanyContext
+    from app.shared_kernel.infrastructure.db.session import company_session, control_session
+
+    # 1. Static check: seed.py passes strict architecture rules with zero violations
+    seed_path = REPO_ROOT / "app/bootstrap/seed.py"
+    assert scan_file(seed_path, "app/bootstrap/seed.py") == []
+
+    def _snapshot() -> dict[str, object]:
+        with control_session() as conn:
+            ctrl_counts = {
+                "users": int(
+                    conn.execute(select(func.count()).select_from(UserModel)).scalar_one()
+                ),
+                "memberships": int(
+                    conn.execute(
+                        select(func.count()).select_from(CompanyMembershipModel)
+                    ).scalar_one()
+                ),
+                "platform_messages": int(
+                    conn.execute(
+                        select(func.count()).select_from(PlatformMessageModel)
+                    ).scalar_one()
+                ),
+                "support_tickets": int(
+                    conn.execute(select(func.count()).select_from(SupportTicketModel)).scalar_one()
+                ),
+                "support_ticket_messages": int(
+                    conn.execute(
+                        select(func.count()).select_from(SupportTicketMessageModel)
+                    ).scalar_one()
+                ),
+            }
+
+        tenant_counts: dict[str, dict[str, int]] = {}
+        for slug in ("kuro-group", "volt-labs"):
+            ctx = companies_public.get_company_by_slug(slug)
+            assert ctx is not None, f"Seeded tenant '{slug}' missing"
+            with company_session(ctx) as conn:
+                counts: dict[str, int] = {
+                    "branches": int(
+                        conn.execute(select(func.count()).select_from(BranchModel)).scalar_one()
+                    ),
+                    "workspace_ui_configs": int(
+                        conn.execute(
+                            select(func.count()).select_from(WorkspaceUiConfigModel)
+                        ).scalar_one()
+                    ),
+                    "categories": int(
+                        conn.execute(select(func.count()).select_from(CategoryModel)).scalar_one()
+                    ),
+                    "products": int(
+                        conn.execute(select(func.count()).select_from(ProductModel)).scalar_one()
+                    ),
+                    "branch_inventory": int(
+                        conn.execute(
+                            select(func.count()).select_from(BranchInventoryModel)
+                        ).scalar_one()
+                    ),
+                    "lookup_records": int(
+                        conn.execute(
+                            select(func.count()).select_from(LookupRecordModel)
+                        ).scalar_one()
+                    ),
+                    "blog_posts": int(
+                        conn.execute(select(func.count()).select_from(BlogPostModel)).scalar_one()
+                    ),
+                    "kanban_tasks": int(
+                        conn.execute(select(func.count()).select_from(KanbanTaskModel)).scalar_one()
+                    ),
+                }
+                if ctx.has_module(ModuleKey.HRM):
+                    counts["employees"] = int(
+                        conn.execute(select(func.count()).select_from(EmployeeModel)).scalar_one()
+                    )
+                tenant_counts[slug] = counts
+        return {"control": ctrl_counts, "tenants": tenant_counts}
+
+    # 2. Run bootstrap_and_seed() twice back-to-back and verify exact idempotency
+    bootstrap_and_seed()
+    first = _snapshot()
+    bootstrap_and_seed()
+    second = _snapshot()
+    assert second == first
+
+    kuro_counts = first["tenants"]["kuro-group"]
+    assert isinstance(kuro_counts, dict)
+    assert kuro_counts["branches"] >= 2
+    assert kuro_counts["workspace_ui_configs"] == 1
+    assert kuro_counts["categories"] >= 2
+    assert kuro_counts["products"] >= 2
+    assert kuro_counts["branch_inventory"] >= 2
+    assert kuro_counts["employees"] >= 2
+    assert kuro_counts["lookup_records"] >= 1
+    assert kuro_counts["blog_posts"] >= 1
+    assert kuro_counts["kanban_tasks"] >= 4
+
+    # 3. Verify 27-table FORCE RLS proof remains intact on seeded tenants
+    for slug, min_tables in (("kuro-group", 27), ("volt-labs", 25)):
+        ctx_or_none: CompanyContext | None = companies_public.get_company_by_slug(slug)
+        assert ctx_or_none is not None
+        proof = isolation_public.run_isolation_proof(ctx_or_none)
+        assert proof["layer_1_schema"]["passed"] is True
+        assert proof["layer_2_db_role"]["passed"] is True
+        assert proof["layer_3_force_rls"]["all_tables_forced"] is True
+        assert proof["layer_3_force_rls"]["passed"] is True
+        assert len(proof["layer_3_force_rls"]["tables"]) >= min_tables
 
 
 def test_full_app_tree_passes_architecture_scanner() -> None:
