@@ -2,18 +2,22 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.modules.async_jobs import public as async_jobs_public
 from app.organization.audit.infrastructure.repository import (
     SqlAlchemyAuditRepository,
     SqlAlchemyOutboxRepository,
 )
 from app.platform.companies.public import get_company_by_slug
+from app.platform.payments import public as payments_public
 from app.shared_kernel.domain.constants import AuthRealm
 from app.shared_kernel.domain.exceptions import (
     AuthenticationError,
     AuthorizationError,
+    ValidationError,
 )
 from app.shared_kernel.domain.ports import MailPort
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
+from app.shared_kernel.infrastructure.observability.request_context import SAFE_REQUEST_ID_RE
 from app.shared_kernel.infrastructure.realtime.dynamic_outbox_queue import dynamic_outbox_queue
 from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
 from app.shared_kernel.infrastructure.security.jwt_service import decode_access_token
@@ -58,6 +62,7 @@ class AuditApplicationService:
         branch_id: str | None = None,
         q: str | None = None,
         action: str | None = None,
+        request_id: str | None = None,
         page: int = 1,
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
@@ -66,6 +71,7 @@ class AuditApplicationService:
             branch_id=branch_id,
             q=q,
             action=action,
+            request_id=request_id,
             page=page,
             page_size=page_size,
         )
@@ -75,15 +81,46 @@ class AuditApplicationService:
         ctx: CompanyContext,
         *,
         status: str | None = None,
+        request_id: str | None = None,
         page: int = 1,
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
         return self._outbox.list_events_paginated(
             ctx,
             status=status,
+            request_id=request_id,
             page=page,
             page_size=page_size,
         )
+
+    def get_request_trace(
+        self,
+        ctx: CompanyContext,
+        request_id: str,
+    ) -> dict[str, Any]:
+        clean_req = request_id.strip()
+        if not SAFE_REQUEST_ID_RE.match(clean_req):
+            raise ValidationError(
+                f"Invalid request_id '{request_id}': must match 1-64 safe characters [A-Za-z0-9._-]"
+            )
+        audit_logs = self._audit.list_logs_by_request_id(ctx, clean_req)
+        outbox_events = self._outbox.list_outbox_by_request_id(ctx, clean_req)
+        async_jobs = async_jobs_public.list_jobs_by_request_id(ctx, clean_req)
+        payment_ledger = payments_public.list_ledger_by_request_id(ctx, clean_req)
+        return {
+            "request_id": clean_req,
+            "company_slug": ctx.slug,
+            "counts": {
+                "audit_logs": len(audit_logs),
+                "outbox_events": len(outbox_events),
+                "async_jobs": len(async_jobs),
+                "payment_ledger": len(payment_ledger),
+            },
+            "audit_logs": audit_logs,
+            "outbox_events": outbox_events,
+            "async_jobs": async_jobs,
+            "payment_ledger": payment_ledger,
+        }
 
     def relay_outbox_events(self, ctx: CompanyContext, mail: MailPort) -> dict[str, int]:
         return self._outbox.relay_pending_events(ctx, mail)
@@ -99,7 +136,7 @@ class AuditApplicationService:
             page_size=200,
         )
         for ev in pending_events:
-            dynamic_outbox_queue.enqueue(ctx.slug, str(ev["id"]))
+            dynamic_outbox_queue.enqueue(ctx.slug, str(ev["id"]), request_id=ev.get("request_id"))
         return {
             "dispatched_count": len(pending_events),
             "queue_metrics": dynamic_outbox_queue.get_metrics(),

@@ -42,8 +42,12 @@ from app.shared_kernel.domain.gateway_registry import (
 )
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.config import get_settings, validate_production_security
+from app.shared_kernel.infrastructure.observability.logging_config import configure_logging
+from app.shared_kernel.infrastructure.observability.middleware import RequestIdMiddleware
+from app.shared_kernel.infrastructure.observability.request_context import get_request_id
 from app.shared_kernel.infrastructure.realtime.dynamic_outbox_queue import dynamic_outbox_queue
 from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
+from app.shared_kernel.presentation.exception_handlers import register_exception_handlers
 
 _NO_STORE_PREFIXES = (
     "/api/admin",
@@ -61,8 +65,9 @@ _CORS_ALLOW_HEADERS = [
     "Idempotency-Key",
     "X-Sandbox-Signature",
     "X-Customer-Token",
+    "X-Request-ID",
 ]
-_CORS_EXPOSE_HEADERS = ["X-Total-Count", "Idempotency-Replayed"]
+_CORS_EXPOSE_HEADERS = ["X-Total-Count", "Idempotency-Replayed", "X-Request-ID"]
 
 
 _BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
@@ -130,7 +135,8 @@ class MaxBodySizeMiddleware:
                     resp = JSONResponse(
                         status_code=413,
                         content={
-                            "detail": f"Request body exceeds maximum allowed size of {limit} bytes"
+                            "detail": f"Request body exceeds maximum allowed size of {limit} bytes",
+                            "request_id": get_request_id(),
                         },
                     )
                     await resp(scope, receive, send)
@@ -158,7 +164,8 @@ class MaxBodySizeMiddleware:
                     resp = JSONResponse(
                         status_code=413,
                         content={
-                            "detail": f"Request body exceeds maximum allowed size of {limit} bytes"
+                            "detail": f"Request body exceeds maximum allowed size of {limit} bytes",
+                            "request_id": get_request_id(),
                         },
                     )
                     await resp(scope, receive, send)
@@ -239,6 +246,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    configure_logging(settings.log_level, settings.log_format)
     validate_production_security(settings)
     wire_shared_kernel_gateways()
     is_prod = settings.environment.strip().lower() == "production"
@@ -257,6 +265,8 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
+    register_exception_handlers(app)
+
     app.add_middleware(MaxBodySizeMiddleware)
     app.add_middleware(
         CORSMiddleware,
@@ -267,6 +277,7 @@ def create_app() -> FastAPI:
         expose_headers=_CORS_EXPOSE_HEADERS,
     )
     app.add_middleware(SecurityHeadersMiddleware)
+    app.add_middleware(RequestIdMiddleware)
 
     for router in (
         isolation_router,

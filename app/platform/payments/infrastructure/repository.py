@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import Connection, delete, insert, update
+from sqlalchemy import Connection, delete, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.modules.accounting.public import (
@@ -35,7 +36,28 @@ from app.shared_kernel.domain.constants import (
 from app.shared_kernel.domain.exceptions import NotFoundError
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
+from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
 from app.shared_kernel.infrastructure.db.session import company_session, control_session
+from app.shared_kernel.infrastructure.observability.request_context import get_request_id
+
+
+def _serialize_ledger(model: PaymentLedgerModel) -> dict[str, Any]:
+    return {
+        "id": str(model.id),
+        "company_id": str(model.company_id),
+        "branch_id": str(model.branch_id) if model.branch_id else None,
+        "flow_type": str(model.flow_type),
+        "reference_id": str(model.reference_id),
+        "intent_id": str(model.intent_id),
+        "provider": str(model.provider),
+        "event_type": str(model.event_type),
+        "amount_cents": int(model.amount_cents),
+        "currency": str(model.currency),
+        "idempotency_key": str(model.idempotency_key),
+        "status": str(model.status),
+        "request_id": model.request_id,
+        "created_at": model.created_at.isoformat(),
+    }
 
 
 class SqlAlchemyPaymentWebhookRepository:
@@ -58,6 +80,7 @@ class SqlAlchemyPaymentWebhookRepository:
                     reference_id=reference_id,
                     event_type=event_type,
                     status="pending",
+                    request_id=get_request_id(),
                 )
                 .on_conflict_do_nothing(
                     index_elements=[PaymentWebhookEventModel.idempotency_key],
@@ -97,9 +120,11 @@ class SqlAlchemyPaymentWebhookRepository:
         branch_id: UUID | None = None,
         currency: str = "USD",
         provider: str = "sandbox_hmac",
+        request_id: str | None = None,
         conn: Connection | None = None,
     ) -> dict[str, Any]:
         entry_id = uuid4()
+        effective_req_id = request_id if request_id is not None else get_request_id()
 
         def _insert(active_conn: Connection) -> dict[str, Any]:
             orm_session(active_conn).execute(
@@ -116,6 +141,7 @@ class SqlAlchemyPaymentWebhookRepository:
                     currency=currency,
                     idempotency_key=idempotency_key,
                     status=status,
+                    request_id=effective_req_id,
                 )
             )
             return {
@@ -130,12 +156,41 @@ class SqlAlchemyPaymentWebhookRepository:
                 "currency": currency,
                 "idempotency_key": idempotency_key,
                 "status": status,
+                "request_id": effective_req_id,
             }
 
         if conn is not None:
             return _insert(conn)
         with company_session(ctx) as session_conn:
             return _insert(session_conn)
+
+    def list_ledger_by_request_id(
+        self,
+        ctx: CompanyContext,
+        request_id: str,
+        *,
+        limit: int = 200,
+        conn: Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        clean_req = request_id.strip()
+        if not clean_req:
+            return []
+        safe_limit = max(1, min(int(limit), 500))
+        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        with cm as active_conn:
+            if not table_exists(active_conn, ctx.schema_name, "payment_ledger"):
+                return []
+            models = (
+                orm_session(active_conn)
+                .scalars(
+                    select(PaymentLedgerModel)
+                    .where(PaymentLedgerModel.request_id == clean_req)
+                    .order_by(PaymentLedgerModel.created_at.asc(), PaymentLedgerModel.id.asc())
+                    .limit(safe_limit)
+                )
+                .all()
+            )
+            return [_serialize_ledger(m) for m in models]
 
     def settle_order_transaction(
         self,

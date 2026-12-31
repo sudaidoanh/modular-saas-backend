@@ -14,6 +14,10 @@ from app.shared_kernel.domain.ports import MailPort
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.session import company_session
+from app.shared_kernel.infrastructure.observability.request_context import (
+    bind_request_context,
+    get_request_id,
+)
 from app.shared_kernel.infrastructure.realtime.dynamic_outbox_queue import dynamic_outbox_queue
 
 logger = logging.getLogger(__name__)
@@ -41,6 +45,7 @@ def _serialize_audit(
         "resource_type": str(model.resource_type),
         "resource_id": str(model.resource_id),
         "metadata": dict(model.metadata_json) if model.metadata_json else {},
+        "request_id": model.request_id,
         "created_at": model.created_at.isoformat(),
     }
     if include_branch_name:
@@ -59,6 +64,7 @@ def _serialize_outbox(model: OutboxEventModel) -> dict[str, Any]:
         "attempts": int(model.attempts),
         "max_attempts": int(model.max_attempts),
         "last_error": str(model.last_error),
+        "request_id": model.request_id,
         "available_at": model.available_at.isoformat(),
         "processed_at": model.processed_at.isoformat() if model.processed_at else None,
         "created_at": model.created_at.isoformat(),
@@ -78,8 +84,10 @@ class SqlAlchemyAuditRepository:
         resource_id: str,
         metadata: dict[str, Any] | None,
         branch_id: UUID | None,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         log_id = uuid4()
+        effective_req_id = request_id if request_id is not None else get_request_id()
         model = (
             orm_session(conn)
             .scalars(
@@ -94,6 +102,7 @@ class SqlAlchemyAuditRepository:
                     resource_type=resource_type.strip(),
                     resource_id=resource_id.strip(),
                     metadata_json=dict(metadata) if metadata else {},
+                    request_id=effective_req_id,
                 )
                 .returning(AuditLogModel)
             )
@@ -111,6 +120,7 @@ class SqlAlchemyAuditRepository:
         resource_id: str,
         metadata: dict[str, Any] | None = None,
         branch_id: UUID | None = None,
+        request_id: str | None = None,
         conn: Connection | None = None,
     ) -> dict[str, Any]:
         if conn is not None:
@@ -124,6 +134,7 @@ class SqlAlchemyAuditRepository:
                 resource_id=resource_id,
                 metadata=metadata,
                 branch_id=branch_id,
+                request_id=request_id,
             )
         with company_session(ctx) as session_conn:
             return self._insert_audit_row(
@@ -136,6 +147,7 @@ class SqlAlchemyAuditRepository:
                 resource_id=resource_id,
                 metadata=metadata,
                 branch_id=branch_id,
+                request_id=request_id,
             )
 
     def _enrich_audit_models(
@@ -165,6 +177,7 @@ class SqlAlchemyAuditRepository:
         branch_id: str | None = None,
         q: str | None = None,
         action: str | None = None,
+        request_id: str | None = None,
         page: int = 1,
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
@@ -181,6 +194,12 @@ class SqlAlchemyAuditRepository:
             stmt = stmt.where(AuditLogModel.action == clean_action)
             count_stmt = count_stmt.where(AuditLogModel.action == clean_action)
 
+        clean_req = request_id.strip() if request_id else ""
+        if clean_req:
+            req_cond = AuditLogModel.request_id.startswith(clean_req, autoescape=True)
+            stmt = stmt.where(req_cond)
+            count_stmt = count_stmt.where(req_cond)
+
         clean_q = q.strip() if q else ""
         if clean_q:
             pattern = f"%{clean_q}%"
@@ -189,6 +208,7 @@ class SqlAlchemyAuditRepository:
                 AuditLogModel.action.ilike(pattern),
                 AuditLogModel.resource_type.ilike(pattern),
                 AuditLogModel.resource_id.ilike(pattern),
+                AuditLogModel.request_id.ilike(pattern),
             )
             stmt = stmt.where(q_cond)
             count_stmt = count_stmt.where(q_cond)
@@ -215,6 +235,7 @@ class SqlAlchemyAuditRepository:
         branch_id: UUID | str | None = None,
         action: str | None = None,
         action_prefixes: Sequence[str] | None = None,
+        request_id: str | None = None,
         conn: Connection | None = None,
     ) -> list[dict[str, Any]]:
         stmt = select(AuditLogModel)
@@ -226,10 +247,41 @@ class SqlAlchemyAuditRepository:
             stmt = stmt.where(AuditLogModel.action == clean_action)
         if action_prefixes:
             stmt = stmt.where(or_(*[AuditLogModel.action.like(pref) for pref in action_prefixes]))
+        clean_req = request_id.strip() if request_id else ""
+        if clean_req:
+            stmt = stmt.where(AuditLogModel.request_id.startswith(clean_req, autoescape=True))
 
         safe_limit = max(1, min(int(limit), 500))
         ordered_stmt = stmt.order_by(AuditLogModel.created_at.desc(), AuditLogModel.id.asc()).limit(
             safe_limit
+        )
+
+        def _query(active_conn: Connection) -> list[dict[str, Any]]:
+            models = list(orm_session(active_conn).scalars(ordered_stmt).all())
+            return self._enrich_audit_models(ctx, active_conn, models)
+
+        if conn is not None:
+            return _query(conn)
+        with company_session(ctx) as session_conn:
+            return _query(session_conn)
+
+    def list_logs_by_request_id(
+        self,
+        ctx: CompanyContext,
+        request_id: str,
+        *,
+        limit: int = 200,
+        conn: Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        clean_req = request_id.strip()
+        if not clean_req:
+            return []
+        safe_limit = max(1, min(int(limit), 500))
+        ordered_stmt = (
+            select(AuditLogModel)
+            .where(AuditLogModel.request_id == clean_req)
+            .order_by(AuditLogModel.created_at.asc(), AuditLogModel.id.asc())
+            .limit(safe_limit)
         )
 
         def _query(active_conn: Connection) -> list[dict[str, Any]]:
@@ -270,10 +322,12 @@ class SqlAlchemyOutboxRepository:
         event_type: str,
         payload: dict[str, Any],
         max_attempts: int,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         if max_attempts <= 0:
             raise ValidationError("max_attempts must be greater than zero")
         event_id = uuid4()
+        effective_req_id = request_id if request_id is not None else get_request_id()
         model = (
             orm_session(conn)
             .scalars(
@@ -288,6 +342,7 @@ class SqlAlchemyOutboxRepository:
                     status="pending",
                     attempts=0,
                     max_attempts=int(max_attempts),
+                    request_id=effective_req_id,
                 )
                 .returning(OutboxEventModel)
             )
@@ -303,6 +358,7 @@ class SqlAlchemyOutboxRepository:
         event_type: str,
         payload: dict[str, Any],
         max_attempts: int = 3,
+        request_id: str | None = None,
         conn: Connection | None = None,
     ) -> dict[str, Any]:
         if conn is not None:
@@ -314,6 +370,7 @@ class SqlAlchemyOutboxRepository:
                 event_type=event_type,
                 payload=payload,
                 max_attempts=max_attempts,
+                request_id=request_id,
             )
             pending = conn.info.get("pending_outbox_dispatches")
             if isinstance(pending, list):
@@ -328,6 +385,7 @@ class SqlAlchemyOutboxRepository:
                 event_type=event_type,
                 payload=payload,
                 max_attempts=max_attempts,
+                request_id=request_id,
             )
         try:
             dynamic_outbox_queue.dispatch_if_enabled(ctx.slug, str(row["id"]))
@@ -344,6 +402,7 @@ class SqlAlchemyOutboxRepository:
         self,
         ctx: CompanyContext,
         status: str | None = None,
+        request_id: str | None = None,
         page: int = 1,
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
@@ -354,6 +413,12 @@ class SqlAlchemyOutboxRepository:
         if clean_status:
             stmt = stmt.where(OutboxEventModel.status == clean_status)
             count_stmt = count_stmt.where(OutboxEventModel.status == clean_status)
+
+        clean_req = request_id.strip() if request_id else ""
+        if clean_req:
+            req_cond = OutboxEventModel.request_id.startswith(clean_req, autoescape=True)
+            stmt = stmt.where(req_cond)
+            count_stmt = count_stmt.where(req_cond)
 
         offset = (page - 1) * page_size
         with company_session(ctx) as conn:
@@ -373,6 +438,7 @@ class SqlAlchemyOutboxRepository:
         limit: int = 50,
         status: str | None = None,
         aggregate_types: Sequence[str] | None = None,
+        request_id: str | None = None,
         conn: Connection | None = None,
     ) -> list[dict[str, Any]]:
         stmt = select(OutboxEventModel)
@@ -381,10 +447,41 @@ class SqlAlchemyOutboxRepository:
             stmt = stmt.where(OutboxEventModel.status == clean_status)
         if aggregate_types:
             stmt = stmt.where(OutboxEventModel.aggregate_type.in_(list(aggregate_types)))
+        clean_req = request_id.strip() if request_id else ""
+        if clean_req:
+            stmt = stmt.where(OutboxEventModel.request_id.startswith(clean_req, autoescape=True))
         safe_limit = max(1, min(int(limit), 500))
         ordered_stmt = stmt.order_by(
             OutboxEventModel.created_at.desc(), OutboxEventModel.id.asc()
         ).limit(safe_limit)
+
+        def _query(active_conn: Connection) -> list[dict[str, Any]]:
+            models = orm_session(active_conn).scalars(ordered_stmt).all()
+            return [_serialize_outbox(m) for m in models]
+
+        if conn is not None:
+            return _query(conn)
+        with company_session(ctx) as session_conn:
+            return _query(session_conn)
+
+    def list_outbox_by_request_id(
+        self,
+        ctx: CompanyContext,
+        request_id: str,
+        *,
+        limit: int = 200,
+        conn: Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        clean_req = request_id.strip()
+        if not clean_req:
+            return []
+        safe_limit = max(1, min(int(limit), 500))
+        ordered_stmt = (
+            select(OutboxEventModel)
+            .where(OutboxEventModel.request_id == clean_req)
+            .order_by(OutboxEventModel.created_at.asc(), OutboxEventModel.id.asc())
+            .limit(safe_limit)
+        )
 
         def _query(active_conn: Connection) -> list[dict[str, Any]]:
             models = orm_session(active_conn).scalars(ordered_stmt).all()
@@ -445,6 +542,7 @@ class SqlAlchemyOutboxRepository:
                 payload = dict(claimed.payload_json) if claimed.payload_json else {}
                 attempts = int(claimed.attempts)
                 max_attempts = int(claimed.max_attempts)
+                event_request_id = claimed.request_id
 
                 db.execute(
                     update(OutboxEventModel)
@@ -455,73 +553,77 @@ class SqlAlchemyOutboxRepository:
             attempted_ids.append(row_id)
 
             # 2. Perform SMTP network I/O completely OUTSIDE any database transaction
-            delivery_error: str | None = None
-            try:
-                if event_type.startswith("email."):
-                    res = mail.send_email(
-                        to_email=str(payload["to_email"]),
-                        subject=str(payload["subject"]),
-                        body_text=str(payload["body_text"]),
-                    )
-                    if isinstance(res, dict) and res.get("delivered") is False:
-                        raise RuntimeError(str(res.get("error") or "Email delivery failed"))
-            except Exception as exc:
-                delivery_error = str(exc)[:400]
-
-            # 3. Short-lived finalize tx: mark 'sent', 'pending' (retry), or 'dead_lettered'
-            with company_session(ctx) as conn:
-                db = orm_session(conn)
-                if delivery_error is None:
-                    db.execute(
-                        update(OutboxEventModel)
-                        .where(OutboxEventModel.id == row_id)
-                        .values(
-                            status="sent",
-                            attempts=OutboxEventModel.attempts + 1,
-                            last_error="",
-                            processed_at=func.now(),
+            with bind_request_context(
+                request_id=event_request_id or get_request_id(),
+                company_slug=ctx.slug,
+            ):
+                delivery_error: str | None = None
+                try:
+                    if event_type.startswith("email."):
+                        res = mail.send_email(
+                            to_email=str(payload["to_email"]),
+                            subject=str(payload["subject"]),
+                            body_text=str(payload["body_text"]),
                         )
-                    )
-                    relayed_count += 1
-                else:
-                    next_attempts = attempts + 1
-                    if next_attempts >= max_attempts:
+                        if isinstance(res, dict) and res.get("delivered") is False:
+                            raise RuntimeError(str(res.get("error") or "Email delivery failed"))
+                except Exception as exc:
+                    delivery_error = str(exc)[:400]
+
+                # 3. Short-lived finalize tx: mark 'sent', 'pending' (retry), or 'dead_lettered'
+                with company_session(ctx) as conn:
+                    db = orm_session(conn)
+                    if delivery_error is None:
                         db.execute(
                             update(OutboxEventModel)
                             .where(OutboxEventModel.id == row_id)
                             .values(
-                                status="dead_lettered",
-                                attempts=next_attempts,
-                                last_error=delivery_error,
+                                status="sent",
+                                attempts=OutboxEventModel.attempts + 1,
+                                last_error="",
                                 processed_at=func.now(),
                             )
                         )
-                        dead_lettered_count += 1
-                    elif backoff_secs > 0:
-                        db.execute(
-                            update(OutboxEventModel)
-                            .where(OutboxEventModel.id == row_id)
-                            .values(
-                                status="pending",
-                                attempts=next_attempts,
-                                last_error=delivery_error,
-                                available_at=func.now()
-                                + func.make_interval(0, 0, 0, 0, 0, 0, backoff_secs),
-                            )
-                        )
-                        failed_count += 1
+                        relayed_count += 1
                     else:
-                        db.execute(
-                            update(OutboxEventModel)
-                            .where(OutboxEventModel.id == row_id)
-                            .values(
-                                status="pending",
-                                attempts=next_attempts,
-                                last_error=delivery_error,
-                                available_at=func.now(),
+                        next_attempts = attempts + 1
+                        if next_attempts >= max_attempts:
+                            db.execute(
+                                update(OutboxEventModel)
+                                .where(OutboxEventModel.id == row_id)
+                                .values(
+                                    status="dead_lettered",
+                                    attempts=next_attempts,
+                                    last_error=delivery_error,
+                                    processed_at=func.now(),
+                                )
                             )
-                        )
-                        failed_count += 1
+                            dead_lettered_count += 1
+                        elif backoff_secs > 0:
+                            db.execute(
+                                update(OutboxEventModel)
+                                .where(OutboxEventModel.id == row_id)
+                                .values(
+                                    status="pending",
+                                    attempts=next_attempts,
+                                    last_error=delivery_error,
+                                    available_at=func.now()
+                                    + func.make_interval(0, 0, 0, 0, 0, 0, backoff_secs),
+                                )
+                            )
+                            failed_count += 1
+                        else:
+                            db.execute(
+                                update(OutboxEventModel)
+                                .where(OutboxEventModel.id == row_id)
+                                .values(
+                                    status="pending",
+                                    attempts=next_attempts,
+                                    last_error=delivery_error,
+                                    available_at=func.now(),
+                                )
+                            )
+                            failed_count += 1
 
         return {
             "relayed_count": relayed_count,

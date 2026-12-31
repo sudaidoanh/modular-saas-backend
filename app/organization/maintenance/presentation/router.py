@@ -211,6 +211,7 @@ def trace_module_data(
 def trace_module_logs(
     module_code: str,
     limit: int = Query(default=50, ge=1, le=100),
+    request_id: str | None = Query(default=None),
     ctx: CompanyContext = Depends(get_company_context),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.MAINTENANCE_TRACE)),
 ) -> dict[str, Any]:
@@ -221,6 +222,7 @@ def trace_module_logs(
             principal,
             clean_module,
             limit=limit,
+            request_id=request_id,
         )
     except DomainError as exc:
         raise_http_from_domain(exc)

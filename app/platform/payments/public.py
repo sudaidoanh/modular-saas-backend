@@ -50,3 +50,14 @@ def process_unified_webhook(
     mail: MailPort,
 ) -> dict[str, Any]:
     return UnifiedPaymentWebhookUseCase(gateway, mail).execute(ctx, raw_body, signature)
+
+
+def list_ledger_by_request_id(
+    ctx: CompanyContext,
+    request_id: str,
+    *,
+    conn: Connection | None = None,
+) -> list[dict[str, Any]]:
+    return SqlAlchemyPaymentWebhookRepository().list_ledger_by_request_id(
+        ctx, request_id, conn=conn
+    )

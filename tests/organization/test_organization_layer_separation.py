@@ -82,7 +82,7 @@ def test_organization_schemas_and_routers_exist_with_expected_routes() -> None:
     assert len(isolation_router.router.routes) == 5
     assert len(identity_router.router.routes) == 8
     assert len(customer_portal_router.router.routes) == 4
-    assert len(audit_router.router.routes) == 7
+    assert len(audit_router.router.routes) == 8
     assert len(audit_ws_router.router.routes) == 1
     assert len(maintenance_router.router.routes) == 11
 
@@ -177,5 +177,7 @@ def test_health_ready_hides_raw_exception_details(
     monkeypatch.setattr(IsolationApplicationService, "check_readiness", _boom)
     resp = client.get("/api/health/ready")
     assert resp.status_code == 503
-    assert resp.json() == {"detail": "DB not ready"}
+    body = resp.json()
+    assert body["detail"] == "DB not ready"
+    assert body["request_id"] == resp.headers["X-Request-ID"]
     assert "secret-password" not in resp.text

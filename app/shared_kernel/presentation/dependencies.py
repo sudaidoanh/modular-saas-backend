@@ -16,6 +16,10 @@ from app.shared_kernel.domain.gateway_registry import get_company_context_resolv
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.cloud.factory import CloudServices, build_cloud_services
 from app.shared_kernel.infrastructure.mail.smtp_mail import SmtpMailAdapter
+from app.shared_kernel.infrastructure.observability.request_context import (
+    set_actor_email,
+    set_company_slug,
+)
 from app.shared_kernel.infrastructure.payment.sandbox_gateway import SandboxPaymentGateway
 from app.shared_kernel.infrastructure.security.jwt_service import decode_access_token
 from app.shared_kernel.infrastructure.security.principal_repository import (
@@ -60,14 +64,19 @@ def resolve_company_slug(
     )
 
 
-def get_company_context(slug: str = Depends(resolve_company_slug)) -> CompanyContext:
+def _load_company_context(slug: str) -> CompanyContext:
     try:
         ctx = get_company_context_resolver().get_company_by_slug(slug)
     except NotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     if ctx is None:
         raise HTTPException(status_code=404, detail=f"Company '{slug}' not found")
+    set_company_slug(ctx.slug)
     return ctx
+
+
+def get_company_context(slug: str = Depends(resolve_company_slug)) -> CompanyContext:
+    return _load_company_context(slug)
 
 
 def resolve_company_slug_with_query(
@@ -83,13 +92,7 @@ def resolve_company_slug_with_query(
 def get_company_context_with_query(
     slug: str = Depends(resolve_company_slug_with_query),
 ) -> CompanyContext:
-    try:
-        ctx = get_company_context_resolver().get_company_by_slug(slug)
-    except NotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    if ctx is None:
-        raise HTTPException(status_code=404, detail=f"Company '{slug}' not found")
-    return ctx
+    return _load_company_context(slug)
 
 
 def get_current_principal(authorization: str | None = Header(default=None)) -> AuthPrincipal:
@@ -106,6 +109,7 @@ def get_current_principal(authorization: str | None = Header(default=None)) -> A
         raise HTTPException(status_code=401, detail="User account no longer exists")
     if decoded.realm != principal.realm:
         raise HTTPException(status_code=401, detail="Token realm no longer matches account")
+    set_actor_email(principal.email)
     return principal
 
 

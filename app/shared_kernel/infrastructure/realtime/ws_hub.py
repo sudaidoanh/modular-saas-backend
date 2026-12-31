@@ -12,6 +12,8 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 from uuid import uuid4
 
+from app.shared_kernel.infrastructure.observability.request_context import get_request_id
+
 logger = logging.getLogger(__name__)
 
 MAX_CHANNEL_NOTIFICATIONS = 50
@@ -257,6 +259,10 @@ class RealtimeNotificationHub:
         exclude_roles: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         norm_severity = severity if severity in VALID_SEVERITIES else "info"
+        req_id = get_request_id()
+        meta = dict(metadata) if metadata else {}
+        if req_id is not None:
+            meta.setdefault("request_id", req_id)
         notification: dict[str, Any] = {
             "id": str(uuid4()),
             "channel": channel,
@@ -264,7 +270,8 @@ class RealtimeNotificationHub:
             "severity": norm_severity,
             "title": title,
             "message": message,
-            "metadata": dict(metadata) if metadata else {},
+            "metadata": meta,
+            "request_id": req_id,
             "read": False,
             "created_at": datetime.now(UTC).isoformat(),
         }

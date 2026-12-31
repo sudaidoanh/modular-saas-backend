@@ -20,6 +20,8 @@ class Settings(BaseSettings):
     )
 
     environment: str = "development"
+    log_level: str = "INFO"
+    log_format: str = "json"
     max_request_body_bytes: int = 2_097_152
     rate_limit_enabled: bool = True
     login_rate_limit_max: int = 10

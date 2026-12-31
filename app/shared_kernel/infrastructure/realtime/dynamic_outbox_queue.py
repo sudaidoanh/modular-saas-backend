@@ -16,12 +16,16 @@ from app.shared_kernel.domain.gateway_registry import (
     get_outbox_runtime_port,
 )
 from app.shared_kernel.infrastructure.config import get_settings
+from app.shared_kernel.infrastructure.observability.request_context import (
+    bind_request_context,
+    get_request_id,
+)
 from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
 
 logger = logging.getLogger(__name__)
 
 OutboxProcessor = Callable[[str, str | None], dict[str, int]]
-_OutboxJob = tuple[str, str | None, float]
+_OutboxJob = tuple[str, str | None, float, str | None]
 
 
 def _default_outbox_processor(company_slug: str, event_id: str | None) -> dict[str, int]:
@@ -246,14 +250,27 @@ class DynamicOutboxQueueManager:
         with self._lock:
             self._auto_dispatch_enabled = True
 
-    def dispatch_if_enabled(self, company_slug: str, event_id: str | None = None) -> str | None:
+    def dispatch_if_enabled(
+        self,
+        company_slug: str,
+        event_id: str | None = None,
+        *,
+        request_id: str | None = None,
+    ) -> str | None:
         with self._lock:
             if not self._auto_dispatch_enabled:
                 return None
-        return self.enqueue(company_slug, event_id)
+        return self.enqueue(company_slug, event_id, request_id=request_id)
 
-    def enqueue(self, company_slug: str, event_id: str | None = None) -> str:
+    def enqueue(
+        self,
+        company_slug: str,
+        event_id: str | None = None,
+        *,
+        request_id: str | None = None,
+    ) -> str:
         norm_slug = company_slug.strip().lower()
+        captured_request_id = request_id if request_id is not None else get_request_id()
         scaled_up_info: dict[str, Any] | None = None
 
         with self._lock:
@@ -299,7 +316,7 @@ class DynamicOutboxQueueManager:
             )
             self._total_dispatched += 1
             self._pending_jobs += 1
-            target.q.put((norm_slug, event_id, time.monotonic()))
+            target.q.put((norm_slug, event_id, time.monotonic(), captured_request_id))
             target_id = target.queue_id
 
         if scaled_up_info is not None:
@@ -432,7 +449,7 @@ class DynamicOutboxQueueManager:
                 partition.q.task_done()
                 break
 
-            company_slug, event_id, enqueued_monotonic = job
+            company_slug, event_id, enqueued_monotonic, job_request_id = job
             with self._lock:
                 partition.busy = True
                 partition.last_active_monotonic = time.monotonic()
@@ -441,64 +458,67 @@ class DynamicOutboxQueueManager:
             relayed = 0
             failed = 0
             dead_lettered = 0
-            try:
-                result = processor(company_slug, event_id)
-                relayed = int(result.get("relayed_count", 0))
-                failed = int(result.get("failed_count", 0))
-                dead_lettered = int(result.get("dead_lettered_count", 0))
-            except Exception:
-                failed = 1
-                logger.warning(
-                    "Outbox worker %s failed processing event for company=%s",
-                    partition.queue_id,
-                    company_slug,
-                    exc_info=True,
-                )
-            finally:
-                finished = time.monotonic()
-                latency_ms = max(0.0, (finished - enqueued_monotonic) * 1000.0)
-                with self._idle_cond:
-                    partition.busy = False
-                    partition.processed_count += 1
-                    partition.last_active_monotonic = finished
-                    self._latency_samples_ms.append(latency_ms)
-                    self._total_relayed += relayed
-                    self._total_failed += failed
-                    self._total_dead_lettered += dead_lettered
-                    self._pending_jobs = max(0, self._pending_jobs - 1)
-                    partition.q.task_done()
-                    if self._pending_jobs == 0:
-                        self._idle_cond.notify_all()
-
-            if relayed > 0:
-                notification_hub.publish_tenant(
-                    company_slug,
-                    "outbox.relayed",
-                    "Outbox Event Delivered",
-                    f"Relayed {relayed} transactional outbox event(s) via {partition.queue_id}.",
-                    severity="success",
-                    metadata={
-                        "relayed_count": relayed,
-                        "queue_id": partition.queue_id,
-                        "event_id": event_id,
-                    },
-                )
-            if dead_lettered > 0:
-                notification_hub.publish_tenant(
-                    company_slug,
-                    "outbox.dead_lettered",
-                    "Outbox Event Dead-Lettered",
-                    (
-                        f"{dead_lettered} outbox event(s) exhausted retry attempts and moved "
-                        "to dead-letter queue."
-                    ),
-                    severity="error",
-                    metadata={
-                        "dead_lettered_count": dead_lettered,
-                        "queue_id": partition.queue_id,
-                        "event_id": event_id,
-                    },
-                )
+            with bind_request_context(request_id=job_request_id, company_slug=company_slug):
+                try:
+                    result = processor(company_slug, event_id)
+                    relayed = int(result.get("relayed_count", 0))
+                    failed = int(result.get("failed_count", 0))
+                    dead_lettered = int(result.get("dead_lettered_count", 0))
+                    if relayed > 0:
+                        notification_hub.publish_tenant(
+                            company_slug,
+                            "outbox.relayed",
+                            "Outbox Event Delivered",
+                            (
+                                f"Relayed {relayed} transactional outbox event(s) "
+                                f"via {partition.queue_id}."
+                            ),
+                            severity="success",
+                            metadata={
+                                "relayed_count": relayed,
+                                "queue_id": partition.queue_id,
+                                "event_id": event_id,
+                            },
+                        )
+                    if dead_lettered > 0:
+                        notification_hub.publish_tenant(
+                            company_slug,
+                            "outbox.dead_lettered",
+                            "Outbox Event Dead-Lettered",
+                            (
+                                f"{dead_lettered} outbox event(s) exhausted retry attempts and "
+                                "moved to dead-letter queue."
+                            ),
+                            severity="error",
+                            metadata={
+                                "dead_lettered_count": dead_lettered,
+                                "queue_id": partition.queue_id,
+                                "event_id": event_id,
+                            },
+                        )
+                except Exception:
+                    failed = 1
+                    logger.warning(
+                        "Outbox worker %s failed processing event for company=%s",
+                        partition.queue_id,
+                        company_slug,
+                        exc_info=True,
+                    )
+                finally:
+                    finished = time.monotonic()
+                    latency_ms = max(0.0, (finished - enqueued_monotonic) * 1000.0)
+                    with self._idle_cond:
+                        partition.busy = False
+                        partition.processed_count += 1
+                        partition.last_active_monotonic = finished
+                        self._latency_samples_ms.append(latency_ms)
+                        self._total_relayed += relayed
+                        self._total_failed += failed
+                        self._total_dead_lettered += dead_lettered
+                        self._pending_jobs = max(0, self._pending_jobs - 1)
+                        partition.q.task_done()
+                        if self._pending_jobs == 0:
+                            self._idle_cond.notify_all()
 
 
 dynamic_outbox_queue = DynamicOutboxQueueManager()
