@@ -115,6 +115,8 @@ def validate_kanban_comment_body(body: str) -> str:
 
 
 def can_delete_kanban_task(role: Role | None, actor_email: str, created_by_email: str) -> bool:
+    if role is None or role == Role.MAINTENANCE_TECH:
+        return False
     if role in {Role.COMPANY_OWNER, Role.BRANCH_MANAGER}:
         return True
     return actor_email.strip().lower() == created_by_email.strip().lower()

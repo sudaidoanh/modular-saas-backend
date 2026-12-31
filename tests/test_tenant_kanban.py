@@ -5,7 +5,9 @@ from uuid import UUID, uuid4
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
+from app.organization.kanban.domain.rules import can_delete_kanban_task
 from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
+from app.shared_kernel.domain.constants import Role
 from app.shared_kernel.infrastructure.db.session import company_session, control_session
 from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
 from tests.conftest import login_as
@@ -512,8 +514,25 @@ def test_kanban_delete_rbac_and_maintenance_tech_read_only(client: TestClient) -
             },
         )
         assert tech_create.status_code == 201, tech_create.text
+        tech_uid = tech_create.json()["user_id"]
         tech_token = login_as(client, tech_email, password="TechPass123!")
         tech_h = _headers(tech_token, "kuro-group")
+
+        # Defense-in-depth domain rule check
+        assert can_delete_kanban_task(Role.MAINTENANCE_TECH, tech_email, tech_email) is False
+        assert can_delete_kanban_task(None, tech_email, tech_email) is False
+
+        # Maintenance tech is excluded from assignable team members
+        board_with_tech = client.get("/api/admin/kanban/board", headers=owner_h).json()
+        assert all(a["email"] != tech_email for a in board_with_tech["assignees"])
+        assert (
+            client.post(
+                "/api/admin/kanban/tasks",
+                headers=owner_h,
+                json={"title": "Assign tech blocked", "assignee_user_id": tech_uid},
+            ).status_code
+            == 404
+        )
 
         # Maintenance tech CAN read board & task detail
         assert client.get("/api/admin/kanban/board", headers=tech_h).status_code == 200
@@ -552,11 +571,17 @@ def test_kanban_delete_rbac_and_maintenance_tech_read_only(client: TestClient) -
             == 403
         )
 
-        # Owner deletes owner_task -> 200, then GET returns 404
+        # Owner deletes owner_task -> 200, audit recorded atomically, then GET returns 404
         owner_del = client.delete(f"/api/admin/kanban/tasks/{owner_task_id}", headers=owner_h)
         assert owner_del.status_code == 200, owner_del.text
         assert owner_del.json() == {"deleted": True, "id": owner_task_id}
         created_ids.remove(owner_task_id)
+        del_audit = client.get(
+            "/api/admin/audit/logs?action=kanban.task_deleted&page_size=20",
+            headers=owner_h,
+        )
+        assert del_audit.status_code == 200, del_audit.text
+        assert any(log["resource_id"] == owner_task_id for log in del_audit.json())
         assert (
             client.get(f"/api/admin/kanban/tasks/{owner_task_id}", headers=owner_h).status_code
             == 404

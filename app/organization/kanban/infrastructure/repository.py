@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import Connection, text
 
+from app.organization.audit.infrastructure.repository import SqlAlchemyAuditRepository
 from app.organization.kanban.domain.rules import KANBAN_TASK_STATUSES
 from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
@@ -88,7 +89,7 @@ class SqlAlchemyTenantKanbanRepository:
     @staticmethod
     def _assert_branch_exists(conn: Connection, branch_id: UUID) -> None:
         found = conn.execute(
-            text("SELECT id FROM branches WHERE id = :bid"),
+            text("SELECT id FROM branches WHERE id = :bid AND is_active = TRUE"),
             {"bid": branch_id},
         ).first()
         if found is None:
@@ -104,6 +105,8 @@ class SqlAlchemyTenantKanbanRepository:
                         "JOIN public.users u ON u.id = m.user_id "
                         "WHERE m.company_id = :cid "
                         "AND u.is_platform_admin = FALSE "
+                        "AND m.is_temp_maintenance = FALSE "
+                        "AND m.role <> 'maintenance_tech' "
                         "AND m.revoked_at IS NULL "
                         "AND (m.expires_at IS NULL OR m.expires_at > NOW()) "
                         "ORDER BY u.full_name ASC, u.email ASC"
@@ -133,6 +136,8 @@ class SqlAlchemyTenantKanbanRepository:
                         "JOIN public.users u ON u.id = m.user_id "
                         "WHERE m.company_id = :cid AND m.user_id = :uid "
                         "AND u.is_platform_admin = FALSE "
+                        "AND m.is_temp_maintenance = FALSE "
+                        "AND m.role <> 'maintenance_tech' "
                         "AND m.revoked_at IS NULL "
                         "AND (m.expires_at IS NULL OR m.expires_at > NOW())"
                     ),
@@ -243,7 +248,8 @@ class SqlAlchemyTenantKanbanRepository:
         self,
         ctx: CompanyContext,
         *,
-        principal: AuthPrincipal,
+        actor_email: str,
+        actor_role: str,
         title: str,
         description: str,
         status: str,
@@ -294,11 +300,27 @@ class SqlAlchemyTenantKanbanRepository:
                     "due_date": due_date,
                     "tags_json": json.dumps(tags),
                     "pos": next_pos,
-                    "creator_email": principal.email,
+                    "creator_email": actor_email,
                 },
             )
             created = self._fetch_task_row(conn, task_id)
             assert created is not None
+            SqlAlchemyAuditRepository().record_event(
+                ctx=ctx,
+                actor_email=actor_email,
+                actor_role=actor_role,
+                action="kanban.task_created",
+                resource_type="kanban_task",
+                resource_id=created["id"],
+                branch_id=branch_id,
+                metadata={
+                    "task_number": created["task_number"],
+                    "title": created["title"],
+                    "status": created["status"],
+                    "priority": created["priority"],
+                },
+                conn=conn,
+            )
         return created
 
     def get_task(self, ctx: CompanyContext, task_id: UUID) -> dict[str, Any]:
@@ -337,6 +359,8 @@ class SqlAlchemyTenantKanbanRepository:
         ctx: CompanyContext,
         task_id: UUID,
         *,
+        actor_email: str,
+        actor_role: str,
         version_lock: int,
         title: str | None = None,
         description: str | None = None,
@@ -436,16 +460,62 @@ class SqlAlchemyTenantKanbanRepository:
 
             updated = self._fetch_task_row(conn, task_id)
             assert updated is not None
+            SqlAlchemyAuditRepository().record_event(
+                ctx=ctx,
+                actor_email=actor_email,
+                actor_role=actor_role,
+                action="kanban.task_updated",
+                resource_type="kanban_task",
+                resource_id=updated["id"],
+                branch_id=UUID(updated["branch_id"]) if updated["branch_id"] else None,
+                metadata={
+                    "task_number": updated["task_number"],
+                    "status": updated["status"],
+                    "priority": updated["priority"],
+                    "version_lock": updated["version_lock"],
+                },
+                conn=conn,
+            )
         return updated, True
 
-    def delete_task(self, ctx: CompanyContext, task_id: UUID) -> dict[str, Any]:
+    def delete_task(
+        self,
+        ctx: CompanyContext,
+        task_id: UUID,
+        *,
+        actor_email: str,
+        actor_role: str,
+    ) -> dict[str, Any]:
         with company_session(ctx) as conn:
-            deleted = conn.execute(
-                text("DELETE FROM kanban_tasks WHERE id = :tid RETURNING id"),
-                {"tid": task_id},
-            ).first()
+            deleted = (
+                conn.execute(
+                    text(
+                        "DELETE FROM kanban_tasks WHERE id = :tid "
+                        "RETURNING id, task_number, title, branch_id"
+                    ),
+                    {"tid": task_id},
+                )
+                .mappings()
+                .first()
+            )
             if deleted is None:
                 raise NotFoundError(f"Kanban task '{task_id}' not found")
+            SqlAlchemyAuditRepository().record_event(
+                ctx=ctx,
+                actor_email=actor_email,
+                actor_role=actor_role,
+                action="kanban.task_deleted",
+                resource_type="kanban_task",
+                resource_id=str(task_id),
+                branch_id=(
+                    UUID(str(deleted["branch_id"])) if deleted["branch_id"] is not None else None
+                ),
+                metadata={
+                    "task_number": str(deleted["task_number"]),
+                    "title": str(deleted["title"]),
+                },
+                conn=conn,
+            )
         return {"deleted": True, "id": str(task_id)}
 
     def add_comment(

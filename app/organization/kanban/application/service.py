@@ -3,7 +3,6 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from app.organization.audit.infrastructure.repository import SqlAlchemyAuditRepository
 from app.organization.kanban.domain.rules import can_delete_kanban_task
 from app.organization.kanban.infrastructure.repository import SqlAlchemyTenantKanbanRepository
 from app.shared_kernel.domain.exceptions import ForbiddenRoleError, NotFoundError
@@ -12,13 +11,8 @@ from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
 
 
 class TenantKanbanApplicationService:
-    def __init__(
-        self,
-        repo: SqlAlchemyTenantKanbanRepository | None = None,
-        audit: SqlAlchemyAuditRepository | None = None,
-    ) -> None:
+    def __init__(self, repo: SqlAlchemyTenantKanbanRepository | None = None) -> None:
         self._repo = repo or SqlAlchemyTenantKanbanRepository()
-        self._audit = audit or SqlAlchemyAuditRepository()
 
     @staticmethod
     def _actor_role_str(principal: AuthPrincipal, ctx: CompanyContext) -> str:
@@ -69,7 +63,8 @@ class TenantKanbanApplicationService:
 
         task = self._repo.create_task(
             ctx,
-            principal=principal,
+            actor_email=principal.email,
+            actor_role=self._actor_role_str(principal, ctx),
             title=title,
             description=description,
             status=status,
@@ -80,21 +75,6 @@ class TenantKanbanApplicationService:
             branch_id=branch_id,
             due_date=due_date,
             tags=tags,
-        )
-        self._audit.record_event(
-            ctx=ctx,
-            actor_email=principal.email,
-            actor_role=self._actor_role_str(principal, ctx),
-            action="kanban.task_created",
-            resource_type="kanban_task",
-            resource_id=task["id"],
-            branch_id=UUID(task["branch_id"]) if task["branch_id"] else None,
-            metadata={
-                "task_number": task["task_number"],
-                "title": task["title"],
-                "status": task["status"],
-                "priority": task["priority"],
-            },
         )
         notification_hub.publish_tenant(
             ctx.slug,
@@ -147,6 +127,8 @@ class TenantKanbanApplicationService:
         task, changed = self._repo.update_task(
             ctx,
             task_id,
+            actor_email=principal.email,
+            actor_role=self._actor_role_str(principal, ctx),
             version_lock=version_lock,
             title=title,
             description=description,
@@ -166,21 +148,6 @@ class TenantKanbanApplicationService:
         if not changed:
             return task
 
-        self._audit.record_event(
-            ctx=ctx,
-            actor_email=principal.email,
-            actor_role=self._actor_role_str(principal, ctx),
-            action="kanban.task_updated",
-            resource_type="kanban_task",
-            resource_id=task["id"],
-            branch_id=UUID(task["branch_id"]) if task["branch_id"] else None,
-            metadata={
-                "task_number": task["task_number"],
-                "status": task["status"],
-                "priority": task["priority"],
-                "version_lock": task["version_lock"],
-            },
-        )
         notification_hub.publish_tenant(
             ctx.slug,
             "kanban.task_updated",
@@ -207,18 +174,12 @@ class TenantKanbanApplicationService:
             raise ForbiddenRoleError(
                 "Only company owners, branch managers, or the task creator can delete this task"
             )
-        result = self._repo.delete_task(ctx, task_id)
-        self._audit.record_event(
-            ctx=ctx,
+        return self._repo.delete_task(
+            ctx,
+            task_id,
             actor_email=principal.email,
             actor_role=self._actor_role_str(principal, ctx),
-            action="kanban.task_deleted",
-            resource_type="kanban_task",
-            resource_id=str(task_id),
-            branch_id=UUID(task["branch_id"]) if task["branch_id"] else None,
-            metadata={"task_number": task["task_number"], "title": task["title"]},
         )
-        return result
 
     def add_comment(
         self,
