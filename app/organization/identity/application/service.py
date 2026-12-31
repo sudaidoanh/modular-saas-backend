@@ -4,10 +4,7 @@ import logging
 from typing import Any
 from uuid import UUID
 
-from app.organization.audit.infrastructure.repository import (
-    SqlAlchemyAuditRepository,
-    SqlAlchemyOutboxRepository,
-)
+from app.organization.audit.public import record_audit_event
 from app.organization.identity.infrastructure.repository import (
     SqlAlchemyIdentityRepository,
     serialize_principal,
@@ -32,12 +29,8 @@ class IdentityApplicationService:
     def __init__(
         self,
         identity: SqlAlchemyIdentityRepository | None = None,
-        audit: SqlAlchemyAuditRepository | None = None,
-        outbox: SqlAlchemyOutboxRepository | None = None,
     ) -> None:
         self._identity = identity or SqlAlchemyIdentityRepository()
-        self._audit = audit or SqlAlchemyAuditRepository()
-        self._outbox = outbox or SqlAlchemyOutboxRepository()
 
     def login(
         self,
@@ -166,8 +159,6 @@ class IdentityApplicationService:
             member=member,
             subject=subject,
             body_text=body_text,
-            audit_repo=self._audit,
-            outbox_repo=self._outbox,
         )
         notification_hub.publish_tenant(
             ctx.slug,
@@ -203,8 +194,8 @@ class IdentityApplicationService:
         )
         actor_role = principal.role_for_company(ctx.slug)
         member_branch_uuid = UUID(str(member["branch_id"])) if member["branch_id"] else None
-        self._audit.record_event(
-            ctx=ctx,
+        record_audit_event(
+            ctx,
             actor_email=principal.email,
             actor_role=actor_role.value if actor_role else "",
             action="team.update",
@@ -228,8 +219,8 @@ class IdentityApplicationService:
     ) -> None:
         self._identity.remove_member(ctx, principal.user_id, target_user_id)
         actor_role = principal.role_for_company(ctx.slug)
-        self._audit.record_event(
-            ctx=ctx,
+        record_audit_event(
+            ctx,
             actor_email=principal.email,
             actor_role=actor_role.value if actor_role else "",
             action="team.revoke",

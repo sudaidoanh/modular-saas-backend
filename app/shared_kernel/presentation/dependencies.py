@@ -5,7 +5,6 @@ from urllib.parse import urlparse
 
 from fastapi import Depends, Header, HTTPException, Query, Request
 
-from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
 from app.shared_kernel.domain.constants import (
     RESERVED_SUBDOMAINS,
     AuthRealm,
@@ -13,6 +12,7 @@ from app.shared_kernel.domain.constants import (
     Permission,
 )
 from app.shared_kernel.domain.exceptions import AuthenticationError, NotFoundError
+from app.shared_kernel.domain.gateway_registry import get_company_context_resolver
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.cloud.factory import CloudServices, build_cloud_services
 from app.shared_kernel.infrastructure.mail.smtp_mail import SmtpMailAdapter
@@ -62,9 +62,12 @@ def resolve_company_slug(
 
 def get_company_context(slug: str = Depends(resolve_company_slug)) -> CompanyContext:
     try:
-        return SqlAlchemyCompanyRepository().get_active_company_by_slug(slug)
+        ctx = get_company_context_resolver().get_company_by_slug(slug)
     except NotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if ctx is None:
+        raise HTTPException(status_code=404, detail=f"Company '{slug}' not found")
+    return ctx
 
 
 def resolve_company_slug_with_query(
@@ -81,9 +84,12 @@ def get_company_context_with_query(
     slug: str = Depends(resolve_company_slug_with_query),
 ) -> CompanyContext:
     try:
-        return SqlAlchemyCompanyRepository().get_active_company_by_slug(slug)
+        ctx = get_company_context_resolver().get_company_by_slug(slug)
     except NotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if ctx is None:
+        raise HTTPException(status_code=404, detail=f"Company '{slug}' not found")
+    return ctx
 
 
 def get_current_principal(authorization: str | None = Header(default=None)) -> AuthPrincipal:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -87,6 +88,46 @@ class SqlAlchemyCompanyRepository:
                 enabled_modules=modules,
                 owner_email=str(row["owner_email"]),
             )
+
+    def get_companies_by_ids(
+        self,
+        company_ids: Sequence[UUID],
+        *,
+        conn: Connection | None = None,
+    ) -> dict[UUID, dict[str, Any]]:
+        unique_ids = list(dict.fromkeys(company_ids))
+        if not unique_ids:
+            return {}
+
+        def _query(active_conn: Connection) -> dict[UUID, dict[str, Any]]:
+            rows = (
+                active_conn.execute(
+                    text(
+                        "SELECT id, slug, name, industry, schema_name, owner_email, status "
+                        "FROM public.companies WHERE id = ANY(:ids)"
+                    ),
+                    {"ids": unique_ids},
+                )
+                .mappings()
+                .all()
+            )
+            return {
+                UUID(str(r["id"])): {
+                    "id": str(r["id"]),
+                    "slug": str(r["slug"]),
+                    "name": str(r["name"]),
+                    "industry": str(r["industry"]),
+                    "schema_name": str(r["schema_name"]),
+                    "owner_email": str(r["owner_email"]),
+                    "status": str(r["status"]),
+                }
+                for r in rows
+            }
+
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)
 
     def list_companies(self) -> list[dict[str, Any]]:
         with control_session() as conn:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from uuid import UUID
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,19 +19,28 @@ from app.modules.commerce.presentation.router import router as commerce_router
 from app.modules.hrm.presentation.router import router as hrm_router
 from app.modules.inventory.presentation.router import router as inventory_router
 from app.modules.lookup.presentation.router import router as lookup_router
+from app.organization.audit import public as audit_public
 from app.organization.audit.presentation.router import router as audit_router
 from app.organization.audit.presentation.ws_router import router as audit_ws_router
 from app.organization.branches.presentation.router import router as branches_router
 from app.organization.customer_portal.presentation.router import router as customer_portal_router
+from app.organization.identity import public as identity_public
 from app.organization.identity.presentation.router import router as identity_router
 from app.organization.isolation.presentation.router import router as isolation_router
 from app.organization.kanban.presentation.router import router as kanban_router
 from app.organization.maintenance.presentation.router import router as maintenance_router
 from app.organization.messaging.presentation.router import router as messaging_router
 from app.organization.workspace.presentation.router import router as workspace_router
+from app.platform.companies import public as companies_public
 from app.platform.presentation.router import router as platform_router
 from app.platform.presentation.ws_router import router as platform_ws_router
 from app.platform.support.presentation.router import router as platform_support_router
+from app.shared_kernel.domain.gateway_registry import (
+    register_company_context_resolver,
+    register_outbox_runtime_port,
+    register_principal_lookup_port,
+)
+from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.config import get_settings, validate_production_security
 from app.shared_kernel.infrastructure.realtime.dynamic_outbox_queue import dynamic_outbox_queue
 from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
@@ -170,9 +180,53 @@ class MaxBodySizeMiddleware:
         await self.app(scope, replay_receive, send)
 
 
+class _CompaniesContextResolverAdapter:
+    def get_company_by_slug(self, slug: str) -> CompanyContext | None:
+        return companies_public.get_company_by_slug(slug)
+
+    def list_active_company_slugs(self) -> list[str]:
+        return [str(c["slug"]) for c in companies_public.list_active_companies()]
+
+
+class _AuditOutboxRuntimeAdapter:
+    def process_single_event(self, company_ctx: CompanyContext, event_id: UUID) -> bool:
+        return audit_public.process_single_outbox_event(company_ctx, event_id)
+
+    def process_pending_events(self, company_ctx: CompanyContext, limit: int) -> int:
+        return audit_public.process_pending_outbox(company_ctx, limit=limit)
+
+    def relay_pending_events(
+        self,
+        company_ctx: CompanyContext,
+        *,
+        max_batch: int = 10,
+        retry_backoff_seconds: int = 30,
+        target_event_id: str | None = None,
+    ) -> dict[str, int]:
+        return audit_public.relay_outbox_events(
+            company_ctx,
+            max_batch=max_batch,
+            retry_backoff_seconds=retry_backoff_seconds,
+            target_event_id=target_event_id,
+        )
+
+
+class _IdentityPrincipalLookupAdapter:
+    def load_principal_by_user_id(self, user_id: UUID) -> AuthPrincipal | None:
+        return identity_public.load_principal_by_user_id(user_id)
+
+
+def wire_shared_kernel_gateways() -> None:
+    """Bind shared_kernel runtime ports to bounded-context public gateways (once at startup)."""
+    register_company_context_resolver(_CompaniesContextResolverAdapter())
+    register_outbox_runtime_port(_AuditOutboxRuntimeAdapter())
+    register_principal_lookup_port(_IdentityPrincipalLookupAdapter())
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     validate_production_security(get_settings())
+    wire_shared_kernel_gateways()
     bootstrap_and_seed()
     notification_hub.bind_loop(asyncio.get_running_loop())
     dynamic_outbox_queue.start()
@@ -186,6 +240,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 def create_app() -> FastAPI:
     settings = get_settings()
     validate_production_security(settings)
+    wire_shared_kernel_gateways()
     is_prod = settings.environment.strip().lower() == "production"
 
     app = FastAPI(

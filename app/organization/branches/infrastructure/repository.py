@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-import json
+from collections.abc import Sequence
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import Connection, RowMapping, text
+from sqlalchemy import Connection, func, insert, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 
+from app.organization.branches.infrastructure.models import BranchModel
 from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError, ValidationError
 from app.shared_kernel.domain.rules import (
     BRANCH_TRANSLATION_FIELDS,
@@ -14,55 +16,46 @@ from app.shared_kernel.domain.rules import (
     parse_translations_json,
 )
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.session import company_session
-
-_BRANCH_COLUMNS = (
-    "id, code, name, city, address, description, manager_name, is_headquarters, is_active, "
-    "translations_json, version_lock, created_at"
-)
 
 
 class SqlAlchemyBranchRepository:
     @staticmethod
-    def _serialize_branch(row: RowMapping) -> dict[str, Any]:
+    def _serialize_branch(model: BranchModel) -> dict[str, Any]:
         return {
-            "id": str(row["id"]),
-            "code": str(row["code"]),
-            "name": str(row["name"]),
-            "city": str(row["city"]),
-            "address": str(row["address"]),
-            "description": str(row["description"] or ""),
-            "manager_name": str(row["manager_name"]),
-            "is_headquarters": bool(row["is_headquarters"]),
-            "is_active": bool(row["is_active"]),
-            "translations": parse_translations_json(row["translations_json"]),
-            "version_lock": int(row["version_lock"]),
-            "created_at": row["created_at"].isoformat(),
+            "id": str(model.id),
+            "code": str(model.code),
+            "name": str(model.name),
+            "city": str(model.city),
+            "address": str(model.address),
+            "description": str(model.description or ""),
+            "manager_name": str(model.manager_name),
+            "is_headquarters": bool(model.is_headquarters),
+            "is_active": bool(model.is_active),
+            "translations": parse_translations_json(model.translations_json),
+            "version_lock": int(model.version_lock),
+            "created_at": model.created_at.isoformat(),
         }
 
     @staticmethod
-    def _get_branch_or_404(conn: Connection, branch_id: UUID) -> RowMapping:
-        row = (
-            conn.execute(
-                text(f"SELECT {_BRANCH_COLUMNS} FROM branches WHERE id = :id"),
-                {"id": branch_id},
-            )
-            .mappings()
-            .first()
-        )
-        if not row:
+    def _get_branch_or_404(conn: Connection, branch_id: UUID) -> BranchModel:
+        model = orm_session(conn).scalar(select(BranchModel).where(BranchModel.id == branch_id))
+        if model is None:
             raise NotFoundError(f"Branch '{branch_id}' not found")
-        return row
+        return model
 
     @staticmethod
-    def _assert_can_deactivate(conn: Connection, branch: RowMapping, branch_id: UUID) -> None:
-        if bool(branch["is_headquarters"]):
+    def _assert_can_deactivate(conn: Connection, branch: BranchModel, branch_id: UUID) -> None:
+        if bool(branch.is_headquarters):
             raise ValidationError("Headquarters branch cannot be archived")
         other_active = int(
-            conn.execute(
-                text("SELECT COUNT(*) FROM branches WHERE is_active = TRUE AND id <> :id"),
-                {"id": branch_id},
-            ).scalar_one()
+            orm_session(conn).scalar(
+                select(func.count())
+                .select_from(BranchModel)
+                .where(BranchModel.is_active.is_(True), BranchModel.id != branch_id)
+            )
+            or 0
         )
         if other_active == 0:
             raise ValidationError("Cannot archive the last active branch")
@@ -71,19 +64,103 @@ class SqlAlchemyBranchRepository:
         with company_session(ctx) as conn:
             return self._serialize_branch(self._get_branch_or_404(conn, branch_id))
 
-    def list_branches(self, ctx: CompanyContext) -> list[dict[str, Any]]:
-        with company_session(ctx) as conn:
-            rows = (
-                conn.execute(
-                    text(
-                        f"SELECT {_BRANCH_COLUMNS} FROM branches "
-                        "ORDER BY is_headquarters DESC, created_at ASC"
-                    )
-                )
-                .mappings()
+    def get_branch_by_id(
+        self,
+        ctx: CompanyContext,
+        branch_id: UUID,
+        *,
+        conn: Connection | None = None,
+    ) -> dict[str, Any] | None:
+        def _query(active_conn: Connection) -> dict[str, Any] | None:
+            model = orm_session(active_conn).scalar(
+                select(BranchModel).where(BranchModel.id == branch_id)
+            )
+            return self._serialize_branch(model) if model is not None else None
+
+        if conn is not None:
+            return _query(conn)
+        with company_session(ctx) as session_conn:
+            return _query(session_conn)
+
+    def get_branches_by_ids(
+        self,
+        ctx: CompanyContext,
+        branch_ids: Sequence[UUID],
+        *,
+        conn: Connection | None = None,
+    ) -> dict[UUID, dict[str, Any]]:
+        unique_ids = list(dict.fromkeys(branch_ids))
+        if not unique_ids:
+            return {}
+
+        def _query(active_conn: Connection) -> dict[UUID, dict[str, Any]]:
+            models = (
+                orm_session(active_conn)
+                .scalars(select(BranchModel).where(BranchModel.id.in_(unique_ids)))
                 .all()
             )
-            return [self._serialize_branch(r) for r in rows]
+            return {model.id: self._serialize_branch(model) for model in models}
+
+        if conn is not None:
+            return _query(conn)
+        with company_session(ctx) as session_conn:
+            return _query(session_conn)
+
+    def list_branches(self, ctx: CompanyContext) -> list[dict[str, Any]]:
+        with company_session(ctx) as conn:
+            models = (
+                orm_session(conn)
+                .scalars(
+                    select(BranchModel).order_by(
+                        BranchModel.is_headquarters.desc(),
+                        BranchModel.created_at.asc(),
+                    )
+                )
+                .all()
+            )
+            return [self._serialize_branch(m) for m in models]
+
+    def list_active_branches(
+        self,
+        ctx: CompanyContext,
+        *,
+        conn: Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        def _query(active_conn: Connection) -> list[dict[str, Any]]:
+            models = (
+                orm_session(active_conn)
+                .scalars(
+                    select(BranchModel)
+                    .where(BranchModel.is_active.is_(True))
+                    .order_by(
+                        BranchModel.is_headquarters.desc(),
+                        BranchModel.created_at.asc(),
+                    )
+                )
+                .all()
+            )
+            return [self._serialize_branch(m) for m in models]
+
+        if conn is not None:
+            return _query(conn)
+        with company_session(ctx) as session_conn:
+            return _query(session_conn)
+
+    def count_branches(
+        self,
+        ctx: CompanyContext,
+        *,
+        conn: Connection | None = None,
+    ) -> int:
+        def _query(active_conn: Connection) -> int:
+            return int(
+                orm_session(active_conn).scalar(select(func.count()).select_from(BranchModel)) or 0
+            )
+
+        if conn is not None:
+            return _query(conn)
+        with company_session(ctx) as session_conn:
+            return _query(session_conn)
 
     def list_branches_paginated(
         self,
@@ -94,45 +171,45 @@ class SqlAlchemyBranchRepository:
         page: int = 1,
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
-        where_clauses = ["1=1"]
-        params: dict[str, Any] = {}
+        stmt = select(BranchModel)
+        count_stmt = select(func.count()).select_from(BranchModel)
+
         clean_q = q.strip() if q else ""
         if clean_q:
             pattern = f"%{clean_q}%"
-            where_clauses.append("(name ILIKE :q_name OR code ILIKE :q_code OR city ILIKE :q_city)")
-            params["q_name"] = pattern
-            params["q_code"] = pattern
-            params["q_city"] = pattern
+            q_cond = or_(
+                BranchModel.name.ilike(pattern),
+                BranchModel.code.ilike(pattern),
+                BranchModel.city.ilike(pattern),
+            )
+            stmt = stmt.where(q_cond)
+            count_stmt = count_stmt.where(q_cond)
+
         clean_status = status.strip().lower() if status else ""
         if clean_status:
             if clean_status == "active":
-                where_clauses.append("is_active = TRUE")
+                stmt = stmt.where(BranchModel.is_active.is_(True))
+                count_stmt = count_stmt.where(BranchModel.is_active.is_(True))
             elif clean_status in {"inactive", "archived"}:
-                where_clauses.append("is_active = FALSE")
+                stmt = stmt.where(BranchModel.is_active.is_(False))
+                count_stmt = count_stmt.where(BranchModel.is_active.is_(False))
             else:
-                where_clauses.append("1=0")
+                return [], 0
 
-        where_sql = "WHERE " + " AND ".join(where_clauses)
         offset = (page - 1) * page_size
         with company_session(ctx) as conn:
-            total_count = int(
-                conn.execute(
-                    text(f"SELECT COUNT(*) FROM branches {where_sql}"), params
-                ).scalar_one()
-            )
-            rows = (
-                conn.execute(
-                    text(
-                        f"SELECT {_BRANCH_COLUMNS} FROM branches {where_sql} "
-                        "ORDER BY is_headquarters DESC, created_at ASC, id ASC "
-                        "LIMIT :limit_val OFFSET :offset_val"
-                    ),
-                    {**params, "limit_val": page_size, "offset_val": offset},
+            db = orm_session(conn)
+            total_count = int(db.scalar(count_stmt) or 0)
+            models = db.scalars(
+                stmt.order_by(
+                    BranchModel.is_headquarters.desc(),
+                    BranchModel.created_at.asc(),
+                    BranchModel.id.asc(),
                 )
-                .mappings()
-                .all()
-            )
-            return [self._serialize_branch(r) for r in rows], total_count
+                .limit(page_size)
+                .offset(offset)
+            ).all()
+            return [self._serialize_branch(m) for m in models], total_count
 
     def create_branch(self, ctx: CompanyContext, data: dict[str, Any]) -> dict[str, Any]:
         bid = uuid4()
@@ -142,35 +219,33 @@ class SqlAlchemyBranchRepository:
         )
         try:
             with company_session(ctx) as conn:
+                db = orm_session(conn)
                 current_count = int(
-                    conn.execute(
-                        text("SELECT COUNT(*) FROM branches WHERE is_active = TRUE")
-                    ).scalar_one()
+                    db.scalar(
+                        select(func.count())
+                        .select_from(BranchModel)
+                        .where(BranchModel.is_active.is_(True))
+                    )
+                    or 0
                 )
                 if current_count >= ctx.max_branches:
                     raise ValidationError(
                         f"Branch limit reached ({ctx.max_branches}) for plan '{ctx.plan_code}'. "
                         "Upgrade your subscription plan to add more branches."
                     )
-                conn.execute(
-                    text(
-                        "INSERT INTO branches (id, company_id, code, name, city, address, "
-                        "description, manager_name, is_headquarters, translations_json) "
-                        "VALUES (:id, :cid, :code, :name, :city, :addr, :desc, :mgr, :hq, "
-                        "CAST(:trans AS jsonb))"
-                    ),
-                    {
-                        "id": bid,
-                        "cid": ctx.company_id,
-                        "code": str(data["code"]).strip().upper(),
-                        "name": str(data["name"]).strip(),
-                        "city": str(data.get("city", "")).strip(),
-                        "addr": str(data.get("address", "")).strip(),
-                        "desc": clean_desc,
-                        "mgr": str(data.get("manager_name", "")).strip(),
-                        "hq": bool(data.get("is_headquarters", False)),
-                        "trans": json.dumps(normalized_translations),
-                    },
+                db.execute(
+                    insert(BranchModel).values(
+                        id=bid,
+                        company_id=ctx.company_id,
+                        code=str(data["code"]).strip().upper(),
+                        name=str(data["name"]).strip(),
+                        city=str(data.get("city", "")).strip(),
+                        address=str(data.get("address", "")).strip(),
+                        description=clean_desc,
+                        manager_name=str(data.get("manager_name", "")).strip(),
+                        is_headquarters=bool(data.get("is_headquarters", False)),
+                        translations_json=normalized_translations,
+                    )
                 )
         except IntegrityError as exc:
             raise ConflictError(f"Branch code '{data['code']}' already exists") from exc
@@ -187,15 +262,19 @@ class SqlAlchemyBranchRepository:
         self, ctx: CompanyContext, branch_id: UUID, data: dict[str, Any]
     ) -> dict[str, Any]:
         with company_session(ctx) as conn:
+            db = orm_session(conn)
             existing = self._get_branch_or_404(conn, branch_id)
 
             if data.get("is_active") is False:
                 self._assert_can_deactivate(conn, existing, branch_id)
-            elif data.get("is_active") is True and not bool(existing["is_active"]):
+            elif data.get("is_active") is True and not bool(existing.is_active):
                 active_count = int(
-                    conn.execute(
-                        text("SELECT COUNT(*) FROM branches WHERE is_active = TRUE")
-                    ).scalar_one()
+                    db.scalar(
+                        select(func.count())
+                        .select_from(BranchModel)
+                        .where(BranchModel.is_active.is_(True))
+                    )
+                    or 0
                 )
                 if active_count >= ctx.max_branches:
                     raise ValidationError(
@@ -203,78 +282,55 @@ class SqlAlchemyBranchRepository:
                         "Upgrade your subscription plan to add more branches."
                     )
 
-            set_clauses: list[str] = []
-            params: dict[str, Any] = {"branch_id": branch_id}
-
+            values: dict[str, Any] = {}
             if data.get("name") is not None:
                 clean_name = str(data["name"]).strip()
                 if len(clean_name) < 2:
                     raise ValidationError("Branch name must be at least 2 characters")
-                set_clauses.append("name = :name_val")
-                params["name_val"] = clean_name
+                values["name"] = clean_name
 
-            for col, param_name in (
-                ("city", "city_val"),
-                ("address", "addr_val"),
-                ("description", "desc_val"),
-                ("manager_name", "mgr_val"),
-            ):
+            for col in ("city", "address", "description", "manager_name"):
                 if data.get(col) is not None:
-                    set_clauses.append(f"{col} = :{param_name}")
-                    params[param_name] = str(data[col]).strip()
+                    values[col] = str(data[col]).strip()
 
             if data.get("is_active") is not None:
                 if not isinstance(data["is_active"], bool):
                     raise ValidationError("is_active must be a boolean")
-                set_clauses.append("is_active = :active_val")
-                params["active_val"] = data["is_active"]
+                values["is_active"] = data["is_active"]
 
             if "translations" in data and data["translations"] is not None:
-                norm_trans = normalize_translations(data["translations"], BRANCH_TRANSLATION_FIELDS)
-                set_clauses.append("translations_json = CAST(:trans_val AS jsonb)")
-                params["trans_val"] = json.dumps(norm_trans)
+                values["translations_json"] = normalize_translations(
+                    data["translations"], BRANCH_TRANSLATION_FIELDS
+                )
 
             expected_version = data.get("version_lock")
-            if not set_clauses:
-                if expected_version is not None and int(existing["version_lock"]) != int(
+            if not values:
+                if expected_version is not None and int(existing.version_lock) != int(
                     expected_version
                 ):
                     raise ConflictError(
                         f"Stale record version: expected v{expected_version}, "
-                        f"current v{int(existing['version_lock'])} — reload and retry"
+                        f"current v{int(existing.version_lock)} — reload and retry"
                     )
                 return self._serialize_branch(existing)
 
-            set_clauses.append("version_lock = version_lock + 1")
-            where_sql = "WHERE id = :branch_id"
+            stmt = update(BranchModel).where(BranchModel.id == branch_id)
             if expected_version is not None:
-                where_sql += " AND version_lock = :expected_version"
-                params["expected_version"] = int(expected_version)
-
-            updated = (
-                conn.execute(
-                    text(
-                        f"UPDATE branches SET {', '.join(set_clauses)} "
-                        f"{where_sql} RETURNING {_BRANCH_COLUMNS}"
-                    ),
-                    params,
+                stmt = stmt.where(BranchModel.version_lock == int(expected_version))
+            updated = db.scalar(
+                stmt.values(**values, version_lock=BranchModel.version_lock + 1).returning(
+                    BranchModel
                 )
-                .mappings()
-                .first()
             )
-            if not updated:
-                current_row = (
-                    conn.execute(
-                        text("SELECT version_lock FROM branches WHERE id = :branch_id"),
-                        {"branch_id": branch_id},
-                    )
-                    .mappings()
-                    .first()
+
+            if updated is None:
+                current_version = db.scalar(
+                    select(BranchModel.version_lock).where(BranchModel.id == branch_id)
                 )
-                if current_row:
+                if current_version is not None:
                     raise ConflictError(
                         f"Stale record version: expected v{expected_version}, "
-                        f"current v{int(current_row['version_lock'])} — reload and retry"
+                        f"current v{int(current_version)} — reload and retry"
                     )
                 raise NotFoundError(f"Branch '{branch_id}' not found")
             return self._serialize_branch(updated)
@@ -284,27 +340,78 @@ class SqlAlchemyBranchRepository:
             branch = self._get_branch_or_404(conn, branch_id)
             self._assert_can_deactivate(conn, branch, branch_id)
             archived = (
-                conn.execute(
-                    text(
-                        f"UPDATE branches SET is_active = FALSE, version_lock = version_lock + 1 "
-                        f"WHERE id = :id RETURNING {_BRANCH_COLUMNS}"
-                    ),
-                    {"id": branch_id},
+                orm_session(conn)
+                .scalars(
+                    update(BranchModel)
+                    .where(BranchModel.id == branch_id)
+                    .values(is_active=False, version_lock=BranchModel.version_lock + 1)
+                    .returning(BranchModel)
                 )
-                .mappings()
                 .one()
             )
             return self._serialize_branch(archived)
 
-    def get_default_branch_id(self, ctx: CompanyContext) -> UUID:
-        with company_session(ctx) as conn:
-            row = conn.execute(
-                text(
-                    "SELECT id FROM branches "
-                    "WHERE is_active = TRUE "
-                    "ORDER BY is_headquarters DESC, created_at ASC LIMIT 1"
+    def get_default_branch(
+        self,
+        ctx: CompanyContext,
+        *,
+        conn: Connection | None = None,
+    ) -> dict[str, Any] | None:
+        def _query(active_conn: Connection) -> dict[str, Any] | None:
+            model = orm_session(active_conn).scalar(
+                select(BranchModel)
+                .where(BranchModel.is_active.is_(True))
+                .order_by(BranchModel.is_headquarters.desc(), BranchModel.created_at.asc())
+                .limit(1)
+            )
+            return self._serialize_branch(model) if model is not None else None
+
+        if conn is not None:
+            return _query(conn)
+        with company_session(ctx) as session_conn:
+            return _query(session_conn)
+
+    def ensure_default_branch(
+        self,
+        ctx: CompanyContext,
+        *,
+        conn: Connection | None = None,
+    ) -> dict[str, Any]:
+        def _ensure(active_conn: Connection) -> dict[str, Any]:
+            existing = self.get_default_branch(ctx, conn=active_conn)
+            if existing is not None:
+                return existing
+
+            bid = uuid4()
+            orm_session(active_conn).execute(
+                pg_insert(BranchModel)
+                .values(
+                    id=bid,
+                    company_id=ctx.company_id,
+                    code="HQ",
+                    name=f"{ctx.name} HQ",
+                    city="",
+                    address="",
+                    description="",
+                    manager_name="",
+                    is_headquarters=True,
+                    is_active=True,
+                    translations_json={},
                 )
-            ).first()
-            if not row:
+                .on_conflict_do_nothing(index_elements=[BranchModel.code])
+            )
+            ensured = self.get_default_branch(ctx, conn=active_conn)
+            if ensured is None:
                 raise ValidationError("Company has no active branches configured")
-            return UUID(str(row[0]))
+            return ensured
+
+        if conn is not None:
+            return _ensure(conn)
+        with company_session(ctx) as session_conn:
+            return _ensure(session_conn)
+
+    def get_default_branch_id(self, ctx: CompanyContext) -> UUID:
+        default = self.get_default_branch(ctx)
+        if default is None:
+            raise ValidationError("Company has no active branches configured")
+        return UUID(str(default["id"]))

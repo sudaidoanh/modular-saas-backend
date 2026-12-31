@@ -96,7 +96,8 @@ def owner_company_read_session(company_ctx: CompanyContext) -> Iterator[Connecti
                 f"Fail-closed: app.current_company_id mismatch ({active_cid})"
             )
 
-        yield conn
+        translated_conn = conn.execution_options(schema_translate_map={"tenant": safe_schema})
+        yield translated_conn
 
 
 @contextmanager
@@ -152,7 +153,8 @@ def company_read_only_session(company_ctx: CompanyContext) -> Iterator[Connectio
                 f"Fail-closed: expected transaction_read_only='on', got {tx_ro!r}"
             )
 
-        yield conn
+        translated_conn = conn.execution_options(schema_translate_map={"tenant": safe_schema})
+        yield translated_conn
 
 
 @contextmanager
@@ -190,11 +192,12 @@ def company_session(company_ctx: CompanyContext) -> Iterator[Connection]:
                 f"Fail-closed: app.current_company_id mismatch ({active_cid})"
             )
 
-        conn.info["pending_outbox_dispatches"] = pending_dispatches
+        translated_conn = conn.execution_options(schema_translate_map={"tenant": safe_schema})
+        translated_conn.info["pending_outbox_dispatches"] = pending_dispatches
         try:
-            yield conn
+            yield translated_conn
         finally:
-            conn.info.pop("pending_outbox_dispatches", None)
+            translated_conn.info.pop("pending_outbox_dispatches", None)
 
     if pending_dispatches:
         from app.shared_kernel.infrastructure.realtime.dynamic_outbox_queue import (

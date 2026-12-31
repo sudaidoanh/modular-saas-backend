@@ -1,15 +1,17 @@
 from __future__ import annotations
 
-import json
 import logging
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import Connection, text
+from sqlalchemy import Connection, func, insert, or_, select, update
 
+from app.organization.audit.infrastructure.models import AuditLogModel, OutboxEventModel
+from app.organization.branches.public import get_branches_by_ids
 from app.shared_kernel.domain.exceptions import ValidationError
 from app.shared_kernel.domain.ports import MailPort
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.session import company_session
 from app.shared_kernel.infrastructure.realtime.dynamic_outbox_queue import dynamic_outbox_queue
 
@@ -21,6 +23,45 @@ def _parse_uuid(value: str, field_name: str) -> UUID:
         return UUID(value)
     except ValueError as exc:
         raise ValidationError(f"Invalid {field_name}: '{value}'") from exc
+
+
+def _serialize_audit(
+    model: AuditLogModel,
+    *,
+    include_branch_name: bool = False,
+    branch_name: str | None = None,
+) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "id": str(model.id),
+        "branch_id": str(model.branch_id) if model.branch_id else None,
+        "actor_email": str(model.actor_email),
+        "actor_role": str(model.actor_role),
+        "action": str(model.action),
+        "resource_type": str(model.resource_type),
+        "resource_id": str(model.resource_id),
+        "metadata": dict(model.metadata_json) if model.metadata_json else {},
+        "created_at": model.created_at.isoformat(),
+    }
+    if include_branch_name:
+        item["branch_name"] = branch_name
+    return item
+
+
+def _serialize_outbox(model: OutboxEventModel) -> dict[str, Any]:
+    return {
+        "id": str(model.id),
+        "aggregate_type": str(model.aggregate_type),
+        "aggregate_id": str(model.aggregate_id),
+        "event_type": str(model.event_type),
+        "payload": dict(model.payload_json) if model.payload_json else {},
+        "status": str(model.status),
+        "attempts": int(model.attempts),
+        "max_attempts": int(model.max_attempts),
+        "last_error": str(model.last_error),
+        "available_at": model.available_at.isoformat(),
+        "processed_at": model.processed_at.isoformat() if model.processed_at else None,
+        "created_at": model.created_at.isoformat(),
+    }
 
 
 class SqlAlchemyAuditRepository:
@@ -38,43 +79,26 @@ class SqlAlchemyAuditRepository:
         branch_id: UUID | None,
     ) -> dict[str, Any]:
         log_id = uuid4()
-        row = (
-            conn.execute(
-                text(
-                    "INSERT INTO audit_logs "
-                    "(id, company_id, branch_id, actor_email, actor_role, action, "
-                    "resource_type, resource_id, metadata_json) "
-                    "VALUES (:id, :cid, :bid, :actor_email, :actor_role, :action, "
-                    ":rtype, :rid, CAST(:meta AS jsonb)) "
-                    "RETURNING id, branch_id, actor_email, actor_role, action, "
-                    "resource_type, resource_id, metadata_json, created_at"
-                ),
-                {
-                    "id": log_id,
-                    "cid": ctx.company_id,
-                    "bid": branch_id,
-                    "actor_email": actor_email.strip(),
-                    "actor_role": actor_role.strip(),
-                    "action": action.strip(),
-                    "rtype": resource_type.strip(),
-                    "rid": resource_id.strip(),
-                    "meta": json.dumps(metadata or {}),
-                },
+        model = (
+            orm_session(conn)
+            .scalars(
+                insert(AuditLogModel)
+                .values(
+                    id=log_id,
+                    company_id=ctx.company_id,
+                    branch_id=branch_id,
+                    actor_email=actor_email.strip(),
+                    actor_role=actor_role.strip(),
+                    action=action.strip(),
+                    resource_type=resource_type.strip(),
+                    resource_id=resource_id.strip(),
+                    metadata_json=dict(metadata) if metadata else {},
+                )
+                .returning(AuditLogModel)
             )
-            .mappings()
             .one()
         )
-        return {
-            "id": str(row["id"]),
-            "branch_id": str(row["branch_id"]) if row["branch_id"] else None,
-            "actor_email": str(row["actor_email"]),
-            "actor_role": str(row["actor_role"]),
-            "action": str(row["action"]),
-            "resource_type": str(row["resource_type"]),
-            "resource_id": str(row["resource_id"]),
-            "metadata": dict(row["metadata_json"]) if row["metadata_json"] else {},
-            "created_at": row["created_at"].isoformat(),
-        }
+        return _serialize_audit(model)
 
     def record_event(
         self,
@@ -113,6 +137,27 @@ class SqlAlchemyAuditRepository:
                 branch_id=branch_id,
             )
 
+    def _enrich_audit_models(
+        self,
+        ctx: CompanyContext,
+        conn: Connection,
+        models: list[AuditLogModel],
+    ) -> list[dict[str, Any]]:
+        branch_ids = [m.branch_id for m in models if m.branch_id is not None]
+        branch_map = get_branches_by_ids(ctx, branch_ids, conn=conn) if branch_ids else {}
+        return [
+            _serialize_audit(
+                m,
+                include_branch_name=True,
+                branch_name=(
+                    str(branch_map[m.branch_id]["name"])
+                    if m.branch_id is not None and m.branch_id in branch_map
+                    else None
+                ),
+            )
+            for m in models
+        ]
+
     def list_logs_paginated(
         self,
         ctx: CompanyContext,
@@ -122,68 +167,92 @@ class SqlAlchemyAuditRepository:
         page: int = 1,
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
-        from_clause = "FROM audit_logs al LEFT JOIN branches b ON b.id = al.branch_id "
-        where_clauses = ["1=1"]
-        params: dict[str, Any] = {}
+        stmt = select(AuditLogModel)
+        count_stmt = select(func.count()).select_from(AuditLogModel)
 
         if branch_id:
-            where_clauses.append("al.branch_id = :bid")
-            params["bid"] = _parse_uuid(branch_id, "branch_id")
+            bid = _parse_uuid(branch_id, "branch_id")
+            stmt = stmt.where(AuditLogModel.branch_id == bid)
+            count_stmt = count_stmt.where(AuditLogModel.branch_id == bid)
 
         clean_action = action.strip() if action else ""
         if clean_action:
-            where_clauses.append("al.action = :action_val")
-            params["action_val"] = clean_action
+            stmt = stmt.where(AuditLogModel.action == clean_action)
+            count_stmt = count_stmt.where(AuditLogModel.action == clean_action)
 
         clean_q = q.strip() if q else ""
         if clean_q:
             pattern = f"%{clean_q}%"
-            where_clauses.append(
-                "(al.actor_email ILIKE :q_actor OR al.action ILIKE :q_action "
-                "OR al.resource_type ILIKE :q_rtype OR al.resource_id ILIKE :q_rid)"
+            q_cond = or_(
+                AuditLogModel.actor_email.ilike(pattern),
+                AuditLogModel.action.ilike(pattern),
+                AuditLogModel.resource_type.ilike(pattern),
+                AuditLogModel.resource_id.ilike(pattern),
             )
-            params["q_actor"] = pattern
-            params["q_action"] = pattern
-            params["q_rtype"] = pattern
-            params["q_rid"] = pattern
+            stmt = stmt.where(q_cond)
+            count_stmt = count_stmt.where(q_cond)
 
-        where_sql = "WHERE " + " AND ".join(where_clauses)
         offset = (page - 1) * page_size
-
         with company_session(ctx) as conn:
-            total = int(
-                conn.execute(text(f"SELECT COUNT(*) {from_clause}{where_sql}"), params).scalar_one()
+            db = orm_session(conn)
+            total = int(db.scalar(count_stmt) or 0)
+            models = list(
+                db.scalars(
+                    stmt.order_by(AuditLogModel.created_at.desc(), AuditLogModel.id.asc())
+                    .limit(page_size)
+                    .offset(offset)
+                ).all()
             )
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT al.id, al.branch_id, b.name AS branch_name, al.actor_email, "
-                        "al.actor_role, al.action, al.resource_type, al.resource_id, "
-                        f"al.metadata_json, al.created_at {from_clause}{where_sql} "
-                        "ORDER BY al.created_at DESC, al.id ASC "
-                        "LIMIT :limit_val OFFSET :offset_val"
-                    ),
-                    {**params, "limit_val": page_size, "offset_val": offset},
-                )
-                .mappings()
-                .all()
-            )
-            items = [
-                {
-                    "id": str(r["id"]),
-                    "branch_id": str(r["branch_id"]) if r["branch_id"] else None,
-                    "branch_name": str(r["branch_name"]) if r["branch_name"] else None,
-                    "actor_email": str(r["actor_email"]),
-                    "actor_role": str(r["actor_role"]),
-                    "action": str(r["action"]),
-                    "resource_type": str(r["resource_type"]),
-                    "resource_id": str(r["resource_id"]),
-                    "metadata": dict(r["metadata_json"]) if r["metadata_json"] else {},
-                    "created_at": r["created_at"].isoformat(),
-                }
-                for r in rows
-            ]
+            items = self._enrich_audit_models(ctx, conn, models)
             return items, total
+
+    def list_recent_logs(
+        self,
+        ctx: CompanyContext,
+        *,
+        limit: int = 50,
+        branch_id: UUID | str | None = None,
+        action: str | None = None,
+        conn: Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        stmt = select(AuditLogModel)
+        if branch_id is not None:
+            bid = branch_id if isinstance(branch_id, UUID) else _parse_uuid(branch_id, "branch_id")
+            stmt = stmt.where(AuditLogModel.branch_id == bid)
+        clean_action = action.strip() if action else ""
+        if clean_action:
+            stmt = stmt.where(AuditLogModel.action == clean_action)
+
+        safe_limit = max(1, min(int(limit), 500))
+        ordered_stmt = stmt.order_by(AuditLogModel.created_at.desc(), AuditLogModel.id.asc()).limit(
+            safe_limit
+        )
+
+        def _query(active_conn: Connection) -> list[dict[str, Any]]:
+            models = list(orm_session(active_conn).scalars(ordered_stmt).all())
+            return self._enrich_audit_models(ctx, active_conn, models)
+
+        if conn is not None:
+            return _query(conn)
+        with company_session(ctx) as session_conn:
+            return _query(session_conn)
+
+    def count_logs(
+        self,
+        ctx: CompanyContext,
+        *,
+        conn: Connection | None = None,
+    ) -> int:
+        def _query(active_conn: Connection) -> int:
+            return int(
+                orm_session(active_conn).scalar(select(func.count()).select_from(AuditLogModel))
+                or 0
+            )
+
+        if conn is not None:
+            return _query(conn)
+        with company_session(ctx) as session_conn:
+            return _query(session_conn)
 
 
 class SqlAlchemyOutboxRepository:
@@ -201,45 +270,26 @@ class SqlAlchemyOutboxRepository:
         if max_attempts <= 0:
             raise ValidationError("max_attempts must be greater than zero")
         event_id = uuid4()
-        row = (
-            conn.execute(
-                text(
-                    "INSERT INTO outbox_events "
-                    "(id, company_id, aggregate_type, aggregate_id, event_type, "
-                    "payload_json, status, attempts, max_attempts) "
-                    "VALUES (:id, :cid, :agg_type, :agg_id, :ev_type, "
-                    "CAST(:payload AS jsonb), 'pending', 0, :max_att) "
-                    "RETURNING id, aggregate_type, aggregate_id, event_type, payload_json, "
-                    "status, attempts, max_attempts, last_error, available_at, processed_at, "
-                    "created_at"
-                ),
-                {
-                    "id": event_id,
-                    "cid": ctx.company_id,
-                    "agg_type": aggregate_type.strip(),
-                    "agg_id": aggregate_id.strip(),
-                    "ev_type": event_type.strip(),
-                    "payload": json.dumps(payload),
-                    "max_att": int(max_attempts),
-                },
+        model = (
+            orm_session(conn)
+            .scalars(
+                insert(OutboxEventModel)
+                .values(
+                    id=event_id,
+                    company_id=ctx.company_id,
+                    aggregate_type=aggregate_type.strip(),
+                    aggregate_id=aggregate_id.strip(),
+                    event_type=event_type.strip(),
+                    payload_json=dict(payload),
+                    status="pending",
+                    attempts=0,
+                    max_attempts=int(max_attempts),
+                )
+                .returning(OutboxEventModel)
             )
-            .mappings()
             .one()
         )
-        return {
-            "id": str(row["id"]),
-            "aggregate_type": str(row["aggregate_type"]),
-            "aggregate_id": str(row["aggregate_id"]),
-            "event_type": str(row["event_type"]),
-            "payload": dict(row["payload_json"]) if row["payload_json"] else {},
-            "status": str(row["status"]),
-            "attempts": int(row["attempts"]),
-            "max_attempts": int(row["max_attempts"]),
-            "last_error": str(row["last_error"]),
-            "available_at": row["available_at"].isoformat(),
-            "processed_at": row["processed_at"].isoformat() if row["processed_at"] else None,
-            "created_at": row["created_at"].isoformat(),
-        }
+        return _serialize_outbox(model)
 
     def enqueue_event(
         self,
@@ -293,54 +343,50 @@ class SqlAlchemyOutboxRepository:
         page: int = 1,
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
-        where_clauses = ["1=1"]
-        params: dict[str, Any] = {}
+        stmt = select(OutboxEventModel)
+        count_stmt = select(func.count()).select_from(OutboxEventModel)
+
         clean_status = status.strip() if status else ""
         if clean_status:
-            where_clauses.append("status = :st_val")
-            params["st_val"] = clean_status
+            stmt = stmt.where(OutboxEventModel.status == clean_status)
+            count_stmt = count_stmt.where(OutboxEventModel.status == clean_status)
 
-        where_sql = "WHERE " + " AND ".join(where_clauses)
         offset = (page - 1) * page_size
-
         with company_session(ctx) as conn:
-            total = int(
-                conn.execute(
-                    text(f"SELECT COUNT(*) FROM outbox_events {where_sql}"), params
-                ).scalar_one()
-            )
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT id, aggregate_type, aggregate_id, event_type, payload_json, "
-                        "status, attempts, max_attempts, last_error, available_at, processed_at, "
-                        f"created_at FROM outbox_events {where_sql} "
-                        "ORDER BY created_at DESC, id ASC "
-                        "LIMIT :limit_val OFFSET :offset_val"
-                    ),
-                    {**params, "limit_val": page_size, "offset_val": offset},
-                )
-                .mappings()
-                .all()
-            )
-            items = [
-                {
-                    "id": str(r["id"]),
-                    "aggregate_type": str(r["aggregate_type"]),
-                    "aggregate_id": str(r["aggregate_id"]),
-                    "event_type": str(r["event_type"]),
-                    "payload": dict(r["payload_json"]) if r["payload_json"] else {},
-                    "status": str(r["status"]),
-                    "attempts": int(r["attempts"]),
-                    "max_attempts": int(r["max_attempts"]),
-                    "last_error": str(r["last_error"]),
-                    "available_at": r["available_at"].isoformat(),
-                    "processed_at": r["processed_at"].isoformat() if r["processed_at"] else None,
-                    "created_at": r["created_at"].isoformat(),
-                }
-                for r in rows
-            ]
-            return items, total
+            db = orm_session(conn)
+            total = int(db.scalar(count_stmt) or 0)
+            models = db.scalars(
+                stmt.order_by(OutboxEventModel.created_at.desc(), OutboxEventModel.id.asc())
+                .limit(page_size)
+                .offset(offset)
+            ).all()
+            return [_serialize_outbox(m) for m in models], total
+
+    def list_recent_events(
+        self,
+        ctx: CompanyContext,
+        *,
+        limit: int = 50,
+        status: str | None = None,
+        conn: Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        stmt = select(OutboxEventModel)
+        clean_status = status.strip() if status else ""
+        if clean_status:
+            stmt = stmt.where(OutboxEventModel.status == clean_status)
+        safe_limit = max(1, min(int(limit), 500))
+        ordered_stmt = stmt.order_by(
+            OutboxEventModel.created_at.desc(), OutboxEventModel.id.asc()
+        ).limit(safe_limit)
+
+        def _query(active_conn: Connection) -> list[dict[str, Any]]:
+            models = orm_session(active_conn).scalars(ordered_stmt).all()
+            return [_serialize_outbox(m) for m in models]
+
+        if conn is not None:
+            return _query(conn)
+        with company_session(ctx) as session_conn:
+            return _query(session_conn)
 
     def relay_pending_events(
         self,
@@ -367,69 +413,32 @@ class SqlAlchemyOutboxRepository:
         for _ in range(iterations):
             # 1. Short-lived claim transaction: lock 1 pending row and mark 'processing'
             with company_session(ctx) as conn:
+                db = orm_session(conn)
+                claim_stmt = select(OutboxEventModel).where(
+                    OutboxEventModel.status == "pending",
+                    OutboxEventModel.available_at <= func.now(),
+                )
                 if target_uuid is not None:
-                    row = (
-                        conn.execute(
-                            text(
-                                "SELECT id, aggregate_type, aggregate_id, event_type, "
-                                "payload_json, attempts, max_attempts "
-                                "FROM outbox_events "
-                                "WHERE id = :target_id AND status = 'pending' "
-                                "AND available_at <= NOW() "
-                                "LIMIT 1 "
-                                "FOR UPDATE SKIP LOCKED"
-                            ),
-                            {"target_id": target_uuid},
-                        )
-                        .mappings()
-                        .first()
-                    )
-                elif attempted_ids:
-                    row = (
-                        conn.execute(
-                            text(
-                                "SELECT id, aggregate_type, aggregate_id, event_type, "
-                                "payload_json, attempts, max_attempts "
-                                "FROM outbox_events "
-                                "WHERE status = 'pending' AND available_at <= NOW() "
-                                "AND NOT (id = ANY(:seen_ids)) "
-                                "ORDER BY created_at ASC "
-                                "LIMIT 1 "
-                                "FOR UPDATE SKIP LOCKED"
-                            ),
-                            {"seen_ids": attempted_ids},
-                        )
-                        .mappings()
-                        .first()
-                    )
+                    claim_stmt = claim_stmt.where(OutboxEventModel.id == target_uuid)
                 else:
-                    row = (
-                        conn.execute(
-                            text(
-                                "SELECT id, aggregate_type, aggregate_id, event_type, "
-                                "payload_json, attempts, max_attempts "
-                                "FROM outbox_events "
-                                "WHERE status = 'pending' AND available_at <= NOW() "
-                                "ORDER BY created_at ASC "
-                                "LIMIT 1 "
-                                "FOR UPDATE SKIP LOCKED"
-                            )
-                        )
-                        .mappings()
-                        .first()
-                    )
-                if not row:
+                    if attempted_ids:
+                        claim_stmt = claim_stmt.where(OutboxEventModel.id.notin_(attempted_ids))
+                    claim_stmt = claim_stmt.order_by(OutboxEventModel.created_at.asc())
+
+                claimed = db.scalar(claim_stmt.limit(1).with_for_update(skip_locked=True))
+                if claimed is None:
                     break
 
-                row_id = row["id"]
-                event_type = str(row["event_type"])
-                payload = dict(row["payload_json"]) if row["payload_json"] else {}
-                attempts = int(row["attempts"])
-                max_attempts = int(row["max_attempts"])
+                row_id = claimed.id
+                event_type = str(claimed.event_type)
+                payload = dict(claimed.payload_json) if claimed.payload_json else {}
+                attempts = int(claimed.attempts)
+                max_attempts = int(claimed.max_attempts)
 
-                conn.execute(
-                    text("UPDATE outbox_events SET status = 'processing' WHERE id = :ev_id"),
-                    {"ev_id": row_id},
+                db.execute(
+                    update(OutboxEventModel)
+                    .where(OutboxEventModel.id == row_id)
+                    .values(status="processing")
                 )
 
             attempted_ids.append(row_id)
@@ -450,64 +459,56 @@ class SqlAlchemyOutboxRepository:
 
             # 3. Short-lived finalize tx: mark 'sent', 'pending' (retry), or 'dead_lettered'
             with company_session(ctx) as conn:
+                db = orm_session(conn)
                 if delivery_error is None:
-                    conn.execute(
-                        text(
-                            "UPDATE outbox_events "
-                            "SET status = 'sent', attempts = attempts + 1, "
-                            "last_error = '', processed_at = NOW() "
-                            "WHERE id = :ev_id"
-                        ),
-                        {"ev_id": row_id},
+                    db.execute(
+                        update(OutboxEventModel)
+                        .where(OutboxEventModel.id == row_id)
+                        .values(
+                            status="sent",
+                            attempts=OutboxEventModel.attempts + 1,
+                            last_error="",
+                            processed_at=func.now(),
+                        )
                     )
                     relayed_count += 1
                 else:
                     next_attempts = attempts + 1
                     if next_attempts >= max_attempts:
-                        conn.execute(
-                            text(
-                                "UPDATE outbox_events "
-                                "SET status = 'dead_lettered', attempts = :next_att, "
-                                "last_error = :err_msg, processed_at = NOW() "
-                                "WHERE id = :ev_id"
-                            ),
-                            {
-                                "next_att": next_attempts,
-                                "err_msg": delivery_error,
-                                "ev_id": row_id,
-                            },
+                        db.execute(
+                            update(OutboxEventModel)
+                            .where(OutboxEventModel.id == row_id)
+                            .values(
+                                status="dead_lettered",
+                                attempts=next_attempts,
+                                last_error=delivery_error,
+                                processed_at=func.now(),
+                            )
                         )
                         dead_lettered_count += 1
                     elif backoff_secs > 0:
-                        conn.execute(
-                            text(
-                                "UPDATE outbox_events "
-                                "SET status = 'pending', attempts = :next_att, "
-                                "last_error = :err_msg, "
-                                "available_at = NOW() + make_interval(secs => :backoff_secs) "
-                                "WHERE id = :ev_id"
-                            ),
-                            {
-                                "next_att": next_attempts,
-                                "err_msg": delivery_error,
-                                "backoff_secs": backoff_secs,
-                                "ev_id": row_id,
-                            },
+                        db.execute(
+                            update(OutboxEventModel)
+                            .where(OutboxEventModel.id == row_id)
+                            .values(
+                                status="pending",
+                                attempts=next_attempts,
+                                last_error=delivery_error,
+                                available_at=func.now()
+                                + func.make_interval(0, 0, 0, 0, 0, 0, backoff_secs),
+                            )
                         )
                         failed_count += 1
                     else:
-                        conn.execute(
-                            text(
-                                "UPDATE outbox_events "
-                                "SET status = 'pending', attempts = :next_att, "
-                                "last_error = :err_msg, available_at = NOW() "
-                                "WHERE id = :ev_id"
-                            ),
-                            {
-                                "next_att": next_attempts,
-                                "err_msg": delivery_error,
-                                "ev_id": row_id,
-                            },
+                        db.execute(
+                            update(OutboxEventModel)
+                            .where(OutboxEventModel.id == row_id)
+                            .values(
+                                status="pending",
+                                attempts=next_attempts,
+                                last_error=delivery_error,
+                                available_at=func.now(),
+                            )
                         )
                         failed_count += 1
 
