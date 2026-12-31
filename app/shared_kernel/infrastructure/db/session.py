@@ -62,22 +62,33 @@ def owner_transaction() -> Iterator[Connection]:
 
 
 @contextmanager
-def owner_advisory_lock(lock_name: str) -> Iterator[bool]:
+def owner_advisory_lock(lock_name: str, *, blocking: bool = False) -> Iterator[bool]:
     """Acquire a session-level PostgreSQL advisory lock on a dedicated msb_owner connection.
 
-    Yields True when acquired, False if another worker currently holds the lock.
+    When blocking=False (default), uses pg_try_advisory_lock and yields True if acquired or
+    False if another worker currently holds the lock.
+    When blocking=True, uses pg_advisory_lock to serialize concurrent workers (e.g. startup
+    migrations/seeding) and yields True once acquired.
     Always unlocks on the same connection in finally so pooled connections never leak locks.
     """
     with get_owner_engine().connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
         db_user = str(conn.execute(text("SELECT current_user")).scalar_one())
         if db_user != DB_OWNER_ROLE:
             raise TenantIsolationError(f"Fail-closed: expected role {DB_OWNER_ROLE}, got {db_user}")
-        acquired = bool(
+        acquired = False
+        if blocking:
             conn.execute(
-                text("SELECT pg_try_advisory_lock(hashtext(:lock_name))"),
+                text("SELECT pg_advisory_lock(hashtext(:lock_name))"),
                 {"lock_name": lock_name},
-            ).scalar_one()
-        )
+            )
+            acquired = True
+        else:
+            acquired = bool(
+                conn.execute(
+                    text("SELECT pg_try_advisory_lock(hashtext(:lock_name))"),
+                    {"lock_name": lock_name},
+                ).scalar_one()
+            )
         try:
             yield acquired
         finally:

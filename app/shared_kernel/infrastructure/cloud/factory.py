@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 from app.shared_kernel.domain.constants import CloudProviderKind
 from app.shared_kernel.domain.ports import ObjectStoragePort, QueuePort, SecretProviderPort
+from app.shared_kernel.infrastructure.cache.redis_client import get_redis_client
 from app.shared_kernel.infrastructure.cloud.aws_floci_adapters import (
     AwsFlociObjectStorageAdapter,
     AwsFlociQueueAdapter,
@@ -19,6 +20,7 @@ from app.shared_kernel.infrastructure.cloud.local_adapters import (
     LocalQueueAdapter,
     LocalSecretProviderAdapter,
 )
+from app.shared_kernel.infrastructure.cloud.redis_queue_adapter import RedisQueueAdapter
 from app.shared_kernel.infrastructure.config import Settings, get_settings
 
 
@@ -28,6 +30,25 @@ class CloudServices:
     storage: ObjectStoragePort
     queue: QueuePort
     secrets: SecretProviderPort
+
+
+def _build_local_or_redis_queue(cfg: Settings) -> QueuePort:
+    backend = cfg.queue_backend.strip().lower()
+    if backend not in {"local", "redis", "auto"}:
+        raise ValueError(
+            f"Unsupported QUEUE_BACKEND={cfg.queue_backend!r} "
+            "(expected 'local', 'redis', or 'auto')"
+        )
+    if backend == "redis":
+        client = get_redis_client()
+        if client is None:
+            raise RuntimeError("QUEUE_BACKEND=redis requires REDIS_URL to be configured")
+        return RedisQueueAdapter(client, key_prefix=cfg.redis_key_prefix)
+    if backend == "auto":
+        client = get_redis_client()
+        if client is not None:
+            return RedisQueueAdapter(client, key_prefix=cfg.redis_key_prefix)
+    return LocalQueueAdapter(cfg.local_storage_dir)
 
 
 def build_cloud_services(settings: Settings | None = None) -> CloudServices:
@@ -50,6 +71,6 @@ def build_cloud_services(settings: Settings | None = None) -> CloudServices:
     return CloudServices(
         provider=CloudProviderKind.LOCAL.value,
         storage=LocalObjectStorageAdapter(cfg.local_storage_dir),
-        queue=LocalQueueAdapter(cfg.local_storage_dir),
+        queue=_build_local_or_redis_queue(cfg),
         secrets=LocalSecretProviderAdapter(),
     )

@@ -234,9 +234,11 @@ def wire_shared_kernel_gateways() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    validate_production_security(get_settings())
+    settings = get_settings()
+    validate_production_security(settings)
     wire_shared_kernel_gateways()
-    bootstrap_and_seed()
+    if settings.bootstrap_on_startup:
+        bootstrap_and_seed()
     notification_hub.bind_loop(asyncio.get_running_loop())
     notification_hub.start_pubsub()
     dynamic_outbox_queue.start()

@@ -28,8 +28,15 @@ from app.platform.support.infrastructure.models import (
 )
 from app.shared_kernel.domain.constants import ModuleKey, PlanCode, Role
 from app.shared_kernel.domain.value_objects import CompanyContext
-from app.shared_kernel.infrastructure.db.migrations import run_all_migrations
-from app.shared_kernel.infrastructure.db.session import admin_transaction, company_session
+from app.shared_kernel.infrastructure.db.migrations import (
+    SCHEMA_BOOTSTRAP_ADVISORY_LOCK,
+    run_all_migrations,
+)
+from app.shared_kernel.infrastructure.db.session import (
+    admin_transaction,
+    company_session,
+    owner_advisory_lock,
+)
 from app.shared_kernel.infrastructure.security.jwt_service import hash_password
 
 
@@ -955,8 +962,14 @@ def backfill_branch_inventory(ctx: CompanyContext) -> None:
 
 
 def bootstrap_and_seed() -> None:
+    # Serialize startup migrations & idempotent seeding across multi-worker processes
+    with owner_advisory_lock(SCHEMA_BOOTSTRAP_ADVISORY_LOCK, blocking=True):
+        _bootstrap_and_seed_locked()
+
+
+def _bootstrap_and_seed_locked() -> None:
     # Idempotently run control-plane & all existing company schema migrations (active & suspended)
-    run_all_migrations()
+    run_all_migrations(acquire_lock=False)
 
     plans_public.seed_default_plans()
     plans_public.seed_default_modules()

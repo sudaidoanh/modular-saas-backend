@@ -22,8 +22,11 @@ from app.shared_kernel.infrastructure.db.models import SchemaMigrationHistoryMod
 from app.shared_kernel.infrastructure.db.session import (
     admin_transaction,
     control_session,
+    owner_advisory_lock,
     owner_transaction,
 )
+
+SCHEMA_BOOTSTRAP_ADVISORY_LOCK = "msb:schema_bootstrap"
 
 
 @dataclass(frozen=True)
@@ -275,8 +278,12 @@ def _resolve_company_modules_to_migrate(
     return [mk for mk in MODULE_PROVISION_ORDER if mk.value in valid_set]
 
 
-def run_all_migrations() -> dict[str, Any]:
+def run_all_migrations(*, acquire_lock: bool = True) -> dict[str, Any]:
     """Apply public control migrations (msb_admin) and tenant module schemas (msb_owner)."""
+    if acquire_lock:
+        with owner_advisory_lock(SCHEMA_BOOTSTRAP_ADVISORY_LOCK, blocking=True):
+            return run_all_migrations(acquire_lock=False)
+
     ctrl_res = run_control_migrations()
     total_applied = int(ctrl_res["applied_count"])
     total_skipped = int(ctrl_res["skipped_count"])

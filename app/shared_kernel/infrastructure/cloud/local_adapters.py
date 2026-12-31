@@ -3,7 +3,10 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import sys
 import threading
+import time
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -14,6 +17,7 @@ from app.shared_kernel.domain.ports import QueueMessage, StoredObject
 
 _PATH_LOCKS_GUARD = threading.Lock()
 _PATH_LOCKS: dict[str, threading.RLock] = {}
+_FILE_LOCK_TIMEOUT_SECONDS = 30.0
 
 
 def _lock_for_path(path: Path) -> threading.RLock:
@@ -26,6 +30,63 @@ def _lock_for_path(path: Path) -> threading.RLock:
         return lock
 
 
+@contextlib.contextmanager
+def _interprocess_file_lock(
+    target: Path, timeout_seconds: float = _FILE_LOCK_TIMEOUT_SECONDS
+) -> Iterator[None]:
+    """Serialize both threads (RLock) and OS processes (fcntl/msvcrt) via a sidecar .lock file.
+
+    Locking a persistent companion ``<name>.lock`` file rather than ``target`` itself ensures
+    atomic ``os.replace(tmp, target)`` never swaps the locked inode on POSIX or triggers
+    ``PermissionError`` on Windows.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = target.with_name(f"{target.name}.lock")
+    with _lock_for_path(lock_path), open(lock_path, "a+b") as fh:
+        if sys.platform == "win32":
+            import msvcrt
+
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"0")
+                fh.flush()
+            deadline = time.monotonic() + timeout_seconds
+            while True:
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"Timed out waiting for inter-process file lock on {lock_path}"
+                        ) from exc
+                    time.sleep(0.005)
+            try:
+                yield
+            finally:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            deadline = time.monotonic() + timeout_seconds
+            while True:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError as exc:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"Timed out waiting for inter-process file lock on {lock_path}"
+                        ) from exc
+                    time.sleep(0.005)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 def _atomic_write_bytes(target: Path, data: bytes) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
@@ -34,7 +95,14 @@ def _atomic_write_bytes(target: Path, data: bytes) -> None:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, target)
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, target)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.01)
     except BaseException:
         with contextlib.suppress(OSError):
             tmp_path.unlink(missing_ok=True)
@@ -58,7 +126,7 @@ class LocalObjectStorageAdapter:
         self, bucket_kind: str, key: str, data: bytes, content_type: str = "text/csv"
     ) -> StoredObject:
         target = self._resolve(bucket_kind, key)
-        with _lock_for_path(target):
+        with _interprocess_file_lock(target):
             _atomic_write_bytes(target, data)
         return StoredObject(
             bucket=f"local-{bucket_kind}",
@@ -71,7 +139,7 @@ class LocalObjectStorageAdapter:
 
     def get_object(self, bucket_kind: str, key: str) -> bytes:
         target = self._resolve(bucket_kind, key)
-        with _lock_for_path(target):
+        with _interprocess_file_lock(target):
             return target.read_bytes()
 
     def health_info(self) -> dict[str, Any]:
@@ -88,8 +156,8 @@ class LocalQueueAdapter:
     def _file(self, name: str) -> Path:
         return self.queue_dir / f"{name}.json"
 
-    def _lock(self, name: str) -> threading.RLock:
-        return _lock_for_path(self._file(name))
+    def _lock(self, name: str) -> contextlib.AbstractContextManager[None]:
+        return _interprocess_file_lock(self._file(name))
 
     def _load(self, name: str) -> list[dict[str, Any]]:
         path = self._file(name)
