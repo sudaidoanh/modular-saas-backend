@@ -24,7 +24,10 @@ from app.organization.kanban.infrastructure.models import (
 from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
-from app.shared_kernel.infrastructure.db.session import company_session
+from app.shared_kernel.infrastructure.db.session import (
+    company_read_only_session,
+    company_session,
+)
 
 
 def _serialize_task(
@@ -141,7 +144,7 @@ class SqlAlchemyTenantKanbanRepository:
 
         if conn is not None:
             return _query(conn)
-        with company_session(ctx) as session_conn:
+        with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
     def list_assignees(self, ctx: CompanyContext) -> list[dict[str, Any]]:
@@ -199,7 +202,7 @@ class SqlAlchemyTenantKanbanRepository:
                 )
             )
 
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             task_models = list(
                 orm_session(conn)
                 .scalars(
@@ -315,14 +318,14 @@ class SqlAlchemyTenantKanbanRepository:
         return created
 
     def get_task(self, ctx: CompanyContext, task_id: UUID) -> dict[str, Any]:
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             task = self._fetch_task_row(ctx, conn, task_id)
             if task is None:
                 raise NotFoundError(f"Kanban task '{task_id}' not found")
         return task
 
     def get_task_detail(self, ctx: CompanyContext, task_id: UUID) -> dict[str, Any]:
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             task = self._fetch_task_row(ctx, conn, task_id)
             if task is None:
                 raise NotFoundError(f"Kanban task '{task_id}' not found")

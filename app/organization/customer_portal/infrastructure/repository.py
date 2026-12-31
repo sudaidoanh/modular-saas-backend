@@ -12,7 +12,11 @@ from app.organization.customer_portal.infrastructure.models import CustomerOtpCo
 from app.shared_kernel.domain.constants import ModuleKey
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
-from app.shared_kernel.infrastructure.db.session import company_session, control_session
+from app.shared_kernel.infrastructure.db.session import (
+    company_read_only_session,
+    control_read_session,
+    control_session,
+)
 
 
 class SqlAlchemyCustomerPortalRepository:
@@ -136,7 +140,7 @@ class SqlAlchemyCustomerPortalRepository:
 
         if conn is not None:
             return _query(conn)
-        with control_session() as session_conn:
+        with control_read_session() as session_conn:
             return _query(session_conn)
 
     def list_orders(self, ctx: CompanyContext, customer_email: str) -> list[dict[str, Any]]:
@@ -155,7 +159,7 @@ class SqlAlchemyCustomerPortalRepository:
     ) -> tuple[list[dict[str, Any]], int]:
         if not ctx.has_module(ModuleKey.COMMERCE):
             return [], 0
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             raw_orders, total_count = list_customer_orders_with_items_and_refunds_paginated(
                 ctx,
                 customer_email=customer_email,

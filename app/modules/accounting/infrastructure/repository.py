@@ -28,7 +28,10 @@ from app.shared_kernel.domain.exceptions import (
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
-from app.shared_kernel.infrastructure.db.session import company_session
+from app.shared_kernel.infrastructure.db.session import (
+    company_read_only_session,
+    company_session,
+)
 
 PERIOD_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 
@@ -263,7 +266,7 @@ class SqlAlchemyAccountingRepository:
     ) -> dict[str, Any]:
         branch_uuid = _parse_uuid(branch_id, "branch_id") if branch_id else None
         conditions = _build_entry_conditions(branch_uuid, date_from, date_to)
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             tb_rows = self._query_account_sums(conn, conditions)
             entries_stmt = (
                 select(
@@ -344,7 +347,7 @@ class SqlAlchemyAccountingRepository:
         branch_uuid = _parse_uuid(branch_id, "branch_id") if branch_id else None
         conditions = _build_entry_conditions(branch_uuid, date_from, date_to)
         offset = (page - 1) * page_size
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             db = orm_session(conn)
             total_count = int(
                 db.scalar(select(func.count()).select_from(JournalEntryModel).where(*conditions))
@@ -413,7 +416,7 @@ class SqlAlchemyAccountingRepository:
     ) -> dict[str, Any]:
         branch_uuid = _parse_uuid(branch_id, "branch_id") if branch_id else None
         conditions = _build_entry_conditions(branch_uuid, date_from, date_to)
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             rows = self._query_account_sums(conn, conditions)
 
         revenue_accounts: list[dict[str, Any]] = []
@@ -487,7 +490,7 @@ class SqlAlchemyAccountingRepository:
         }
 
     def list_period_locks(self, ctx: CompanyContext) -> list[dict[str, Any]]:
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             models = (
                 orm_session(conn)
                 .scalars(
@@ -605,7 +608,7 @@ class SqlAlchemyAccountingRepository:
         unique_ids = list(dict.fromkeys(entry_ids))
         if not unique_ids:
             return {}
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "journal_entries"):
                 return {}
@@ -626,7 +629,7 @@ class SqlAlchemyAccountingRepository:
         *,
         conn: Connection | None = None,
     ) -> int:
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "journal_entries"):
                 return 0

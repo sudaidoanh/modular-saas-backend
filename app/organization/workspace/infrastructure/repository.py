@@ -23,7 +23,10 @@ from app.shared_kernel.domain.rules import (
 )
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
-from app.shared_kernel.infrastructure.db.session import company_session
+from app.shared_kernel.infrastructure.db.session import (
+    company_read_only_session,
+    company_session,
+)
 
 
 class SqlAlchemyWorkspaceRepository:
@@ -81,7 +84,7 @@ class SqlAlchemyWorkspaceRepository:
 
         if conn is not None:
             return _query(conn)
-        with company_session(ctx) as session_conn:
+        with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
     def get_ui_config(self, ctx: CompanyContext) -> dict[str, Any]:
@@ -91,7 +94,7 @@ class SqlAlchemyWorkspaceRepository:
         ui = self.get_ui_config(ctx)
         product_skus: list[dict[str, Any]] = []
         blog_slugs: list[dict[str, Any]] = []
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             if ctx.has_module(ModuleKey.COMMERCE):
                 product_skus = list_public_sitemap_products(ctx, conn=conn)
             if ctx.has_module(ModuleKey.BLOG):

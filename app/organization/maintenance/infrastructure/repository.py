@@ -305,7 +305,7 @@ class SqlAlchemyMaintenanceRepository:
 
         if conn is not None:
             return _query(conn)
-        with company_session(ctx) as session_conn:
+        with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
     def list_requests(
@@ -355,7 +355,7 @@ class SqlAlchemyMaintenanceRepository:
                 count_stmt = count_stmt.where(MaintenanceAccessRequestModel.status == clean_status)
 
         offset = (page - 1) * page_size
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             db = orm_session(conn)
             db_now: datetime = conn.execute(select(func.now())).scalar_one()
             total = int(db.scalar(count_stmt) or 0)
@@ -576,7 +576,7 @@ class SqlAlchemyMaintenanceRepository:
 
         if conn is not None:
             return _query(conn)
-        with company_session(ctx) as session_conn:
+        with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
     def read_module_trace_data(

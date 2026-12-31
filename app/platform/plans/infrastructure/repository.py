@@ -9,7 +9,7 @@ from app.platform.plans.infrastructure.models import ModuleCatalogModel, PlanMod
 from app.shared_kernel.domain.constants import ModuleKey, PlanCode
 from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError, ValidationError
 from app.shared_kernel.infrastructure.db.orm import orm_session
-from app.shared_kernel.infrastructure.db.session import control_session
+from app.shared_kernel.infrastructure.db.session import control_read_session, control_session
 
 DEFAULT_PLANS: tuple[dict[str, Any], ...] = (
     {
@@ -231,7 +231,7 @@ class SqlAlchemyPlanRepository:
 
         if conn is not None:
             return _query(conn)
-        with control_session() as session_conn:
+        with control_read_session() as session_conn:
             return _query(session_conn)
 
     def get_plan(self, code: str, *, conn: Connection | None = None) -> dict[str, Any] | None:
@@ -241,7 +241,7 @@ class SqlAlchemyPlanRepository:
 
         if conn is not None:
             return _query(conn)
-        with control_session() as session_conn:
+        with control_read_session() as session_conn:
             return _query(session_conn)
 
     def get_plans_map(self, *, conn: Connection | None = None) -> dict[str, dict[str, Any]]:
@@ -263,7 +263,7 @@ class SqlAlchemyPlanRepository:
 
         if conn is not None:
             return _query(conn)
-        with control_session() as session_conn:
+        with control_read_session() as session_conn:
             return _query(session_conn)
 
     def get_module_catalog_item(
@@ -279,7 +279,7 @@ class SqlAlchemyPlanRepository:
 
         if conn is not None:
             return _query(conn)
-        with control_session() as session_conn:
+        with control_read_session() as session_conn:
             return _query(session_conn)
 
     def get_module_catalog_map(

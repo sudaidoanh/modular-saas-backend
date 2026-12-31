@@ -30,7 +30,10 @@ from app.shared_kernel.domain.exceptions import (
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
-from app.shared_kernel.infrastructure.db.session import company_session
+from app.shared_kernel.infrastructure.db.session import (
+    company_read_only_session,
+    company_session,
+)
 
 PAY_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 
@@ -100,7 +103,7 @@ class SqlAlchemyHrmRepository:
         return self._serialize_employee(model, branch_name)
 
     def get_employee(self, ctx: CompanyContext, employee_id: UUID) -> dict[str, Any]:
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             return self._fetch_employee_by_id(ctx, conn, employee_id)
 
     def list_employees(
@@ -110,7 +113,7 @@ class SqlAlchemyHrmRepository:
         if branch_id:
             stmt = stmt.where(EmployeeModel.branch_id == _parse_uuid(branch_id, "branch_id"))
         stmt = stmt.order_by(EmployeeModel.hired_at.desc(), EmployeeModel.employee_code.asc())
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             models = orm_session(conn).scalars(stmt).all()
             branch_ids = [m.branch_id for m in models]
             branches_by_id = get_branches_by_ids(ctx, branch_ids, conn=conn) if branch_ids else {}
@@ -152,7 +155,7 @@ class SqlAlchemyHrmRepository:
             )
 
         offset = (page - 1) * page_size
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             db = orm_session(conn)
             total_count = int(
                 db.scalar(select(func.count()).select_from(EmployeeModel).where(*conditions)) or 0
@@ -178,7 +181,7 @@ class SqlAlchemyHrmRepository:
             return items, total_count
 
     def get_employee_branch_id(self, ctx: CompanyContext, employee_id: UUID) -> str:
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             bid = orm_session(conn).scalar(
                 select(EmployeeModel.branch_id).where(EmployeeModel.id == employee_id)
             )
@@ -312,7 +315,7 @@ class SqlAlchemyHrmRepository:
         if branch_id:
             stmt = stmt.where(PayrollRunModel.branch_id == _parse_uuid(branch_id, "branch_id"))
         stmt = stmt.order_by(PayrollRunModel.pay_month.desc(), PayrollRunModel.created_at.desc())
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             models = orm_session(conn).scalars(stmt).all()
             branch_ids = [m.branch_id for m in models]
             branches_by_id = get_branches_by_ids(ctx, branch_ids, conn=conn) if branch_ids else {}
@@ -349,7 +352,7 @@ class SqlAlchemyHrmRepository:
             conditions.append(PayrollRunModel.pay_month == clean_month)
 
         offset = (page - 1) * page_size
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             db = orm_session(conn)
             total_count = int(
                 db.scalar(select(func.count()).select_from(PayrollRunModel).where(*conditions)) or 0
@@ -502,7 +505,7 @@ class SqlAlchemyHrmRepository:
         *,
         conn: Connection | None = None,
     ) -> int:
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "employees"):
                 return 0

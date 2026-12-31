@@ -15,7 +15,12 @@ from app.organization.branches.public import count_branches
 from app.shared_kernel.domain.constants import APP_RUNTIME_ROLE
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.company_ddl import CORE_COMPANY_TABLES
-from app.shared_kernel.infrastructure.db.session import company_session, control_session
+from app.shared_kernel.infrastructure.db.engine import get_pool_metrics
+from app.shared_kernel.infrastructure.db.session import (
+    company_read_only_session,
+    company_session,
+    control_session,
+)
 
 
 class SqlAlchemyIsolationRepository:
@@ -23,8 +28,11 @@ class SqlAlchemyIsolationRepository:
         with control_session() as conn:
             return int(conn.execute(text("SELECT 1")).scalar_one()) == 1
 
+    def get_db_pool_metrics(self) -> dict[str, Any]:
+        return get_pool_metrics()
+
     def get_dashboard_stats(self, ctx: CompanyContext) -> dict[str, Any]:
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             branch_count = count_branches(ctx, conn=conn)
             commerce_summary = count_commerce_summary(ctx, conn=conn)
             employee_count = count_employees(ctx, conn=conn)

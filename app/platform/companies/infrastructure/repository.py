@@ -40,7 +40,11 @@ from app.shared_kernel.infrastructure.db.migrations import (
     record_company_module_migration,
 )
 from app.shared_kernel.infrastructure.db.orm import orm_session
-from app.shared_kernel.infrastructure.db.session import control_session, owner_transaction
+from app.shared_kernel.infrastructure.db.session import (
+    control_read_session,
+    control_session,
+    owner_transaction,
+)
 
 
 def _sync_enabled_modules(conn: Connection, company_id: UUID) -> list[str]:
@@ -135,7 +139,7 @@ class SqlAlchemyCompanyRepository:
 
         if conn is not None:
             return _query(conn)
-        with control_session() as session_conn:
+        with control_read_session() as session_conn:
             return _query(session_conn)
 
     def get_company_by_id(
@@ -152,7 +156,7 @@ class SqlAlchemyCompanyRepository:
 
         if conn is not None:
             return _query(conn)
-        with control_session() as session_conn:
+        with control_read_session() as session_conn:
             return _query(session_conn)
 
     def get_companies_by_ids(
@@ -175,7 +179,7 @@ class SqlAlchemyCompanyRepository:
 
         if conn is not None:
             return _query(conn)
-        with control_session() as session_conn:
+        with control_read_session() as session_conn:
             return _query(session_conn)
 
     def list_companies(self, *, conn: Connection | None = None) -> list[dict[str, Any]]:
@@ -201,7 +205,7 @@ class SqlAlchemyCompanyRepository:
 
         if conn is not None:
             return _query(conn)
-        with control_session() as session_conn:
+        with control_read_session() as session_conn:
             return _query(session_conn)
 
     def list_companies_paginated(
@@ -236,7 +240,7 @@ class SqlAlchemyCompanyRepository:
             )
 
         offset = (page - 1) * page_size
-        with control_session() as conn:
+        with control_read_session() as conn:
             db = orm_session(conn)
             total_count = int(
                 db.scalar(
@@ -493,7 +497,7 @@ class SqlAlchemyCompanyRepository:
 
         if conn is not None:
             return _query(conn)
-        with control_session() as session_conn:
+        with control_read_session() as session_conn:
             return _query(session_conn)
 
     def get_subscription_snapshot(
@@ -511,7 +515,7 @@ class SqlAlchemyCompanyRepository:
 
         if conn is not None:
             return _query(conn)
-        with control_session() as session_conn:
+        with control_read_session() as session_conn:
             return _query(session_conn)
 
     def list_company_module_subscriptions(
@@ -555,11 +559,11 @@ class SqlAlchemyCompanyRepository:
 
         if conn is not None:
             return _query(conn)
-        with control_session() as session_conn:
+        with control_read_session() as session_conn:
             return _query(session_conn)
 
     def list_company_module_catalog(self, ctx: CompanyContext) -> list[dict[str, Any]]:
-        with control_session() as conn:
+        with control_read_session() as conn:
             db = orm_session(conn)
             sub = db.scalar(
                 select(CompanySubscriptionModel).where(
@@ -627,7 +631,7 @@ class SqlAlchemyCompanyRepository:
 
     def list_retention_notices(self, company_id: UUID) -> list[dict[str, Any]]:
         notices: list[dict[str, Any]] = []
-        with control_session() as conn:
+        with control_read_session() as conn:
             db = orm_session(conn)
             plan_sub = db.scalar(
                 select(CompanySubscriptionModel).where(
@@ -1503,7 +1507,7 @@ class SqlAlchemyCompanyRepository:
 
         if conn is not None:
             return _query(conn)
-        with control_session() as session_conn:
+        with control_read_session() as session_conn:
             return _query(session_conn)
 
     def count_active_module_subscriptions_map(
@@ -1528,5 +1532,5 @@ class SqlAlchemyCompanyRepository:
 
         if conn is not None:
             return _query(conn)
-        with control_session() as session_conn:
+        with control_read_session() as session_conn:
             return _query(session_conn)

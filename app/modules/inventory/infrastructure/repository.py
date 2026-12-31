@@ -20,7 +20,10 @@ from app.shared_kernel.domain.exceptions import NotFoundError, ValidationError
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
-from app.shared_kernel.infrastructure.db.session import company_session
+from app.shared_kernel.infrastructure.db.session import (
+    company_read_only_session,
+    company_session,
+)
 
 
 def _parse_uuid(value: str, field_name: str) -> UUID:
@@ -143,7 +146,7 @@ class SqlAlchemyInventoryRepository:
         product_id: str | None = None,
         q: str | None = None,
     ) -> list[dict[str, Any]]:
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             conditions = self._build_inventory_conditions(
                 ctx,
                 conn,
@@ -169,7 +172,7 @@ class SqlAlchemyInventoryRepository:
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
         offset = (page - 1) * page_size
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             conditions = self._build_inventory_conditions(
                 ctx,
                 conn,
@@ -325,7 +328,7 @@ class SqlAlchemyInventoryRepository:
             )
         stmt = stmt.order_by(StockTransferModel.created_at.desc())
 
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             models = list(orm_session(conn).scalars(stmt).all())
             return self._enrich_transfers(ctx, conn, models)
 
@@ -349,7 +352,7 @@ class SqlAlchemyInventoryRepository:
             count_stmt = count_stmt.where(cond)
 
         offset = (page - 1) * page_size
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             db = orm_session(conn)
             total_count = int(db.scalar(count_stmt) or 0)
             models = list(
@@ -534,7 +537,7 @@ class SqlAlchemyInventoryRepository:
         unique_ids = list(dict.fromkeys(product_ids))
         if not unique_ids:
             return {}
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "branch_inventory"):
                 return {}
@@ -562,7 +565,7 @@ class SqlAlchemyInventoryRepository:
         product_id: UUID,
         conn: Connection | None = None,
     ) -> list[dict[str, Any]]:
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "branch_inventory"):
                 return []

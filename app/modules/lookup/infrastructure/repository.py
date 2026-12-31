@@ -24,7 +24,10 @@ from app.shared_kernel.domain.rules import (
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
-from app.shared_kernel.infrastructure.db.session import company_session
+from app.shared_kernel.infrastructure.db.session import (
+    company_read_only_session,
+    company_session,
+)
 
 
 class SqlAlchemyLookupRepository:
@@ -91,7 +94,7 @@ class SqlAlchemyLookupRepository:
         *,
         conn: Connection | None = None,
     ) -> list[dict[str, Any]]:
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "lookup_records"):
                 return []
@@ -114,7 +117,7 @@ class SqlAlchemyLookupRepository:
     ) -> tuple[list[dict[str, Any]], int]:
         conditions = self._build_lookup_conditions(q, category)
         offset = (page - 1) * page_size
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "lookup_records"):
                 return [], 0
@@ -133,7 +136,7 @@ class SqlAlchemyLookupRepository:
             return [self._serialize_public_preview(m) for m in models], total_count
 
     def get_admin_record(self, ctx: CompanyContext, record_id: UUID) -> dict[str, Any]:
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             model = orm_session(conn).scalar(
                 select(LookupRecordModel).where(LookupRecordModel.id == record_id)
             )
@@ -142,7 +145,7 @@ class SqlAlchemyLookupRepository:
             return self._serialize_admin_record(model)
 
     def list_admin_records(self, ctx: CompanyContext) -> list[dict[str, Any]]:
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             models = (
                 orm_session(conn)
                 .scalars(select(LookupRecordModel).order_by(LookupRecordModel.created_at.desc()))
@@ -161,7 +164,7 @@ class SqlAlchemyLookupRepository:
     ) -> tuple[list[dict[str, Any]], int]:
         conditions = self._build_lookup_conditions(q, category)
         offset = (page - 1) * page_size
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             db = orm_session(conn)
             total_count = int(
                 db.scalar(select(func.count()).select_from(LookupRecordModel).where(*conditions))
@@ -416,7 +419,7 @@ class SqlAlchemyLookupRepository:
         conn: Connection | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         offset = (page - 1) * page_size
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "lookup_orders") or not table_exists(
                 active_conn, ctx.schema_name, "lookup_records"
@@ -492,7 +495,7 @@ class SqlAlchemyLookupRepository:
         *,
         conn: Connection | None = None,
     ) -> int:
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "lookup_records"):
                 return 0

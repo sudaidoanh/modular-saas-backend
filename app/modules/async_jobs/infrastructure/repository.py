@@ -14,7 +14,10 @@ from app.shared_kernel.domain.exceptions import NotFoundError
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
-from app.shared_kernel.infrastructure.db.session import company_session
+from app.shared_kernel.infrastructure.db.session import (
+    company_read_only_session,
+    company_session,
+)
 from app.shared_kernel.infrastructure.observability.request_context import get_request_id
 
 
@@ -126,7 +129,7 @@ class SqlAlchemyAsyncJobsRepository:
         return summary
 
     def list_orders_for_export(self, ctx: CompanyContext) -> list[dict[str, Any]]:
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             return commerce_public.export_orders_rows(ctx, conn=conn)
 
     def mark_export_job_completed(
@@ -170,7 +173,7 @@ class SqlAlchemyAsyncJobsRepository:
             )
 
     def list_recent_jobs(self, ctx: CompanyContext, *, limit: int = 30) -> list[dict[str, Any]]:
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             models = (
                 orm_session(conn)
                 .scalars(
@@ -202,7 +205,7 @@ class SqlAlchemyAsyncJobsRepository:
             conditions.append(AsyncJobModel.request_id.startswith(clean_req, autoescape=True))
 
         offset = (page - 1) * page_size
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             db = orm_session(conn)
             total_count = int(
                 db.scalar(select(func.count()).select_from(AsyncJobModel).where(*conditions)) or 0
@@ -217,7 +220,7 @@ class SqlAlchemyAsyncJobsRepository:
             return [self._serialize_job(m) for m in models], total_count
 
     def get_completed_export_storage_key(self, ctx: CompanyContext, job_id: UUID) -> str:
-        with company_session(ctx) as conn:
+        with company_read_only_session(ctx) as conn:
             model = orm_session(conn).scalar(
                 select(AsyncJobModel).where(AsyncJobModel.id == job_id)
             )
@@ -237,7 +240,7 @@ class SqlAlchemyAsyncJobsRepository:
         if not clean_req:
             return []
         safe_limit = max(1, min(int(limit), 500))
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "async_jobs"):
                 return []
@@ -259,7 +262,7 @@ class SqlAlchemyAsyncJobsRepository:
         *,
         conn: Connection | None = None,
     ) -> int:
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "async_jobs"):
                 return 0
