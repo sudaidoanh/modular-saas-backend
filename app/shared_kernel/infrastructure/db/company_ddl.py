@@ -17,6 +17,8 @@ CORE_COMPANY_TABLES: tuple[str, ...] = (
     "idempotency_keys",
     "maintenance_access_requests",
     "tenant_messages",
+    "kanban_tasks",
+    "kanban_task_comments",
 )
 
 MODULE_TABLE_GROUPS: dict[ModuleKey, tuple[str, ...]] = {
@@ -258,6 +260,48 @@ def _core_ddl(safe: str) -> str:
 
         CREATE INDEX IF NOT EXISTS idx_tenant_messages_company_room_created
             ON {safe}.tenant_messages (company_id, room_key, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS {safe}.kanban_tasks (
+            id UUID PRIMARY KEY,
+            company_id UUID NOT NULL,
+            branch_id UUID REFERENCES {safe}.branches(id) ON DELETE SET NULL,
+            task_number VARCHAR(32) NOT NULL UNIQUE,
+            title VARCHAR(200) NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            status VARCHAR(32) NOT NULL DEFAULT 'todo',
+            priority VARCHAR(16) NOT NULL DEFAULT 'medium',
+            assignee_user_id UUID,
+            assignee_name VARCHAR(120) NOT NULL DEFAULT '',
+            assignee_email VARCHAR(160) NOT NULL DEFAULT '',
+            due_date VARCHAR(24),
+            tags_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+            position INTEGER NOT NULL DEFAULT 0,
+            version_lock INTEGER NOT NULL DEFAULT 1,
+            created_by_email VARCHAR(160) NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_kanban_tasks_company_status_pos
+            ON {safe}.kanban_tasks (company_id, status, position);
+        CREATE INDEX IF NOT EXISTS idx_kanban_tasks_company_priority
+            ON {safe}.kanban_tasks (company_id, priority);
+        CREATE INDEX IF NOT EXISTS idx_kanban_tasks_company_branch
+            ON {safe}.kanban_tasks (company_id, branch_id);
+
+        CREATE TABLE IF NOT EXISTS {safe}.kanban_task_comments (
+            id UUID PRIMARY KEY,
+            company_id UUID NOT NULL,
+            task_id UUID NOT NULL REFERENCES {safe}.kanban_tasks(id) ON DELETE CASCADE,
+            author_user_id UUID,
+            author_email VARCHAR(160) NOT NULL,
+            author_name VARCHAR(120) NOT NULL,
+            body TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_kanban_task_comments_company_task_created
+            ON {safe}.kanban_task_comments (company_id, task_id, created_at ASC);
 
         CREATE INDEX IF NOT EXISTS idx_audit_logs_company_branch_created
             ON {safe}.audit_logs (company_id, branch_id, created_at DESC);

@@ -121,6 +121,11 @@ COMPANY_MIGRATIONS: tuple[MigrationStep, ...] = (
         description="Custom storefront pages JSONB column on workspace_ui_configs",
         scope="company",
     ),
+    MigrationStep(
+        version="0010_tenant_kanban_board",
+        description="Tenant Notion-style Kanban board tasks & comments with FORCE RLS",
+        scope="company",
+    ),
 )
 
 

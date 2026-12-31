@@ -24,6 +24,7 @@ from app.organization.branches.presentation.router import router as branches_rou
 from app.organization.customer_portal.presentation.router import router as customer_portal_router
 from app.organization.identity.presentation.router import router as identity_router
 from app.organization.isolation.presentation.router import router as isolation_router
+from app.organization.kanban.presentation.router import router as kanban_router
 from app.organization.maintenance.presentation.router import router as maintenance_router
 from app.organization.messaging.presentation.router import router as messaging_router
 from app.organization.workspace.presentation.router import router as workspace_router
@@ -217,6 +218,7 @@ def create_app() -> FastAPI:
         audit_router,
         audit_ws_router,
         identity_router,
+        kanban_router,
         maintenance_router,
         messaging_router,
         customer_portal_router,

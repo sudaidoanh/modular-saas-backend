@@ -54,6 +54,8 @@ COMPANY_TABLES: tuple[str, ...] = (
     "idempotency_keys",
     "maintenance_access_requests",
     "tenant_messages",
+    "kanban_tasks",
+    "kanban_task_comments",
 )
 
 
