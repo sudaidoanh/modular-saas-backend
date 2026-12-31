@@ -4,10 +4,16 @@ import json
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import text
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.shared_kernel.domain.exceptions import ConflictError
 from app.shared_kernel.domain.value_objects import CompanyContext
+from app.shared_kernel.infrastructure.db.models import (
+    IdempotencyKeyModel,
+    PlatformIdempotencyKeyModel,
+)
+from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.session import company_session, control_session
 
 
@@ -15,6 +21,10 @@ def _decode_json_body(raw: Any) -> Any:
     if isinstance(raw, str):
         return json.loads(raw)
     return raw
+
+
+def _normalize_json_body(raw: Any) -> Any:
+    return json.loads(json.dumps(raw, default=str))
 
 
 class SqlAlchemyIdempotencyRepository:
@@ -28,108 +38,95 @@ class SqlAlchemyIdempotencyRepository:
         ctx: CompanyContext | None = None,
     ) -> tuple[str, int | None, Any]:
         norm_method = method.upper()
+        existing: IdempotencyKeyModel | PlatformIdempotencyKeyModel | None
         if ctx is not None:
             with company_session(ctx) as conn:
-                conn.execute(
-                    text(
-                        "DELETE FROM idempotency_keys "
-                        "WHERE company_id = :cid AND idempotency_key = :key "
-                        "AND expires_at < NOW()"
-                    ),
-                    {"cid": ctx.company_id, "key": key},
+                db = orm_session(conn)
+                db.execute(
+                    delete(IdempotencyKeyModel).where(
+                        IdempotencyKeyModel.company_id == ctx.company_id,
+                        IdempotencyKeyModel.idempotency_key == key,
+                        IdempotencyKeyModel.expires_at < func.now(),
+                    )
                 )
-                inserted = conn.execute(
-                    text(
-                        "INSERT INTO idempotency_keys "
-                        "(id, company_id, idempotency_key, method, path, request_hash, status) "
-                        "VALUES (:id, :cid, :key, :method, :path, :rhash, 'processing') "
-                        "ON CONFLICT (company_id, idempotency_key) DO NOTHING "
-                        "RETURNING id"
-                    ),
-                    {
-                        "id": uuid4(),
-                        "cid": ctx.company_id,
-                        "key": key,
-                        "method": norm_method,
-                        "path": path,
-                        "rhash": request_hash,
-                    },
+                inserted = db.execute(
+                    pg_insert(IdempotencyKeyModel)
+                    .values(
+                        id=uuid4(),
+                        company_id=ctx.company_id,
+                        idempotency_key=key,
+                        method=norm_method,
+                        path=path,
+                        request_hash=request_hash,
+                        status="processing",
+                    )
+                    .on_conflict_do_nothing(
+                        index_elements=[
+                            IdempotencyKeyModel.company_id,
+                            IdempotencyKeyModel.idempotency_key,
+                        ]
+                    )
+                    .returning(IdempotencyKeyModel.id)
                 ).first()
                 if inserted is not None:
                     return ("acquired", None, None)
 
-                existing = (
-                    conn.execute(
-                        text(
-                            "SELECT method, path, request_hash, status, "
-                            "response_status, response_body "
-                            "FROM idempotency_keys "
-                            "WHERE company_id = :cid AND idempotency_key = :key"
-                        ),
-                        {"cid": ctx.company_id, "key": key},
+                existing = db.scalar(
+                    select(IdempotencyKeyModel).where(
+                        IdempotencyKeyModel.company_id == ctx.company_id,
+                        IdempotencyKeyModel.idempotency_key == key,
                     )
-                    .mappings()
-                    .first()
                 )
         else:
             with control_session() as conn:
-                conn.execute(
-                    text(
-                        "DELETE FROM public.platform_idempotency_keys "
-                        "WHERE idempotency_key = :key AND expires_at < NOW()"
-                    ),
-                    {"key": key},
+                db = orm_session(conn)
+                db.execute(
+                    delete(PlatformIdempotencyKeyModel).where(
+                        PlatformIdempotencyKeyModel.idempotency_key == key,
+                        PlatformIdempotencyKeyModel.expires_at < func.now(),
+                    )
                 )
-                inserted = conn.execute(
-                    text(
-                        "INSERT INTO public.platform_idempotency_keys "
-                        "(id, idempotency_key, method, path, request_hash, status) "
-                        "VALUES (:id, :key, :method, :path, :rhash, 'processing') "
-                        "ON CONFLICT (idempotency_key) DO NOTHING "
-                        "RETURNING id"
-                    ),
-                    {
-                        "id": uuid4(),
-                        "key": key,
-                        "method": norm_method,
-                        "path": path,
-                        "rhash": request_hash,
-                    },
+                inserted = db.execute(
+                    pg_insert(PlatformIdempotencyKeyModel)
+                    .values(
+                        id=uuid4(),
+                        idempotency_key=key,
+                        method=norm_method,
+                        path=path,
+                        request_hash=request_hash,
+                        status="processing",
+                    )
+                    .on_conflict_do_nothing(
+                        index_elements=[PlatformIdempotencyKeyModel.idempotency_key]
+                    )
+                    .returning(PlatformIdempotencyKeyModel.id)
                 ).first()
                 if inserted is not None:
                     return ("acquired", None, None)
 
-                existing = (
-                    conn.execute(
-                        text(
-                            "SELECT method, path, request_hash, status, "
-                            "response_status, response_body "
-                            "FROM public.platform_idempotency_keys "
-                            "WHERE idempotency_key = :key"
-                        ),
-                        {"key": key},
+                existing = db.scalar(
+                    select(PlatformIdempotencyKeyModel).where(
+                        PlatformIdempotencyKeyModel.idempotency_key == key,
                     )
-                    .mappings()
-                    .first()
                 )
 
-        if not existing:
+        if existing is None:
             raise ConflictError("A request with this Idempotency-Key is currently in progress")
 
         if (
-            str(existing["request_hash"]).strip() != request_hash
-            or str(existing["method"]).upper() != norm_method
-            or str(existing["path"]) != path
+            str(existing.request_hash).strip() != request_hash
+            or str(existing.method).upper() != norm_method
+            or str(existing.path) != path
         ):
             raise ConflictError("Idempotency-Key was already used with a different request payload")
 
-        if str(existing["status"]) == "processing":
+        if str(existing.status) == "processing":
             raise ConflictError("A request with this Idempotency-Key is currently in progress")
 
         cached_status = (
-            int(existing["response_status"]) if existing["response_status"] is not None else 200
+            int(existing.response_status) if existing.response_status is not None else 200
         )
-        return ("replayed", cached_status, _decode_json_body(existing["response_body"]))
+        return ("replayed", cached_status, _decode_json_body(existing.response_body))
 
     def complete_request(
         self,
@@ -139,37 +136,31 @@ class SqlAlchemyIdempotencyRepository:
         *,
         ctx: CompanyContext | None = None,
     ) -> None:
-        serialized = json.dumps(response_body, default=str)
+        normalized_body = _normalize_json_body(response_body)
         if ctx is not None:
             with company_session(ctx) as conn:
-                conn.execute(
-                    text(
-                        "UPDATE idempotency_keys "
-                        "SET status = 'completed', response_status = :rstatus, "
-                        "response_body = CAST(:rbody AS jsonb) "
-                        "WHERE company_id = :cid AND idempotency_key = :key"
-                    ),
-                    {
-                        "rstatus": response_status,
-                        "rbody": serialized,
-                        "cid": ctx.company_id,
-                        "key": key,
-                    },
+                orm_session(conn).execute(
+                    update(IdempotencyKeyModel)
+                    .where(
+                        IdempotencyKeyModel.company_id == ctx.company_id,
+                        IdempotencyKeyModel.idempotency_key == key,
+                    )
+                    .values(
+                        status="completed",
+                        response_status=response_status,
+                        response_body=normalized_body,
+                    )
                 )
         else:
             with control_session() as conn:
-                conn.execute(
-                    text(
-                        "UPDATE public.platform_idempotency_keys "
-                        "SET status = 'completed', response_status = :rstatus, "
-                        "response_body = CAST(:rbody AS jsonb) "
-                        "WHERE idempotency_key = :key"
-                    ),
-                    {
-                        "rstatus": response_status,
-                        "rbody": serialized,
-                        "key": key,
-                    },
+                orm_session(conn).execute(
+                    update(PlatformIdempotencyKeyModel)
+                    .where(PlatformIdempotencyKeyModel.idempotency_key == key)
+                    .values(
+                        status="completed",
+                        response_status=response_status,
+                        response_body=normalized_body,
+                    )
                 )
 
     def abort_request(
@@ -180,20 +171,18 @@ class SqlAlchemyIdempotencyRepository:
     ) -> None:
         if ctx is not None:
             with company_session(ctx) as conn:
-                conn.execute(
-                    text(
-                        "DELETE FROM idempotency_keys "
-                        "WHERE company_id = :cid AND idempotency_key = :key "
-                        "AND status = 'processing'"
-                    ),
-                    {"cid": ctx.company_id, "key": key},
+                orm_session(conn).execute(
+                    delete(IdempotencyKeyModel).where(
+                        IdempotencyKeyModel.company_id == ctx.company_id,
+                        IdempotencyKeyModel.idempotency_key == key,
+                        IdempotencyKeyModel.status == "processing",
+                    )
                 )
         else:
             with control_session() as conn:
-                conn.execute(
-                    text(
-                        "DELETE FROM public.platform_idempotency_keys "
-                        "WHERE idempotency_key = :key AND status = 'processing'"
-                    ),
-                    {"key": key},
+                orm_session(conn).execute(
+                    delete(PlatformIdempotencyKeyModel).where(
+                        PlatformIdempotencyKeyModel.idempotency_key == key,
+                        PlatformIdempotencyKeyModel.status == "processing",
+                    )
                 )

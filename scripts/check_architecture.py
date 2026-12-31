@@ -22,6 +22,71 @@ DOMAIN_ALLOWED_FILENAMES: frozenset[str] = frozenset(
         "exceptions.py",
         "ports.py",
         "rules.py",
+        "gateway_registry.py",
+    }
+)
+
+MODULE_GROUPS: frozenset[str] = frozenset(
+    {
+        "modules",
+        "organization",
+        "platform",
+    }
+)
+
+SHARED_KERNEL_FORBIDDEN_APPS: frozenset[str] = frozenset(
+    {
+        "modules",
+        "organization",
+        "platform",
+        "bootstrap",
+    }
+)
+
+BOOTSTRAP_IMPORT_TEMP_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "app/platform/application/service.py",
+    }
+)
+
+WAVE1_STRICT_BOUNDARY_PREFIXES: tuple[str, ...] = (
+    "app/organization/branches/",
+    "app/organization/audit/",
+    "app/organization/identity/",
+)
+
+WAVE1_STRICT_BOUNDARY_FILES: frozenset[str] = frozenset(
+    {
+        "app/platform/companies/public.py",
+    }
+)
+
+WAVE1_NO_RAW_TEXT_FILES: frozenset[str] = frozenset(
+    {
+        "app/shared_kernel/infrastructure/db/idempotency_repository.py",
+        "app/shared_kernel/infrastructure/security/principal_repository.py",
+        "app/organization/branches/infrastructure/repository.py",
+        "app/organization/audit/infrastructure/repository.py",
+        "app/organization/identity/infrastructure/repository.py",
+    }
+)
+
+DB_SESSION_ONLY_CALLS: frozenset[str] = frozenset(
+    {
+        "company_session",
+        "company_read_only_session",
+        "control_session",
+        "admin_transaction",
+        "owner_transaction",
+        "owner_company_read_session",
+    }
+)
+
+ORM_BASE_NAMES: frozenset[str] = frozenset(
+    {
+        "ControlBase",
+        "TenantBase",
+        "DeclarativeBase",
     }
 )
 
@@ -137,8 +202,16 @@ def classify_file(rel_path: str) -> str | None:
         if len(parts) == 4 and filename == "config.py":
             return "shared_infrastructure"
         if len(parts) == 5 and parts[3] in SHARED_INFRA_ALLOWED_SUBDIRS:
+            if parts[3] == "db" and (
+                filename == "models.py"
+                or (filename.endswith("_models.py") and filename != "_models.py")
+            ):
+                return "infrastructure_models"
             return "shared_infrastructure"
         return None
+
+    if len(parts) == 4 and parts[1] in MODULE_GROUPS and filename == "public.py":
+        return "module_public_gateway"
 
     if norm == "app/shared_kernel/presentation/exception_handlers.py":
         return "presentation_exception_handlers"
@@ -179,6 +252,10 @@ def classify_file(rel_path: str) -> str | None:
                 filename.endswith("_repository.py") and filename != "_repository.py"
             ):
                 return "infrastructure_repository"
+            if filename == "models.py" or (
+                filename.endswith("_models.py") and filename != "_models.py"
+            ):
+                return "infrastructure_models"
             return None
 
         if parent == "domain":
@@ -746,6 +823,250 @@ def _check_validator_router_or_app_usage(
     return violations
 
 
+def _extract_module_root(norm_rel: str) -> tuple[str, str] | None:
+    parts = PurePosixPath(norm_rel).parts
+    if (
+        len(parts) >= 4
+        and parts[0] == "app"
+        and parts[1] in MODULE_GROUPS
+        and parts[2] not in {"application", "presentation", "infrastructure", "domain"}
+    ):
+        return (parts[1], parts[2])
+    return None
+
+
+def _import_full_targets(entry: _ImportEntry) -> list[str]:
+    if entry.is_from:
+        if entry.imported_name == "*":
+            return [entry.resolved_module] if entry.resolved_module else []
+        full = (
+            f"{entry.resolved_module}.{entry.imported_name}"
+            if entry.resolved_module
+            else entry.imported_name
+        )
+        return [full]
+    return [entry.resolved_module] if entry.resolved_module else []
+
+
+def _check_shared_kernel_isolation(
+    imports: list[_ImportEntry],
+    norm_rel: str,
+) -> list[Violation]:
+    violations: list[Violation] = []
+    seen_lines: set[int] = set()
+    for entry in imports:
+        for target in _import_full_targets(entry):
+            segs = [s for s in target.split(".") if s]
+            if (
+                len(segs) >= 2
+                and segs[0] == "app"
+                and segs[1] in SHARED_KERNEL_FORBIDDEN_APPS
+                and entry.lineno not in seen_lines
+            ):
+                seen_lines.add(entry.lineno)
+                violations.append(
+                    Violation(
+                        file=norm_rel,
+                        line=entry.lineno,
+                        rule="ARCH902",
+                        message=(
+                            f"shared_kernel is forbidden from importing '{target}' "
+                            "(use shared_kernel.domain.gateway_registry ports instead)"
+                        ),
+                    )
+                )
+    return violations
+
+
+def _check_runtime_bootstrap_imports(
+    imports: list[_ImportEntry],
+    norm_rel: str,
+) -> list[Violation]:
+    violations: list[Violation] = []
+    seen_lines: set[int] = set()
+    for entry in imports:
+        for target in _import_full_targets(entry):
+            segs = [s for s in target.split(".") if s]
+            if (
+                len(segs) >= 2
+                and segs[0] == "app"
+                and segs[1] == "bootstrap"
+                and entry.lineno not in seen_lines
+            ):
+                seen_lines.add(entry.lineno)
+                violations.append(
+                    Violation(
+                        file=norm_rel,
+                        line=entry.lineno,
+                        rule="ARCH903",
+                        message=f"Runtime module is forbidden from importing '{target}'",
+                    )
+                )
+    return violations
+
+
+def _check_module_boundary(
+    imports: list[_ImportEntry],
+    norm_rel: str,
+) -> list[Violation]:
+    own_mod = _extract_module_root(norm_rel)
+    violations: list[Violation] = []
+    seen_lines: set[int] = set()
+    for entry in imports:
+        for target in _import_full_targets(entry):
+            segs = [s for s in target.split(".") if s]
+            if not segs or segs[0] != "app":
+                continue
+            if len(segs) >= 2 and segs[1] in {"shared_kernel", "bootstrap"}:
+                continue
+            if own_mod is not None and len(segs) >= 3 and (segs[1], segs[2]) == own_mod:
+                continue
+            if len(segs) >= 4 and segs[1] in MODULE_GROUPS and segs[3] == "public":
+                continue
+            if entry.lineno not in seen_lines:
+                seen_lines.add(entry.lineno)
+                violations.append(
+                    Violation(
+                        file=norm_rel,
+                        line=entry.lineno,
+                        rule="ARCH901",
+                        message=(
+                            f"Cross-module internal import '{target}' is forbidden; "
+                            "import only from another module's public.py gateway"
+                        ),
+                    )
+                )
+    return violations
+
+
+def _check_no_raw_text(
+    tree: ast.AST,
+    imports: list[_ImportEntry],
+    symbol_map: dict[str, set[str]],
+    norm_rel: str,
+    rule: str = "ARCH904",
+    role: str = "ORM-migrated repository",
+) -> list[Violation]:
+    violations: list[Violation] = []
+    seen_import_lines: set[int] = set()
+    for entry in imports:
+        is_text_import = (
+            entry.is_from and entry.top_package == "sqlalchemy" and entry.imported_name == "text"
+        )
+        if is_text_import and entry.lineno not in seen_import_lines:
+            seen_import_lines.add(entry.lineno)
+            violations.append(
+                Violation(
+                    file=norm_rel,
+                    line=entry.lineno,
+                    rule=rule,
+                    message=f"sqlalchemy.text import is forbidden in {role}",
+                )
+            )
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            matched = _match_forbidden_db_call(node, symbol_map, frozenset({"text"}))
+            if matched is not None:
+                violations.append(
+                    Violation(
+                        file=norm_rel,
+                        line=node.lineno,
+                        rule=rule,
+                        message=f"Raw SQL text() call is forbidden in {role}",
+                    )
+                )
+    return violations
+
+
+def _check_db_session_calls_only(
+    tree: ast.AST,
+    symbol_map: dict[str, set[str]],
+    norm_rel: str,
+    rule: str,
+    role: str,
+) -> list[Violation]:
+    violations: list[Violation] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            matched = _match_forbidden_db_call(node, symbol_map, DB_SESSION_ONLY_CALLS)
+            if matched is not None:
+                violations.append(
+                    Violation(
+                        file=norm_rel,
+                        line=node.lineno,
+                        rule=rule,
+                        message=f"Call to '{matched}()' is forbidden in {role}",
+                    )
+                )
+    return violations
+
+
+def _is_orm_models_module_import(entry: _ImportEntry) -> bool:
+    for target in _import_full_targets(entry):
+        segs = [s for s in target.split(".") if s]
+        for seg in segs:
+            if seg == "models" or (seg.endswith("_models") and seg != "_models"):
+                return True
+    return False
+
+
+def _is_orm_base_ref(expr: ast.expr, symbol_map: dict[str, set[str]]) -> bool:
+    candidates = _resolve_candidates(expr, symbol_map)
+    return any(
+        c in ORM_BASE_NAMES or any(c.endswith(f".{base}") for base in ORM_BASE_NAMES)
+        for c in candidates
+    )
+
+
+def _check_public_gateway_rules(
+    tree: ast.AST,
+    imports: list[_ImportEntry],
+    symbol_map: dict[str, set[str]],
+    router_vars: set[str],
+    norm_rel: str,
+) -> list[Violation]:
+    role = "module_public_gateway"
+    violations: list[Violation] = []
+    violations.extend(_check_fastapi_imports(imports, norm_rel, "ARCH905", role))
+    violations.extend(_check_pydantic_imports(imports, norm_rel, "ARCH905", role))
+    violations.extend(_check_basemodel_subclasses(tree, symbol_map, norm_rel, "ARCH905", role))
+    violations.extend(_check_router_decorators(tree, router_vars, norm_rel, "ARCH905", role))
+    violations.extend(_check_no_raw_text(tree, imports, symbol_map, norm_rel, "ARCH905", role))
+
+    seen_model_lines: set[int] = set()
+    for entry in imports:
+        if _is_orm_models_module_import(entry) and entry.lineno not in seen_model_lines:
+            seen_model_lines.add(entry.lineno)
+            violations.append(
+                Violation(
+                    file=norm_rel,
+                    line=entry.lineno,
+                    rule="ARCH905",
+                    message=(
+                        "ORM models import is forbidden in module_public_gateway "
+                        "(gateways must return pure dicts/DTOs via repository/service)"
+                    ),
+                )
+            )
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and any(
+            _is_orm_base_ref(base, symbol_map) for base in node.bases
+        ):
+            violations.append(
+                Violation(
+                    file=norm_rel,
+                    line=node.lineno,
+                    rule="ARCH905",
+                    message=(
+                        f"ORM model class '{node.name}' is forbidden in module_public_gateway"
+                    ),
+                )
+            )
+
+    return violations
+
+
 def scan_file(path: Path, rel_path: str) -> list[Violation]:
     """Scan a single Python file against its classified architectural role."""
     norm_rel = _normalize_rel_path(rel_path)
@@ -876,6 +1197,20 @@ def scan_file(path: Path, rel_path: str) -> list[Violation]:
         if norm_rel not in OWNER_TX_REPO_ALLOWLIST:
             violations.extend(_check_owner_transaction_calls(tree, symbol_map, norm_rel))
 
+    elif role == "infrastructure_models":
+        violations.extend(_check_fastapi_imports(imports, norm_rel, "ARCH601", role))
+        violations.extend(_check_pydantic_imports(imports, norm_rel, "ARCH602", role))
+        violations.extend(_check_basemodel_subclasses(tree, symbol_map, norm_rel, "ARCH602", role))
+        violations.extend(_check_router_decorators(tree, router_vars, norm_rel, "ARCH603", role))
+        violations.extend(_check_no_raw_text(tree, imports, symbol_map, norm_rel, "ARCH904", role))
+        violations.extend(_check_db_session_calls_only(tree, symbol_map, norm_rel, "ARCH604", role))
+
+    elif role == "module_public_gateway":
+        violations.extend(
+            _check_public_gateway_rules(tree, imports, symbol_map, router_vars, norm_rel)
+        )
+        violations.extend(_check_module_boundary(imports, norm_rel))
+
     elif role == "shared_infrastructure":
         violations.extend(_check_fastapi_imports(imports, norm_rel, "ARCH605", role))
         violations.extend(_check_basemodel_subclasses(tree, symbol_map, norm_rel, "ARCH605", role))
@@ -913,6 +1248,28 @@ def scan_file(path: Path, rel_path: str) -> list[Violation]:
                         ),
                     )
                 )
+
+    # Cross-cutting Modular Monolith & ORM isolation rules (ARCH901-ARCH904)
+    if norm_rel.startswith("app/shared_kernel/"):
+        violations.extend(_check_shared_kernel_isolation(imports, norm_rel))
+
+    parts = PurePosixPath(norm_rel).parts
+    if (
+        len(parts) >= 2
+        and parts[0] == "app"
+        and parts[1] in MODULE_GROUPS
+        and norm_rel not in BOOTSTRAP_IMPORT_TEMP_ALLOWLIST
+    ):
+        violations.extend(_check_runtime_bootstrap_imports(imports, norm_rel))
+
+    if role != "module_public_gateway" and (
+        norm_rel in WAVE1_STRICT_BOUNDARY_FILES
+        or any(norm_rel.startswith(prefix) for prefix in WAVE1_STRICT_BOUNDARY_PREFIXES)
+    ):
+        violations.extend(_check_module_boundary(imports, norm_rel))
+
+    if norm_rel in WAVE1_NO_RAW_TEXT_FILES:
+        violations.extend(_check_no_raw_text(tree, imports, symbol_map, norm_rel))
 
     violations.sort(key=lambda v: (v.file, v.line, v.rule, v.message))
     return violations

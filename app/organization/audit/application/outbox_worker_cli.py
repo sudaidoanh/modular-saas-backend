@@ -4,7 +4,7 @@ import json
 from typing import Any
 
 from app.organization.audit.infrastructure.repository import SqlAlchemyOutboxRepository
-from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
+from app.platform.companies.public import get_company_by_slug, list_active_companies
 from app.shared_kernel.domain.ports import MailPort
 from app.shared_kernel.infrastructure.mail.smtp_mail import SmtpMailAdapter
 
@@ -15,7 +15,6 @@ def run_outbox_relay_cycle(
     retry_backoff_seconds: int = 30,
 ) -> dict[str, Any]:
     """Relay pending outbox events across all active company schemas."""
-    company_repo = SqlAlchemyCompanyRepository()
     outbox_repo = SqlAlchemyOutboxRepository()
     adapter: MailPort = mail or SmtpMailAdapter()
 
@@ -23,12 +22,12 @@ def run_outbox_relay_cycle(
     totals = {"relayed_count": 0, "failed_count": 0, "dead_lettered_count": 0}
     errors: dict[str, str] = {}
 
-    for company in company_repo.list_companies():
-        if str(company.get("status", "")) != "active":
-            continue
+    for company in list_active_companies():
         slug = str(company["slug"])
         try:
-            ctx = company_repo.get_active_company_by_slug(slug)
+            ctx = get_company_by_slug(slug)
+            if ctx is None:
+                continue
             res = outbox_repo.relay_pending_events(
                 ctx,
                 adapter,

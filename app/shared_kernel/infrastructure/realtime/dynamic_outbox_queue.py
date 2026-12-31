@@ -10,6 +10,11 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from app.shared_kernel.domain.exceptions import NotFoundError
+from app.shared_kernel.domain.gateway_registry import (
+    get_company_context_resolver,
+    get_outbox_runtime_port,
+)
 from app.shared_kernel.infrastructure.config import get_settings
 from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
 
@@ -20,16 +25,11 @@ _OutboxJob = tuple[str, str | None, float]
 
 
 def _default_outbox_processor(company_slug: str, event_id: str | None) -> dict[str, int]:
-    from app.organization.audit.infrastructure.repository import SqlAlchemyOutboxRepository
-    from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
-    from app.shared_kernel.infrastructure.mail.smtp_mail import SmtpMailAdapter
-
-    company_repo = SqlAlchemyCompanyRepository()
-    outbox_repo = SqlAlchemyOutboxRepository()
-    ctx = company_repo.get_active_company_by_slug(company_slug)
-    return outbox_repo.relay_pending_events(
+    ctx = get_company_context_resolver().get_company_by_slug(company_slug)
+    if ctx is None:
+        raise NotFoundError(f"Company '{company_slug}' not found")
+    return get_outbox_runtime_port().relay_pending_events(
         ctx,
-        SmtpMailAdapter(),
         max_batch=10,
         retry_backoff_seconds=30,
         target_event_id=event_id,

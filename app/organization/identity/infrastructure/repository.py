@@ -1,15 +1,21 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
+from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import text
+from sqlalchemy import Connection, delete, func, insert, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 
-from app.organization.audit.infrastructure.repository import (
-    SqlAlchemyAuditRepository,
-    SqlAlchemyOutboxRepository,
+from app.organization.audit.public import enqueue_outbox_event, record_audit_event
+from app.organization.branches.public import get_branch_by_id, get_branches_by_ids
+from app.organization.identity.infrastructure.models import (
+    CompanyMembershipModel,
+    UserModel,
 )
+from app.platform.companies.public import get_companies_by_ids
 from app.shared_kernel.domain.constants import Role
 from app.shared_kernel.domain.exceptions import (
     AuthenticationError,
@@ -18,6 +24,7 @@ from app.shared_kernel.domain.exceptions import (
     ValidationError,
 )
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext, MembershipClaim
+from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.session import company_session, control_session
 from app.shared_kernel.infrastructure.security.jwt_service import (
     DUMMY_PASSWORD_HASH,
@@ -64,69 +71,135 @@ def _parse_company_role(role: str) -> Role:
     return parsed
 
 
-class SqlAlchemyIdentityRepository:
-    def authenticate(self, email: str, password: str) -> dict[str, Any]:
-        with control_session() as conn:
-            user = (
-                conn.execute(
-                    text(
-                        "SELECT id, email, full_name, password_hash, is_platform_admin "
-                        "FROM public.users WHERE lower(email) = lower(:email)"
-                    ),
-                    {"email": email.strip()},
-                )
-                .mappings()
-                .first()
-            )
-            if not user:
-                verify_password(password, DUMMY_PASSWORD_HASH)
-                raise AuthenticationError("Invalid email or password")
-            if not verify_password(password, str(user["password_hash"])):
-                raise AuthenticationError("Invalid email or password")
+def _serialize_user_brief(user: UserModel) -> dict[str, Any]:
+    return {
+        "id": str(user.id),
+        "email": str(user.email),
+        "full_name": str(user.full_name),
+        "is_platform_admin": bool(user.is_platform_admin),
+        "created_at": user.created_at.isoformat() if user.created_at else None,
+    }
 
-            is_platform_admin = bool(user["is_platform_admin"])
+
+def _serialize_temp_membership(
+    membership: CompanyMembershipModel,
+    user: UserModel,
+    db_now: datetime,
+) -> dict[str, Any]:
+    is_revoked = membership.revoked_at is not None
+    is_expired = membership.expires_at is not None and membership.expires_at <= db_now
+    if is_revoked:
+        status = "revoked"
+    elif is_expired:
+        status = "expired"
+    else:
+        status = "active"
+    return {
+        "user_id": str(membership.user_id),
+        "email": str(user.email),
+        "full_name": str(user.full_name),
+        "role": str(membership.role),
+        "is_temp_maintenance": bool(membership.is_temp_maintenance),
+        "status": status,
+        "is_expired": is_expired,
+        "is_revoked": is_revoked,
+        "expires_at": membership.expires_at.isoformat() if membership.expires_at else None,
+        "revoked_at": membership.revoked_at.isoformat() if membership.revoked_at else None,
+        "notes": str(membership.notes or ""),
+        "created_at": membership.created_at.isoformat() if membership.created_at else None,
+    }
+
+
+class SqlAlchemyIdentityRepository:
+    @staticmethod
+    def _build_memberships_for_user(
+        conn: Connection,
+        user_id: UUID,
+    ) -> tuple[dict[str, MembershipClaim], bool]:
+        """Return (active_memberships_by_slug, has_inactive_temp_membership)."""
+        db = orm_session(conn)
+        rows = db.scalars(
+            select(CompanyMembershipModel).where(CompanyMembershipModel.user_id == user_id)
+        ).all()
+        if not rows:
+            return {}, False
+
+        company_ids = [r.company_id for r in rows]
+        company_map = get_companies_by_ids(company_ids, active_only=True, conn=conn)
+        db_now: datetime = conn.execute(select(func.now())).scalar_one()
+
+        memberships: dict[str, MembershipClaim] = {}
+        has_inactive_temp = False
+
+        for r in rows:
+            company = company_map.get(r.company_id)
+            if company is None or str(company.get("status", "")) != "active":
+                continue
+            is_inactive = r.revoked_at is not None or (
+                r.expires_at is not None and r.expires_at <= db_now
+            )
+            if is_inactive:
+                if bool(r.is_temp_maintenance):
+                    has_inactive_temp = True
+                continue
+            memberships[str(company["slug"])] = MembershipClaim(
+                role=Role(str(r.role)),
+                branch_id=str(r.branch_id) if r.branch_id else None,
+                is_temp_maintenance=bool(r.is_temp_maintenance),
+                expires_at=r.expires_at.isoformat() if r.expires_at else None,
+            )
+
+        return memberships, has_inactive_temp
+
+    def load_principal_by_user_id(self, user_id: UUID) -> AuthPrincipal | None:
+        with control_session() as conn:
+            user = orm_session(conn).scalar(select(UserModel).where(UserModel.id == user_id))
+            if user is None:
+                return None
+
+            is_platform_admin = bool(user.is_platform_admin)
             if is_platform_admin:
                 memberships: dict[str, MembershipClaim] = {}
             else:
-                rows = (
-                    conn.execute(
-                        text(
-                            "SELECT c.slug, m.role, m.branch_id, m.is_temp_maintenance, "
-                            "m.expires_at, m.revoked_at, "
-                            "(m.revoked_at IS NOT NULL OR "
-                            "(m.expires_at IS NOT NULL AND m.expires_at <= NOW())) "
-                            "AS is_inactive "
-                            "FROM public.company_memberships m "
-                            "JOIN public.companies c ON c.id = m.company_id "
-                            "WHERE m.user_id = :uid"
-                        ),
-                        {"uid": user["id"]},
-                    )
-                    .mappings()
-                    .all()
+                memberships, has_inactive_temp = self._build_memberships_for_user(conn, user.id)
+                if not memberships and has_inactive_temp:
+                    return None
+
+        return AuthPrincipal(
+            user_id=user.id,
+            email=str(user.email),
+            full_name=str(user.full_name),
+            is_platform_admin=is_platform_admin,
+            memberships=memberships,
+        )
+
+    def authenticate(self, email: str, password: str) -> dict[str, Any]:
+        with control_session() as conn:
+            user = orm_session(conn).scalar(
+                select(UserModel).where(func.lower(UserModel.email) == email.strip().lower())
+            )
+            if user is None:
+                verify_password(password, DUMMY_PASSWORD_HASH)
+                raise AuthenticationError("Invalid email or password")
+            if not verify_password(password, str(user.password_hash)):
+                raise AuthenticationError("Invalid email or password")
+
+            is_platform_admin = bool(user.is_platform_admin)
+            if is_platform_admin:
+                memberships: dict[str, MembershipClaim] = {}
+            else:
+                memberships, has_expired_or_revoked_temp = self._build_memberships_for_user(
+                    conn, user.id
                 )
-                active_rows = [r for r in rows if not bool(r["is_inactive"])]
-                has_expired_or_revoked_temp = any(
-                    bool(r["is_temp_maintenance"]) and bool(r["is_inactive"]) for r in rows
-                )
-                if not active_rows and has_expired_or_revoked_temp:
+                if not memberships and has_expired_or_revoked_temp:
                     raise AuthenticationError(
                         "Temporary maintenance account has expired or been revoked"
                     )
-                memberships = {
-                    str(r["slug"]): MembershipClaim(
-                        role=Role(str(r["role"])),
-                        branch_id=str(r["branch_id"]) if r["branch_id"] else None,
-                        is_temp_maintenance=bool(r["is_temp_maintenance"]),
-                        expires_at=r["expires_at"].isoformat() if r["expires_at"] else None,
-                    )
-                    for r in active_rows
-                }
 
         principal = AuthPrincipal(
-            user_id=user["id"],
-            email=str(user["email"]),
-            full_name=str(user["full_name"]),
+            user_id=user.id,
+            email=str(user.email),
+            full_name=str(user.full_name),
             is_platform_admin=is_platform_admin,
             memberships=memberships,
         )
@@ -140,46 +213,29 @@ class SqlAlchemyIdentityRepository:
         self, user_id: UUID, current_password: str, new_password: str
     ) -> dict[str, str]:
         with control_session() as conn:
-            user = (
-                conn.execute(
-                    text("SELECT password_hash FROM public.users WHERE id = :uid"),
-                    {"uid": user_id},
-                )
-                .mappings()
-                .first()
-            )
-            if not user or not verify_password(current_password, str(user["password_hash"])):
+            db = orm_session(conn)
+            stored_hash = db.scalar(select(UserModel.password_hash).where(UserModel.id == user_id))
+            if stored_hash is None or not verify_password(current_password, str(stored_hash)):
                 raise AuthenticationError("Current password is incorrect")
 
-            conn.execute(
-                text("UPDATE public.users SET password_hash = :ph WHERE id = :uid"),
-                {"ph": hash_password(new_password), "uid": user_id},
+            db.execute(
+                update(UserModel)
+                .where(UserModel.id == user_id)
+                .values(password_hash=hash_password(new_password))
             )
         return {"status": "password_updated"}
 
-    def _load_branch_map(self, ctx: CompanyContext) -> dict[str, str]:
-        with company_session(ctx) as conn:
-            rows = conn.execute(text("SELECT id, name FROM branches")).mappings().all()
-        return {str(r["id"]): str(r["name"]) for r in rows}
-
-    def _resolve_active_branch(self, ctx: CompanyContext, branch_id: str) -> tuple[UUID, str]:
+    @staticmethod
+    def _resolve_active_branch(ctx: CompanyContext, branch_id: str) -> tuple[UUID, str]:
         try:
             branch_uuid = UUID(branch_id)
         except ValueError as exc:
             raise ValidationError(f"Invalid branch_id '{branch_id}'") from exc
 
-        with company_session(ctx) as conn:
-            row = (
-                conn.execute(
-                    text("SELECT id, name FROM branches WHERE id = :bid AND is_active = TRUE"),
-                    {"bid": branch_uuid},
-                )
-                .mappings()
-                .first()
-            )
-        if not row:
+        branch = get_branch_by_id(ctx, branch_uuid)
+        if branch is None or not bool(branch.get("is_active", False)):
             raise ValidationError(f"Active branch '{branch_id}' not found in company '{ctx.slug}'")
-        return UUID(str(row["id"])), str(row["name"])
+        return UUID(str(branch["id"])), str(branch["name"])
 
     @staticmethod
     def _serialize_member(
@@ -204,63 +260,65 @@ class SqlAlchemyIdentityRepository:
     def get_team_member(self, ctx: CompanyContext, user_id: UUID) -> dict[str, Any]:
         with control_session() as conn:
             row = (
-                conn.execute(
-                    text(
-                        "SELECT m.user_id, u.email, u.full_name, m.role, m.branch_id "
-                        "FROM public.company_memberships m "
-                        "JOIN public.users u ON u.id = m.user_id "
-                        "WHERE m.company_id = :cid AND m.user_id = :uid"
-                    ),
-                    {"cid": ctx.company_id, "uid": user_id},
+                orm_session(conn)
+                .execute(
+                    select(CompanyMembershipModel, UserModel)
+                    .join(UserModel, UserModel.id == CompanyMembershipModel.user_id)
+                    .where(
+                        CompanyMembershipModel.company_id == ctx.company_id,
+                        CompanyMembershipModel.user_id == user_id,
+                    )
                 )
-                .mappings()
                 .first()
             )
-        if not row:
+        if row is None:
             raise NotFoundError(f"Team member '{user_id}' not found in company '{ctx.slug}'")
-        bid = UUID(str(row["branch_id"])) if row["branch_id"] else None
-        branch_name = self._load_branch_map(ctx).get(str(bid)) if bid else None
+        membership, user = row
+        bid = membership.branch_id
+        branch_name: str | None = None
+        if bid is not None:
+            branch = get_branch_by_id(ctx, bid)
+            branch_name = str(branch["name"]) if branch is not None else None
         return self._serialize_member(
-            user_id=UUID(str(row["user_id"])),
-            email=str(row["email"]),
-            full_name=str(row["full_name"]),
-            role=str(row["role"]),
+            user_id=membership.user_id,
+            email=str(user.email),
+            full_name=str(user.full_name),
+            role=str(membership.role),
             branch_id=bid,
             branch_name=branch_name,
         )
 
     def list_team(self, ctx: CompanyContext) -> list[dict[str, Any]]:
-        branch_map = self._load_branch_map(ctx)
         with control_session() as conn:
             rows = (
-                conn.execute(
-                    text(
-                        "SELECT m.user_id, u.email, u.full_name, m.role, m.branch_id "
-                        "FROM public.company_memberships m "
-                        "JOIN public.users u ON u.id = m.user_id "
-                        "WHERE m.company_id = :cid "
-                        "ORDER BY m.created_at ASC, u.email ASC"
-                    ),
-                    {"cid": ctx.company_id},
+                orm_session(conn)
+                .execute(
+                    select(CompanyMembershipModel, UserModel)
+                    .join(UserModel, UserModel.id == CompanyMembershipModel.user_id)
+                    .where(CompanyMembershipModel.company_id == ctx.company_id)
+                    .order_by(CompanyMembershipModel.created_at.asc(), UserModel.email.asc())
                 )
-                .mappings()
                 .all()
             )
 
-        members: list[dict[str, Any]] = []
-        for r in rows:
-            bid = UUID(str(r["branch_id"])) if r["branch_id"] else None
-            members.append(
-                self._serialize_member(
-                    user_id=UUID(str(r["user_id"])),
-                    email=str(r["email"]),
-                    full_name=str(r["full_name"]),
-                    role=str(r["role"]),
-                    branch_id=bid,
-                    branch_name=branch_map.get(str(bid)) if bid else None,
-                )
+        branch_ids = [m.branch_id for m, _u in rows if m.branch_id is not None]
+        branch_map = get_branches_by_ids(ctx, branch_ids) if branch_ids else {}
+
+        return [
+            self._serialize_member(
+                user_id=m.user_id,
+                email=str(u.email),
+                full_name=str(u.full_name),
+                role=str(m.role),
+                branch_id=m.branch_id,
+                branch_name=(
+                    str(branch_map[m.branch_id]["name"])
+                    if m.branch_id is not None and m.branch_id in branch_map
+                    else None
+                ),
             )
-        return members
+            for m, u in rows
+        ]
 
     def list_team_paginated(
         self,
@@ -271,54 +329,58 @@ class SqlAlchemyIdentityRepository:
         page: int = 1,
         page_size: int = 50,
     ) -> tuple[list[dict[str, Any]], int]:
-        branch_map = self._load_branch_map(ctx)
-        from_clause = "FROM public.company_memberships m JOIN public.users u ON u.id = m.user_id "
-        where_clauses = ["m.company_id = :cid"]
-        params: dict[str, Any] = {"cid": ctx.company_id}
+        stmt = (
+            select(CompanyMembershipModel, UserModel)
+            .join(UserModel, UserModel.id == CompanyMembershipModel.user_id)
+            .where(CompanyMembershipModel.company_id == ctx.company_id)
+        )
+        count_stmt = (
+            select(func.count())
+            .select_from(CompanyMembershipModel)
+            .join(UserModel, UserModel.id == CompanyMembershipModel.user_id)
+            .where(CompanyMembershipModel.company_id == ctx.company_id)
+        )
+
         clean_role = role.strip() if role else ""
         if clean_role:
-            where_clauses.append("m.role = :role_val")
-            params["role_val"] = clean_role
+            stmt = stmt.where(CompanyMembershipModel.role == clean_role)
+            count_stmt = count_stmt.where(CompanyMembershipModel.role == clean_role)
+
         clean_q = q.strip() if q else ""
         if clean_q:
             pattern = f"%{clean_q}%"
-            where_clauses.append("(u.email ILIKE :q_email OR u.full_name ILIKE :q_name)")
-            params["q_email"] = pattern
-            params["q_name"] = pattern
+            q_cond = or_(UserModel.email.ilike(pattern), UserModel.full_name.ilike(pattern))
+            stmt = stmt.where(q_cond)
+            count_stmt = count_stmt.where(q_cond)
 
-        where_sql = "WHERE " + " AND ".join(where_clauses)
         offset = (page - 1) * page_size
         with control_session() as conn:
-            total_count = int(
-                conn.execute(text(f"SELECT COUNT(*) {from_clause}{where_sql}"), params).scalar_one()
-            )
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT m.user_id, u.email, u.full_name, m.role, m.branch_id "
-                        f"{from_clause}{where_sql} "
-                        "ORDER BY m.created_at ASC, u.email ASC "
-                        "LIMIT :limit_val OFFSET :offset_val"
-                    ),
-                    {**params, "limit_val": page_size, "offset_val": offset},
-                )
-                .mappings()
-                .all()
-            )
+            db = orm_session(conn)
+            total_count = int(db.scalar(count_stmt) or 0)
+            rows = db.execute(
+                stmt.order_by(CompanyMembershipModel.created_at.asc(), UserModel.email.asc())
+                .limit(page_size)
+                .offset(offset)
+            ).all()
 
-        members: list[dict[str, Any]] = []
-        for r in rows:
-            bid = UUID(str(r["branch_id"])) if r["branch_id"] else None
-            members.append(
-                self._serialize_member(
-                    user_id=UUID(str(r["user_id"])),
-                    email=str(r["email"]),
-                    full_name=str(r["full_name"]),
-                    role=str(r["role"]),
-                    branch_id=bid,
-                    branch_name=branch_map.get(str(bid)) if bid else None,
-                )
+        branch_ids = [m.branch_id for m, _u in rows if m.branch_id is not None]
+        branch_map = get_branches_by_ids(ctx, branch_ids) if branch_ids else {}
+
+        members = [
+            self._serialize_member(
+                user_id=m.user_id,
+                email=str(u.email),
+                full_name=str(u.full_name),
+                role=str(m.role),
+                branch_id=m.branch_id,
+                branch_name=(
+                    str(branch_map[m.branch_id]["name"])
+                    if m.branch_id is not None and m.branch_id in branch_map
+                    else None
+                ),
             )
+            for m, u in rows
+        ]
         return members, total_count
 
     def invite_member(
@@ -346,72 +408,51 @@ class SqlAlchemyIdentityRepository:
 
         try:
             with control_session() as conn:
-                existing = (
-                    conn.execute(
-                        text(
-                            "SELECT id, email, full_name, is_platform_admin "
-                            "FROM public.users WHERE lower(email) = lower(:email)"
-                        ),
-                        {"email": normalized_email},
-                    )
-                    .mappings()
-                    .first()
+                db = orm_session(conn)
+                existing = db.scalar(
+                    select(UserModel).where(func.lower(UserModel.email) == normalized_email)
                 )
-                if existing:
-                    if bool(existing["is_platform_admin"]):
+                if existing is not None:
+                    if bool(existing.is_platform_admin):
                         raise ConflictError(
                             "Platform administrator accounts cannot be added to tenant workspaces"
                         )
-                    user_id = UUID(str(existing["id"]))
-                    membership_rows = (
-                        conn.execute(
-                            text(
-                                "SELECT company_id FROM public.company_memberships "
-                                "WHERE user_id = :uid"
-                            ),
-                            {"uid": user_id},
-                        )
-                        .mappings()
-                        .all()
+                    user_id = existing.id
+                    member_company_ids = set(
+                        db.scalars(
+                            select(CompanyMembershipModel.company_id).where(
+                                CompanyMembershipModel.user_id == user_id
+                            )
+                        ).all()
                     )
-                    member_company_ids = {UUID(str(r["company_id"])) for r in membership_rows}
                     if ctx.company_id in member_company_ids:
                         raise ConflictError("User is already a member of this company")
                     if member_company_ids:
                         raise ConflictError("Email is already registered to an existing account")
-                    stored_email = str(existing["email"])
-                    stored_name = str(existing["full_name"])
+                    stored_email = str(existing.email)
+                    stored_name = str(existing.full_name)
                 else:
                     user_id = uuid4()
                     stored_email = normalized_email
                     stored_name = clean_name
-                    conn.execute(
-                        text(
-                            "INSERT INTO public.users "
-                            "(id, email, full_name, password_hash, is_platform_admin) "
-                            "VALUES (:id, :email, :full_name, :password_hash, FALSE)"
-                        ),
-                        {
-                            "id": user_id,
-                            "email": stored_email,
-                            "full_name": stored_name,
-                            "password_hash": hash_password(password),
-                        },
+                    db.execute(
+                        insert(UserModel).values(
+                            id=user_id,
+                            email=stored_email,
+                            full_name=stored_name,
+                            password_hash=hash_password(password),
+                            is_platform_admin=False,
+                        )
                     )
 
-                conn.execute(
-                    text(
-                        "INSERT INTO public.company_memberships "
-                        "(id, user_id, company_id, role, branch_id) "
-                        "VALUES (:id, :uid, :cid, :role, :bid)"
-                    ),
-                    {
-                        "id": uuid4(),
-                        "uid": user_id,
-                        "cid": ctx.company_id,
-                        "role": parsed_role.value,
-                        "bid": branch_uuid,
-                    },
+                db.execute(
+                    insert(CompanyMembershipModel).values(
+                        id=uuid4(),
+                        user_id=user_id,
+                        company_id=ctx.company_id,
+                        role=parsed_role.value,
+                        branch_id=branch_uuid,
+                    )
                 )
         except IntegrityError as exc:
             raise ConflictError("User is already a member of this company") from exc
@@ -434,15 +475,11 @@ class SqlAlchemyIdentityRepository:
         member: dict[str, Any],
         subject: str,
         body_text: str,
-        audit_repo: SqlAlchemyAuditRepository | None = None,
-        outbox_repo: SqlAlchemyOutboxRepository | None = None,
     ) -> None:
-        audit = audit_repo or SqlAlchemyAuditRepository()
-        outbox = outbox_repo or SqlAlchemyOutboxRepository()
         member_branch_uuid = UUID(str(member["branch_id"])) if member["branch_id"] else None
         with company_session(ctx) as conn:
-            audit.record_event(
-                ctx=ctx,
+            record_audit_event(
+                ctx,
                 actor_email=actor_email,
                 actor_role=actor_role,
                 action="team.invite",
@@ -456,8 +493,8 @@ class SqlAlchemyIdentityRepository:
                 branch_id=member_branch_uuid,
                 conn=conn,
             )
-            outbox.enqueue_event(
-                ctx=ctx,
+            enqueue_outbox_event(
+                ctx,
                 aggregate_type="team_member",
                 aggregate_id=str(member["user_id"]),
                 event_type="email.team_invite",
@@ -495,53 +532,43 @@ class SqlAlchemyIdentityRepository:
             validated_branch_id, validated_branch_name = self._resolve_active_branch(ctx, branch_id)
 
         with control_session() as conn:
-            existing = (
-                conn.execute(
-                    text(
-                        "SELECT m.user_id, u.email, u.full_name, m.role, m.branch_id, "
-                        "m.is_temp_maintenance "
-                        "FROM public.company_memberships m "
-                        "JOIN public.users u ON u.id = m.user_id "
-                        "WHERE m.company_id = :cid AND m.user_id = :uid"
-                    ),
-                    {"cid": ctx.company_id, "uid": target_user_id},
+            db = orm_session(conn)
+            row = db.execute(
+                select(CompanyMembershipModel, UserModel)
+                .join(UserModel, UserModel.id == CompanyMembershipModel.user_id)
+                .where(
+                    CompanyMembershipModel.company_id == ctx.company_id,
+                    CompanyMembershipModel.user_id == target_user_id,
                 )
-                .mappings()
-                .first()
-            )
-            if not existing:
+            ).first()
+            if row is None:
                 raise NotFoundError(
                     f"Team member '{target_user_id}' not found in company '{ctx.slug}'"
                 )
+            membership, user = row
             if (
-                bool(existing["is_temp_maintenance"])
-                or str(existing["role"]) == Role.MAINTENANCE_TECH.value
+                bool(membership.is_temp_maintenance)
+                or str(membership.role) == Role.MAINTENANCE_TECH.value
             ):
                 raise ValidationError(
                     "Temporary maintenance accounts must be managed via Trace & Maintain"
                 )
 
-            new_role = parsed_role.value if parsed_role is not None else str(existing["role"])
-            existing_branch_id = UUID(str(existing["branch_id"])) if existing["branch_id"] else None
+            new_role = parsed_role.value if parsed_role is not None else str(membership.role)
             if clear_branch_scope:
                 new_branch_id: UUID | None = None
             elif validated_branch_id is not None:
                 new_branch_id = validated_branch_id
             else:
-                new_branch_id = existing_branch_id
+                new_branch_id = membership.branch_id
 
-            conn.execute(
-                text(
-                    "UPDATE public.company_memberships "
-                    "SET role = :role, branch_id = :bid "
-                    "WHERE company_id = :cid AND user_id = :uid"
-                ),
-                {
-                    "role": new_role,
-                    "bid": new_branch_id,
-                    "cid": ctx.company_id,
-                    "uid": target_user_id,
-                },
+            db.execute(
+                update(CompanyMembershipModel)
+                .where(
+                    CompanyMembershipModel.company_id == ctx.company_id,
+                    CompanyMembershipModel.user_id == target_user_id,
+                )
+                .values(role=new_role, branch_id=new_branch_id)
             )
 
         branch_name: str | None = None
@@ -549,12 +576,13 @@ class SqlAlchemyIdentityRepository:
             if validated_branch_name is not None:
                 branch_name = validated_branch_name
             else:
-                branch_name = self._load_branch_map(ctx).get(str(new_branch_id))
+                branch = get_branch_by_id(ctx, new_branch_id)
+                branch_name = str(branch["name"]) if branch is not None else None
 
         return self._serialize_member(
-            user_id=UUID(str(existing["user_id"])),
-            email=str(existing["email"]),
-            full_name=str(existing["full_name"]),
+            user_id=membership.user_id,
+            email=str(user.email),
+            full_name=str(user.full_name),
             role=new_role,
             branch_id=new_branch_id,
             branch_name=branch_name,
@@ -565,32 +593,284 @@ class SqlAlchemyIdentityRepository:
             raise ValidationError("Cannot revoke your own company membership")
 
         with control_session() as conn:
-            existing = (
-                conn.execute(
-                    text(
-                        "SELECT role, is_temp_maintenance FROM public.company_memberships "
-                        "WHERE company_id = :cid AND user_id = :uid"
-                    ),
-                    {"cid": ctx.company_id, "uid": target_user_id},
+            db = orm_session(conn)
+            existing = db.scalar(
+                select(CompanyMembershipModel).where(
+                    CompanyMembershipModel.company_id == ctx.company_id,
+                    CompanyMembershipModel.user_id == target_user_id,
                 )
-                .mappings()
-                .first()
             )
-            if not existing:
+            if existing is None:
                 raise NotFoundError(
                     f"Team member '{target_user_id}' not found in company '{ctx.slug}'"
                 )
             if (
-                bool(existing["is_temp_maintenance"])
-                or str(existing["role"]) == Role.MAINTENANCE_TECH.value
+                bool(existing.is_temp_maintenance)
+                or str(existing.role) == Role.MAINTENANCE_TECH.value
             ):
                 raise ValidationError(
                     "Temporary maintenance accounts must be managed via Trace & Maintain"
                 )
-            conn.execute(
-                text(
-                    "DELETE FROM public.company_memberships "
-                    "WHERE company_id = :cid AND user_id = :uid"
-                ),
-                {"cid": ctx.company_id, "uid": target_user_id},
+            db.execute(
+                delete(CompanyMembershipModel).where(
+                    CompanyMembershipModel.company_id == ctx.company_id,
+                    CompanyMembershipModel.user_id == target_user_id,
+                )
             )
+
+    def get_user_by_id(
+        self,
+        user_id: UUID,
+        *,
+        conn: Connection | None = None,
+    ) -> dict[str, Any] | None:
+        def _query(active_conn: Connection) -> dict[str, Any] | None:
+            user = orm_session(active_conn).scalar(select(UserModel).where(UserModel.id == user_id))
+            return _serialize_user_brief(user) if user is not None else None
+
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)
+
+    def get_users_by_ids(
+        self,
+        user_ids: Sequence[UUID],
+        *,
+        conn: Connection | None = None,
+    ) -> dict[UUID, dict[str, Any]]:
+        unique_ids = list(dict.fromkeys(user_ids))
+        if not unique_ids:
+            return {}
+
+        def _query(active_conn: Connection) -> dict[UUID, dict[str, Any]]:
+            users = (
+                orm_session(active_conn)
+                .scalars(select(UserModel).where(UserModel.id.in_(unique_ids)))
+                .all()
+            )
+            return {u.id: _serialize_user_brief(u) for u in users}
+
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)
+
+    def get_user_by_email(
+        self,
+        email: str,
+        *,
+        conn: Connection | None = None,
+    ) -> dict[str, Any] | None:
+        norm_email = email.strip().lower()
+
+        def _query(active_conn: Connection) -> dict[str, Any] | None:
+            user = orm_session(active_conn).scalar(
+                select(UserModel).where(func.lower(UserModel.email) == norm_email)
+            )
+            return _serialize_user_brief(user) if user is not None else None
+
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)
+
+    def list_company_members_brief(
+        self,
+        company_id: UUID,
+        *,
+        conn: Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        def _query(active_conn: Connection) -> list[dict[str, Any]]:
+            rows = (
+                orm_session(active_conn)
+                .execute(
+                    select(CompanyMembershipModel, UserModel)
+                    .join(UserModel, UserModel.id == CompanyMembershipModel.user_id)
+                    .where(CompanyMembershipModel.company_id == company_id)
+                    .order_by(CompanyMembershipModel.created_at.asc(), UserModel.email.asc())
+                )
+                .all()
+            )
+            return [
+                {
+                    "user_id": str(m.user_id),
+                    "email": str(u.email),
+                    "full_name": str(u.full_name),
+                    "role": str(m.role),
+                    "branch_id": str(m.branch_id) if m.branch_id else None,
+                    "is_temp_maintenance": bool(m.is_temp_maintenance),
+                }
+                for m, u in rows
+            ]
+
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)
+
+    def upsert_temp_maintenance_membership(
+        self,
+        company_id: UUID,
+        *,
+        email: str,
+        full_name: str,
+        password_hash: str,
+        expires_at: datetime,
+        notes: str = "",
+        conn: Connection | None = None,
+    ) -> dict[str, Any]:
+        norm_email = email.strip().lower()
+        clean_name = full_name.strip()
+        clean_notes = notes.strip()
+
+        def _upsert(active_conn: Connection) -> dict[str, Any]:
+            db = orm_session(active_conn)
+            existing_user = db.scalar(
+                select(UserModel).where(func.lower(UserModel.email) == norm_email)
+            )
+
+            if existing_user is not None:
+                if bool(existing_user.is_platform_admin):
+                    raise ConflictError(
+                        "Platform administrator accounts cannot be used for tenant maintenance"
+                    )
+                user_id = existing_user.id
+                other_memberships = db.scalars(
+                    select(CompanyMembershipModel).where(CompanyMembershipModel.user_id == user_id)
+                ).all()
+                for m in other_memberships:
+                    if m.company_id != company_id:
+                        raise ConflictError("Email is already registered to another tenant account")
+                    if (
+                        not bool(m.is_temp_maintenance)
+                        and str(m.role) != Role.MAINTENANCE_TECH.value
+                    ):
+                        raise ConflictError(
+                            "Email already belongs to a permanent team member in this company"
+                        )
+                db.execute(
+                    update(UserModel)
+                    .where(UserModel.id == user_id)
+                    .values(full_name=clean_name, password_hash=password_hash)
+                )
+                user = db.scalars(select(UserModel).where(UserModel.id == user_id)).one()
+            else:
+                user_id = uuid4()
+                user = db.scalars(
+                    insert(UserModel)
+                    .values(
+                        id=user_id,
+                        email=norm_email,
+                        full_name=clean_name,
+                        password_hash=password_hash,
+                        is_platform_admin=False,
+                    )
+                    .returning(UserModel)
+                ).one()
+
+            membership = db.scalar(
+                pg_insert(CompanyMembershipModel)
+                .values(
+                    id=uuid4(),
+                    user_id=user_id,
+                    company_id=company_id,
+                    role=Role.MAINTENANCE_TECH.value,
+                    branch_id=None,
+                    is_temp_maintenance=True,
+                    expires_at=expires_at,
+                    revoked_at=None,
+                    notes=clean_notes,
+                )
+                .on_conflict_do_update(
+                    index_elements=[
+                        CompanyMembershipModel.user_id,
+                        CompanyMembershipModel.company_id,
+                    ],
+                    set_={
+                        "role": Role.MAINTENANCE_TECH.value,
+                        "branch_id": None,
+                        "is_temp_maintenance": True,
+                        "expires_at": expires_at,
+                        "revoked_at": None,
+                        "notes": clean_notes,
+                    },
+                    where=or_(
+                        CompanyMembershipModel.is_temp_maintenance.is_(True),
+                        CompanyMembershipModel.role == Role.MAINTENANCE_TECH.value,
+                    ),
+                )
+                .returning(CompanyMembershipModel)
+            )
+            if membership is None:
+                raise ConflictError(
+                    "Email already belongs to a permanent team member in this company"
+                )
+            db_now: datetime = active_conn.execute(select(func.now())).scalar_one()
+            return _serialize_temp_membership(membership, user, db_now)
+
+        if conn is not None:
+            return _upsert(conn)
+        with control_session() as session_conn:
+            return _upsert(session_conn)
+
+    def revoke_temp_maintenance_membership(
+        self,
+        company_id: UUID,
+        user_id: UUID,
+        *,
+        conn: Connection | None = None,
+    ) -> dict[str, Any] | None:
+        def _revoke(active_conn: Connection) -> dict[str, Any] | None:
+            db = orm_session(active_conn)
+            updated = db.scalar(
+                update(CompanyMembershipModel)
+                .where(
+                    CompanyMembershipModel.company_id == company_id,
+                    CompanyMembershipModel.user_id == user_id,
+                    or_(
+                        CompanyMembershipModel.role == Role.MAINTENANCE_TECH.value,
+                        CompanyMembershipModel.is_temp_maintenance.is_(True),
+                    ),
+                )
+                .values(revoked_at=func.now())
+                .returning(CompanyMembershipModel)
+            )
+            if updated is None:
+                return None
+            user = db.scalars(select(UserModel).where(UserModel.id == user_id)).one()
+            db_now: datetime = active_conn.execute(select(func.now())).scalar_one()
+            return _serialize_temp_membership(updated, user, db_now)
+
+        if conn is not None:
+            return _revoke(conn)
+        with control_session() as session_conn:
+            return _revoke(session_conn)
+
+    def list_temp_maintenance_memberships(
+        self,
+        company_id: UUID,
+        *,
+        conn: Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        def _query(active_conn: Connection) -> list[dict[str, Any]]:
+            db = orm_session(active_conn)
+            db_now: datetime = active_conn.execute(select(func.now())).scalar_one()
+            rows = db.execute(
+                select(CompanyMembershipModel, UserModel)
+                .join(UserModel, UserModel.id == CompanyMembershipModel.user_id)
+                .where(
+                    CompanyMembershipModel.company_id == company_id,
+                    or_(
+                        CompanyMembershipModel.role == Role.MAINTENANCE_TECH.value,
+                        CompanyMembershipModel.is_temp_maintenance.is_(True),
+                    ),
+                )
+                .order_by(CompanyMembershipModel.created_at.desc(), UserModel.email.asc())
+            ).all()
+            return [_serialize_temp_membership(m, u, db_now) for m, u in rows]
+
+        if conn is not None:
+            return _query(conn)
+        with control_session() as session_conn:
+            return _query(session_conn)
