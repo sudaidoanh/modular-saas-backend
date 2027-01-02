@@ -12,7 +12,12 @@ MAX_LINES_BY_ROLE: dict[str, int] = {
     "presentation_validators": 180,
     "presentation_dependencies": 220,
     "presentation_exception_handlers": 120,
+    "module_wiring": 80,
 }
+
+# Staged Strict Clean Architecture rollout gates (Waves 2-3 opt-in; Wave 4 locks to ("app/",)).
+STRICT_CLEAN_APP_PREFIXES: tuple[str, ...] = ()
+STRICT_PUBLIC_NO_SQLALCHEMY_PREFIXES: tuple[str, ...] = ()
 
 DOMAIN_ALLOWED_FILENAMES: frozenset[str] = frozenset(
     {
@@ -210,6 +215,14 @@ def classify_file(rel_path: str) -> str | None:
                 return "infrastructure_models"
             return "shared_infrastructure"
         return None
+
+    if norm in {"app/shared_kernel/wiring.py", "app/platform/wiring.py"} or (
+        len(parts) == 4
+        and parts[1] in MODULE_GROUPS
+        and parts[2] not in MODULE_LAYER_DIRS
+        and filename == "wiring.py"
+    ):
+        return "module_wiring"
 
     if len(parts) == 4 and parts[1] in MODULE_GROUPS and filename == "public.py":
         return "module_public_gateway"
@@ -827,6 +840,8 @@ def _check_validator_router_or_app_usage(
 
 def _extract_module_root(norm_rel: str) -> tuple[str, str] | None:
     parts = PurePosixPath(norm_rel).parts
+    if len(parts) == 3 and parts[0] == "app" and parts[1] == "platform" and parts[2] == "wiring.py":
+        return (parts[1], "__root__")
     if len(parts) >= 4 and parts[0] == "app" and parts[1] in MODULE_GROUPS:
         if parts[2] in MODULE_LAYER_DIRS:
             return (parts[1], "__root__")
@@ -920,7 +935,9 @@ def _check_module_boundary(
                 continue
             if own_mod is not None and len(segs) >= 3:
                 if own_mod[1] == "__root__":
-                    if segs[1] == own_mod[0] and segs[2] in MODULE_LAYER_DIRS:
+                    if segs[1] == own_mod[0] and (
+                        segs[2] in MODULE_LAYER_DIRS or segs[2] == "wiring"
+                    ):
                         continue
                 elif (segs[1], segs[2]) == own_mod:
                     continue
@@ -1077,12 +1094,170 @@ def _is_orm_base_ref(expr: ast.expr, symbol_map: dict[str, set[str]]) -> bool:
     )
 
 
+def _matches_prefix(norm_rel: str, prefixes: tuple[str, ...]) -> bool:
+    return any(norm_rel.startswith(prefix) for prefix in prefixes)
+
+
+def _is_module_package_root(mod_segs: list[str]) -> bool:
+    if len(mod_segs) == 2 and mod_segs[0] == "app" and mod_segs[1] in {"shared_kernel", "platform"}:
+        return True
+    return (
+        len(mod_segs) == 3
+        and mod_segs[0] == "app"
+        and mod_segs[1] in MODULE_GROUPS
+        and mod_segs[2] not in MODULE_LAYER_DIRS
+    )
+
+
+def _is_shared_kernel_db_session_or_engine(mod: str) -> bool:
+    segs = [s for s in mod.split(".") if s]
+    return (
+        len(segs) >= 5
+        and segs[:4] == ["app", "shared_kernel", "infrastructure", "db"]
+        and segs[4] in {"session", "engine"}
+    )
+
+
+def _check_no_infrastructure_imports(
+    imports: list[_ImportEntry],
+    norm_rel: str,
+    rule: str = "ARCH504",
+    role: str = "application",
+) -> list[Violation]:
+    violations: list[Violation] = []
+    seen_lines: set[int] = set()
+    for entry in imports:
+        if entry.lineno in seen_lines:
+            continue
+        mod_segs = [s for s in entry.resolved_module.split(".") if s]
+        if not mod_segs or mod_segs[0] != "app":
+            continue
+
+        target_display = (
+            f"{entry.resolved_module}.{entry.imported_name}"
+            if (entry.is_from and entry.imported_name != "*")
+            else entry.resolved_module
+        )
+        is_infra_mod = "infrastructure" in mod_segs[1:] or (
+            entry.is_from
+            and entry.imported_name == "infrastructure"
+            and _is_module_package_root(mod_segs)
+        )
+        is_wiring_mod = "wiring" in mod_segs[1:] or (
+            entry.is_from and entry.imported_name == "wiring" and _is_module_package_root(mod_segs)
+        )
+
+        if is_infra_mod:
+            seen_lines.add(entry.lineno)
+            violations.append(
+                Violation(
+                    file=norm_rel,
+                    line=entry.lineno,
+                    rule=rule,
+                    message=(
+                        f"Infrastructure import '{target_display}' is forbidden in {role} "
+                        "(inject Domain Ports via wiring.py)"
+                    ),
+                )
+            )
+        elif is_wiring_mod:
+            seen_lines.add(entry.lineno)
+            violations.append(
+                Violation(
+                    file=norm_rel,
+                    line=entry.lineno,
+                    rule=rule,
+                    message=(
+                        f"Composition-root wiring import '{target_display}' is forbidden in "
+                        f"{role} (inject Domain Ports instead)"
+                    ),
+                )
+            )
+    return violations
+
+
+def _check_module_wiring_rules(
+    tree: ast.AST,
+    imports: list[_ImportEntry],
+    symbol_map: dict[str, set[str]],
+    router_vars: set[str],
+    norm_rel: str,
+) -> list[Violation]:
+    role = "module_wiring"
+    violations: list[Violation] = []
+    violations.extend(_check_fastapi_imports(imports, norm_rel, "ARCH802", role))
+    violations.extend(_check_pydantic_imports(imports, norm_rel, "ARCH802", role))
+    seen_settings_lines: set[int] = set()
+    seen_db_import_lines: set[int] = set()
+    for entry in imports:
+        if entry.top_package == "pydantic_settings" and entry.lineno not in seen_settings_lines:
+            seen_settings_lines.add(entry.lineno)
+            violations.append(
+                Violation(
+                    file=norm_rel,
+                    line=entry.lineno,
+                    rule="ARCH802",
+                    message=f"Pydantic settings import is forbidden in {role}",
+                )
+            )
+        if (
+            _is_shared_kernel_db_session_or_engine(entry.resolved_module)
+            or any(
+                _is_shared_kernel_db_session_or_engine(target)
+                for target in _import_full_targets(entry)
+            )
+        ) and entry.lineno not in seen_db_import_lines:
+            seen_db_import_lines.add(entry.lineno)
+            violations.append(
+                Violation(
+                    file=norm_rel,
+                    line=entry.lineno,
+                    rule="ARCH802",
+                    message=(
+                        f"Database session/engine import '{entry.resolved_module}' is forbidden "
+                        f"in {role}"
+                    ),
+                )
+            )
+    violations.extend(_check_basemodel_subclasses(tree, symbol_map, norm_rel, "ARCH802", role))
+    violations.extend(_check_router_decorators(tree, router_vars, norm_rel, "ARCH802", role))
+    violations.extend(
+        _check_sqlalchemy_and_db_calls(tree, imports, symbol_map, norm_rel, "ARCH802", role)
+    )
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _is_exec_driver_sql_call(node, symbol_map):
+            violations.append(
+                Violation(
+                    file=norm_rel,
+                    line=node.lineno,
+                    rule="ARCH802",
+                    message=f"Raw SQL exec_driver_sql() call is forbidden in {role}",
+                )
+            )
+        elif isinstance(node, ast.ClassDef):
+            violations.append(
+                Violation(
+                    file=norm_rel,
+                    line=node.lineno,
+                    rule="ARCH802",
+                    message=(
+                        f"Class definition '{node.name}' is forbidden in {role} "
+                        "(wiring files must contain factory functions only; "
+                        "adapters belong in infrastructure/)"
+                    ),
+                )
+            )
+    return violations
+
+
 def _check_public_gateway_rules(
     tree: ast.AST,
     imports: list[_ImportEntry],
     symbol_map: dict[str, set[str]],
     router_vars: set[str],
     norm_rel: str,
+    *,
+    strict_no_sqlalchemy: bool = False,
 ) -> list[Violation]:
     role = "module_public_gateway"
     violations: list[Violation] = []
@@ -1090,7 +1265,40 @@ def _check_public_gateway_rules(
     violations.extend(_check_pydantic_imports(imports, norm_rel, "ARCH905", role))
     violations.extend(_check_basemodel_subclasses(tree, symbol_map, norm_rel, "ARCH905", role))
     violations.extend(_check_router_decorators(tree, router_vars, norm_rel, "ARCH905", role))
-    violations.extend(_check_no_raw_text(tree, imports, symbol_map, norm_rel, "ARCH905", role))
+    if strict_no_sqlalchemy:
+        violations.extend(
+            _check_sqlalchemy_and_db_calls(tree, imports, symbol_map, norm_rel, "ARCH905", role)
+        )
+        seen_db_lines: set[int] = set()
+        for entry in imports:
+            if (
+                _is_shared_kernel_db_path(entry.resolved_module)
+                or any(_is_shared_kernel_db_path(target) for target in _import_full_targets(entry))
+            ) and entry.lineno not in seen_db_lines:
+                seen_db_lines.add(entry.lineno)
+                violations.append(
+                    Violation(
+                        file=norm_rel,
+                        line=entry.lineno,
+                        rule="ARCH905",
+                        message=(
+                            f"Database infrastructure import '{entry.resolved_module}' is "
+                            f"forbidden in {role}"
+                        ),
+                    )
+                )
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and _is_exec_driver_sql_call(node, symbol_map):
+                violations.append(
+                    Violation(
+                        file=norm_rel,
+                        line=node.lineno,
+                        rule="ARCH905",
+                        message=f"Raw SQL exec_driver_sql() call is forbidden in {role}",
+                    )
+                )
+    else:
+        violations.extend(_check_no_raw_text(tree, imports, symbol_map, norm_rel, "ARCH905", role))
 
     seen_model_lines: set[int] = set()
     for entry in imports:
@@ -1145,11 +1353,28 @@ def _check_public_gateway_rules(
     return violations
 
 
-def scan_file(path: Path, rel_path: str) -> list[Violation]:
+def scan_file(
+    path: Path,
+    rel_path: str,
+    *,
+    strict_clean_app_prefixes: tuple[str, ...] | None = None,
+    strict_public_no_sqlalchemy_prefixes: tuple[str, ...] | None = None,
+) -> list[Violation]:
     """Scan a single Python file against its classified architectural role."""
     norm_rel = _normalize_rel_path(rel_path)
     if PurePosixPath(norm_rel).name == "__init__.py":
         return []
+
+    active_clean_app_prefixes = (
+        STRICT_CLEAN_APP_PREFIXES
+        if strict_clean_app_prefixes is None
+        else strict_clean_app_prefixes
+    )
+    active_public_no_sqla_prefixes = (
+        STRICT_PUBLIC_NO_SQLALCHEMY_PREFIXES
+        if strict_public_no_sqlalchemy_prefixes is None
+        else strict_public_no_sqlalchemy_prefixes
+    )
 
     role = classify_file(norm_rel)
     if role is None:
@@ -1265,6 +1490,13 @@ def scan_file(path: Path, rel_path: str) -> list[Violation]:
         violations.extend(
             _check_sqlalchemy_and_db_calls(tree, imports, symbol_map, norm_rel, "ARCH503", role)
         )
+        if _matches_prefix(norm_rel, active_clean_app_prefixes):
+            violations.extend(_check_no_infrastructure_imports(imports, norm_rel, "ARCH504", role))
+
+    elif role == "module_wiring":
+        violations.extend(
+            _check_module_wiring_rules(tree, imports, symbol_map, router_vars, norm_rel)
+        )
 
     elif role == "infrastructure_repository":
         violations.extend(_check_fastapi_imports(imports, norm_rel, "ARCH601", role))
@@ -1286,7 +1518,14 @@ def scan_file(path: Path, rel_path: str) -> list[Violation]:
 
     elif role == "module_public_gateway":
         violations.extend(
-            _check_public_gateway_rules(tree, imports, symbol_map, router_vars, norm_rel)
+            _check_public_gateway_rules(
+                tree,
+                imports,
+                symbol_map,
+                router_vars,
+                norm_rel,
+                strict_no_sqlalchemy=_matches_prefix(norm_rel, active_public_no_sqla_prefixes),
+            )
         )
 
     elif role == "shared_infrastructure":
