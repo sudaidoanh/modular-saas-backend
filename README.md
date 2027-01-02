@@ -16,6 +16,79 @@ Standalone **Modular Multi-Tenant Enterprise SaaS Backend** (**100% Strict Clean
   - **Blog / CMS** (SEO bilingual articles embedded into the Company public portal)
   - **Async Jobs** (Dual-Cloud `local` / `aws_floci` / `azure_floci` CSV Import/Export + Worker + DLQ)
 
+## Visual Quick Tour (Understand in 60 Seconds)
+
+> For the full visual walkthrough — including the **Order-to-Ledger Business Flow**, **3-Layer Multi-Tenant Vault Diagram**, and **Inside-a-Module Clean Architecture Anatomy** — see [`docs/PROJECT_OVERVIEW_VISUAL.md`](./docs/PROJECT_OVERVIEW_VISUAL.md).
+
+### Mind Map — What Does This Platform Do?
+
+```mermaid
+mindmap
+  root((Modular Enterprise SaaS))
+    Who Uses It
+      Platform Operator
+        Plans, companies & 1% monthly billing
+        Cross-realm support Kanban
+      Company Admin & Staff
+        Multi-branch ops & custom storefront
+        Pick only needed modules
+      End Customers
+        Storefront, Email OTP & order tracking
+      Temp Maintenance Tech
+        Time-boxed read-only log tracing
+    Business Modules
+      Commerce & Branch Inventory
+      Double-Entry Accounting (Dr = Cr)
+      HRM & Monthly Payroll
+      Paid Lookup & Blog CMS
+      Kanban, Internal Chat & Async CSV Jobs
+    Safety & Scale
+      3-Layer Isolation (Schema + NOBYPASSRLS + 27-table FORCE RLS)
+      Primary Write + 0-Lag Read Replica
+      Redis Cache, Lua Rate Limit, WS Pub/Sub & Queue
+      Gateway-Owned X-Request-ID Tracing
+    Code Architecture
+      Strict Modular Monolith (22 modules via public.py)
+      100% Strict Clean Architecture (Zero-Framework Domain + DIP)
+      Automated CI AST Gate (251 files, 0 violations)
+```
+
+### System Block Diagram — How All Moving Parts Connect
+
+```mermaid
+flowchart TB
+    Users["Users\nEnd Customers · Company Teams · Platform Operators"]
+    GW["Edge Gateway\nTrusted X-Request-ID"]
+    FE["Frontend Web App\nReact Router v7 SSR · Mantine UI · VI/EN"]
+
+    subgraph API["Backend API — FastAPI Strict Modular Monolith (22 Modules)"]
+        direction LR
+        P["Platform Control Plane\nPlans · Companies · 1% Billing\nPayments · Support Kanban"]
+        O["Organization Core\nBranches · RBAC · Workspace UI\nKanban · Chat · Audit · Outbox · JIT"]
+        M["7 Business Modules\nCommerce · Inventory · Accounting\nHRM · Lookup · Blog · Async Jobs"]
+        P <-->|"public.py"| O
+        O <-->|"public.py"| M
+        P <-->|"public.py"| M
+    end
+
+    subgraph Data["Data, Cache, Workers & Real-Time"]
+        direction LR
+        PGW[("PostgreSQL 16 Primary\nWrites + Alembic Migrations")]
+        PGR[("PostgreSQL 16 Replica\nRead-Only Queries")]
+        RED[("Redis 7\nCache · Rate Limit · Pub/Sub · Queue")]
+        WK["Workers & WebSocket Hub\nOutbox · CSV Jobs · Monthly Billing · Live WS"]
+    end
+
+    Users --> GW --> FE & API
+    FE -->|"SSR & REST/WS"| API
+    API -->|"Write TX"| PGW
+    API -->|"Read-Only TX"| PGR
+    PGW -.->|"WAL Streaming"| PGR
+    API <--> RED
+    API <--> WK
+    WK <--> PGW & RED
+```
+
 ## 100% Strict Clean Architecture, Strict Modular Monolith & SQLAlchemy 2.0 ORM
 
 All bounded contexts across `app/platform/`, `app/organization/`, and `app/modules/` (plus `app/shared_kernel/` and `app/bootstrap/seed.py`) enforce **100% Dependency Inversion (Strict Clean Architecture)**, **Strict Modular Monolith isolation**, and **100% SQLAlchemy 2.0 ORM** (`43` declarative models):
