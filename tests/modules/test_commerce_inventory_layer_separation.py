@@ -7,7 +7,6 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from scripts.check_architecture import scan_tree
 
-from app.modules.commerce.application.service import CommerceApplicationService
 from app.modules.commerce.infrastructure.catalog_repository import SqlAlchemyCatalogRepository
 from app.modules.commerce.infrastructure.order_repository import SqlAlchemyOrderRepository
 from app.modules.commerce.infrastructure.repository import SqlAlchemyCommerceRepository
@@ -25,7 +24,7 @@ from app.modules.commerce.presentation.validators import (
     validate_refund_input,
 )
 from app.modules.commerce.presentation.validators import parse_uuid as parse_commerce_uuid
-from app.modules.inventory.application.service import InventoryApplicationService
+from app.modules.commerce.wiring import build_commerce_service
 from app.modules.inventory.infrastructure.repository import SqlAlchemyInventoryRepository
 from app.modules.inventory.presentation import router as inventory_router
 from app.modules.inventory.presentation import schemas as inventory_schemas
@@ -34,6 +33,7 @@ from app.modules.inventory.presentation.validators import (
     validate_stock_transfer_input,
     validate_stock_upsert_input,
 )
+from app.modules.inventory.wiring import build_inventory_service
 from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
 from app.shared_kernel.domain.constants import Role
 from app.shared_kernel.domain.exceptions import ValidationError
@@ -153,7 +153,7 @@ def test_commerce_and_inventory_validators_enforce_guards() -> None:
 def test_commerce_and_inventory_application_services_read_paths() -> None:
     ctx = SqlAlchemyCompanyRepository().get_active_company_by_slug("kuro-group")
 
-    commerce_service = CommerceApplicationService()
+    commerce_service = build_commerce_service()
     categories = commerce_service.list_categories(ctx)
     assert isinstance(categories, list)
 
@@ -168,7 +168,7 @@ def test_commerce_and_inventory_application_services_read_paths() -> None:
     assert isinstance(orders, list)
     assert order_total >= len(orders)
 
-    inventory_service = InventoryApplicationService()
+    inventory_service = build_inventory_service()
     stock_rows = inventory_service.list_inventory(ctx)
     assert isinstance(stock_rows, list)
 

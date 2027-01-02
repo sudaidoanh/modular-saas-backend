@@ -19,6 +19,7 @@ from app.shared_kernel.domain.exceptions import (
     NotFoundError,
     ValidationError,
 )
+from app.shared_kernel.domain.ports import TransactionHandle
 from app.shared_kernel.domain.rules import (
     CATEGORY_TRANSLATION_FIELDS,
     PRODUCT_TRANSLATION_FIELDS,
@@ -35,6 +36,7 @@ from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
 from app.shared_kernel.infrastructure.db.session import (
     company_read_only_session,
     company_session,
+    narrow_connection,
 )
 from app.shared_kernel.infrastructure.security.sanitizers import validate_safe_url
 
@@ -110,9 +112,10 @@ class SqlAlchemyCatalogRepository:
         self,
         ctx: CompanyContext,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[dict[str, Any]]:
-        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "categories"):
                 return []
@@ -345,7 +348,7 @@ class SqlAlchemyCatalogRepository:
         category_slug: str | None = None,
         branch_id: str | None = None,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[dict[str, Any]]:
         conditions: list[ColumnElement[bool]] = []
         if category_slug:
@@ -354,7 +357,8 @@ class SqlAlchemyCatalogRepository:
             bid = _parse_uuid(branch_id, "branch_id")
             conditions.append(or_(ProductModel.branch_id == bid, ProductModel.branch_id.is_(None)))
 
-        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "products") or not table_exists(
                 active_conn, ctx.schema_name, "categories"
@@ -386,7 +390,7 @@ class SqlAlchemyCatalogRepository:
         page: int = 1,
         page_size: int = 50,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         conditions: list[ColumnElement[bool]] = []
         if active_only:
@@ -406,7 +410,8 @@ class SqlAlchemyCatalogRepository:
             )
 
         offset = (page - 1) * page_size
-        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "products") or not table_exists(
                 active_conn, ctx.schema_name, "categories"
@@ -680,9 +685,10 @@ class SqlAlchemyCatalogRepository:
         self,
         ctx: CompanyContext,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[dict[str, Any]]:
-        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "products"):
                 return []
@@ -701,9 +707,10 @@ class SqlAlchemyCatalogRepository:
         self,
         ctx: CompanyContext,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[str, int]:
-        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_read_only_session(ctx)
         with cm as active_conn:
             db = orm_session(active_conn)
             categories = (
@@ -725,9 +732,10 @@ class SqlAlchemyCatalogRepository:
         ctx: CompanyContext,
         product_id: UUID,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[str, Any] | None:
-        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "products"):
                 return None
@@ -741,12 +749,13 @@ class SqlAlchemyCatalogRepository:
         ctx: CompanyContext,
         product_ids: Iterable[UUID],
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[UUID, dict[str, Any]]:
         unique_ids = list(dict.fromkeys(product_ids))
         if not unique_ids:
             return {}
-        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "products"):
                 return {}
@@ -761,9 +770,10 @@ class SqlAlchemyCatalogRepository:
         self,
         ctx: CompanyContext,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[dict[str, Any]]:
-        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "products"):
                 return []
@@ -784,11 +794,14 @@ class SqlAlchemyCatalogRepository:
         *,
         product_id: UUID,
         total_stock_qty: int,
-        conn: Connection,
+        conn: TransactionHandle,
     ) -> None:
-        if not table_exists(conn, ctx.schema_name, "products"):
+        active_conn = narrow_connection(conn)
+        if active_conn is None:
+            raise TypeError("Expected SQLAlchemy Connection, got None")
+        if not table_exists(active_conn, ctx.schema_name, "products"):
             return
-        orm_session(conn).execute(
+        orm_session(active_conn).execute(
             update(ProductModel)
             .where(ProductModel.id == product_id)
             .values(stock_qty=max(0, int(total_stock_qty)))
@@ -799,13 +812,14 @@ class SqlAlchemyCatalogRepository:
         ctx: CompanyContext,
         *,
         q: str,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[UUID]:
         clean_q = q.strip()
         if not clean_q:
             return []
         pattern = f"%{clean_q}%"
-        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "products"):
                 return []
@@ -828,10 +842,11 @@ class SqlAlchemyCatalogRepository:
         *,
         rows: list[dict[str, Any]],
         actor_email: str,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[str, int]:
         _ = actor_email
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_session(ctx)
         imported = 0
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "products"):
@@ -859,5 +874,7 @@ class SqlAlchemyCatalogRepository:
                 )
                 imported += 1
         if imported > 0:
-            invalidate_after_commit(conn, delete_pattern=("public_portal", f"{ctx.company_id}:*"))
+            invalidate_after_commit(
+                narrowed, delete_pattern=("public_portal", f"{ctx.company_id}:*")
+            )
         return {"imported_rows": imported}

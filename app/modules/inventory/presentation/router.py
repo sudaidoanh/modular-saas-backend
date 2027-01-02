@@ -4,7 +4,6 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Header, Query, Response
 
-from app.modules.inventory.application.service import InventoryApplicationService
 from app.modules.inventory.presentation.schemas import (
     InventoryUpsertRequest,
     StockTransferRequest,
@@ -13,6 +12,7 @@ from app.modules.inventory.presentation.validators import (
     validate_stock_transfer_input,
     validate_stock_upsert_input,
 )
+from app.modules.inventory.wiring import build_inventory_service
 from app.shared_kernel.domain.constants import MAX_PAGE, MAX_PAGE_SIZE, ModuleKey, Permission
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
@@ -40,7 +40,7 @@ def list_inventory(
 ) -> list[dict[str, Any]]:
     effective_branch = enforce_branch_scope(principal, ctx.slug, branch_id)
     try:
-        items, total_count = InventoryApplicationService().list_inventory_paginated(
+        items, total_count = build_inventory_service().list_inventory_paginated(
             ctx,
             branch_id=effective_branch,
             product_id=product_id,
@@ -72,7 +72,7 @@ def upsert_inventory(
             "/api/admin/inventory",
             payload,
             response,
-            lambda: InventoryApplicationService().upsert_stock(
+            lambda: build_inventory_service().upsert_stock(
                 ctx,
                 branch_id=body.branch_id,
                 product_id=body.product_id,
@@ -96,7 +96,7 @@ def list_transfers(
 ) -> list[dict[str, Any]]:
     effective_branch = enforce_branch_scope(principal, ctx.slug, branch_id)
     try:
-        items, total_count = InventoryApplicationService().list_transfers_paginated(
+        items, total_count = build_inventory_service().list_transfers_paginated(
             ctx,
             branch_id=effective_branch,
             page=page,
@@ -131,7 +131,7 @@ def create_transfer(
             "/api/admin/inventory/transfers",
             payload,
             response,
-            lambda: InventoryApplicationService().transfer_stock(
+            lambda: build_inventory_service().transfer_stock(
                 ctx,
                 product_id=body.product_id,
                 from_branch_id=body.from_branch_id,

@@ -17,12 +17,14 @@ from app.modules.inventory.infrastructure.models import (
 from app.organization.audit import public as audit_public
 from app.organization.branches import public as branches_public
 from app.shared_kernel.domain.exceptions import NotFoundError, ValidationError
+from app.shared_kernel.domain.ports import TransactionHandle
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
 from app.shared_kernel.infrastructure.db.session import (
     company_read_only_session,
     company_session,
+    narrow_connection,
 )
 
 
@@ -532,12 +534,13 @@ class SqlAlchemyInventoryRepository:
         *,
         product_ids: Iterable[UUID],
         branch_id: UUID | None = None,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[UUID, int]:
         unique_ids = list(dict.fromkeys(product_ids))
         if not unique_ids:
             return {}
-        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "branch_inventory"):
                 return {}
@@ -563,9 +566,10 @@ class SqlAlchemyInventoryRepository:
         ctx: CompanyContext,
         *,
         product_id: UUID,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[dict[str, Any]]:
-        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "branch_inventory"):
                 return []
@@ -610,9 +614,10 @@ class SqlAlchemyInventoryRepository:
         product_id: UUID,
         branch_id: UUID,
         stock_qty: int,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> None:
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "branch_inventory"):
                 return
@@ -643,16 +648,19 @@ class SqlAlchemyInventoryRepository:
         *,
         branch_id: UUID,
         items: list[tuple[UUID, int]],
-        conn: Connection,
+        conn: TransactionHandle,
         product_names: dict[UUID, str] | None = None,
     ) -> dict[UUID, int]:
-        if not items or not table_exists(conn, ctx.schema_name, "branch_inventory"):
+        active_conn = narrow_connection(conn)
+        if active_conn is None:
+            raise TypeError("Expected SQLAlchemy Connection, got None")
+        if not items or not table_exists(active_conn, ctx.schema_name, "branch_inventory"):
             return {}
         qty_by_product: dict[UUID, int] = {}
         for pid, qty in items:
             qty_by_product[pid] = qty_by_product.get(pid, 0) + int(qty)
 
-        db = orm_session(conn)
+        db = orm_session(active_conn)
         updated_pids: list[UUID] = []
         for pid in sorted(qty_by_product.keys()):
             needed_qty = qty_by_product[pid]
@@ -681,7 +689,7 @@ class SqlAlchemyInventoryRepository:
 
         if not updated_pids:
             return {}
-        return self._sum_products_stock(conn, updated_pids)
+        return self._sum_products_stock(active_conn, updated_pids)
 
     def restock_branch_items(
         self,
@@ -689,15 +697,18 @@ class SqlAlchemyInventoryRepository:
         *,
         branch_id: UUID,
         items: list[tuple[UUID, int]],
-        conn: Connection,
+        conn: TransactionHandle,
     ) -> dict[UUID, int]:
-        if not items or not table_exists(conn, ctx.schema_name, "branch_inventory"):
+        active_conn = narrow_connection(conn)
+        if active_conn is None:
+            raise TypeError("Expected SQLAlchemy Connection, got None")
+        if not items or not table_exists(active_conn, ctx.schema_name, "branch_inventory"):
             return {}
         qty_by_product: dict[UUID, int] = {}
         for pid, qty in items:
             qty_by_product[pid] = qty_by_product.get(pid, 0) + int(qty)
 
-        db = orm_session(conn)
+        db = orm_session(active_conn)
         sorted_pids = sorted(qty_by_product.keys())
         for pid in sorted_pids:
             restock_qty = qty_by_product[pid]
@@ -721,4 +732,4 @@ class SqlAlchemyInventoryRepository:
                     },
                 )
             )
-        return self._sum_products_stock(conn, sorted_pids)
+        return self._sum_products_stock(active_conn, sorted_pids)

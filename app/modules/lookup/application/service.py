@@ -3,7 +3,8 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from app.modules.lookup.infrastructure.repository import SqlAlchemyLookupRepository
+from app.modules.lookup.domain.ports import LookupRepositoryPort
+from app.modules.lookup.domain.rules import validate_lookup_record_payload
 from app.shared_kernel.domain.rules import apply_localized_fields, resolve_locale
 from app.shared_kernel.domain.value_objects import CompanyContext
 
@@ -11,8 +12,8 @@ _LOOKUP_LOCALIZED_FIELDS: tuple[str, ...] = ("subject_name", "summary", "descrip
 
 
 class LookupApplicationService:
-    def __init__(self, lookup: SqlAlchemyLookupRepository | None = None) -> None:
-        self._lookup = lookup or SqlAlchemyLookupRepository()
+    def __init__(self, lookup: LookupRepositoryPort) -> None:
+        self._lookup = lookup
 
     def list_public_previews(
         self,
@@ -84,12 +85,14 @@ class LookupApplicationService:
         return self._lookup.get_admin_record(ctx, record_id)
 
     def create_record(self, ctx: CompanyContext, data: dict[str, Any]) -> dict[str, Any]:
-        return self._lookup.create_record(ctx, data)
+        validated = validate_lookup_record_payload(data, partial=False)
+        return self._lookup.create_record(ctx, validated)
 
     def update_record(
         self, ctx: CompanyContext, record_id: UUID, data: dict[str, Any]
     ) -> dict[str, Any]:
-        return self._lookup.update_record(ctx, record_id, data)
+        validated = validate_lookup_record_payload(data, partial=True)
+        return self._lookup.update_record(ctx, record_id, validated)
 
     def delete_record(self, ctx: CompanyContext, record_id: UUID) -> None:
         self._lookup.delete_record(ctx, record_id)

@@ -5,18 +5,23 @@ from datetime import date
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Connection
-
-from app.modules.accounting.infrastructure.repository import SqlAlchemyAccountingRepository
+from app.modules.accounting.domain.ports import AccountingRepositoryPort
+from app.shared_kernel.domain.ports import TransactionHandle
 from app.shared_kernel.domain.value_objects import CompanyContext
+
+
+def _accounting_repo() -> AccountingRepositoryPort:
+    from app.modules.accounting.wiring import get_accounting_repository_port
+
+    return get_accounting_repository_port()
 
 
 def ensure_default_chart_of_accounts(
     ctx: CompanyContext,
     *,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> None:
-    SqlAlchemyAccountingRepository().seed_chart_of_accounts(ctx, conn=conn)
+    _accounting_repo().seed_chart_of_accounts(ctx, conn=conn)
 
 
 def post_order_payment_journal(
@@ -27,7 +32,7 @@ def post_order_payment_journal(
     order_number: str,
     total_cents: int,
     commission_cents: int,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> dict[str, Any]:
     sale_lines: list[tuple[str, int, int, str]] = [
         ("1120", total_cents, 0, f"Gateway settlement {order_number}"),
@@ -38,7 +43,7 @@ def post_order_payment_journal(
         sale_lines.append(
             ("2150", 0, commission_cents, "Platform 1% GMV commission payable (due 1st)")
         )
-    return SqlAlchemyAccountingRepository().post_balanced_journal(
+    return _accounting_repo().post_balanced_journal(
         ctx=ctx,
         branch_id=branch_id,
         reference_type="commerce_order_paid",
@@ -61,7 +66,7 @@ def post_order_refund_journal(
     reference_type: str = "commerce_order_refunded",
     description: str | None = None,
     entry_date: date | None = None,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> dict[str, Any]:
     refund_lines: list[tuple[str, int, int, str]] = [
         ("4900", refund_cents, 0, f"Customer refund {order_number}"),
@@ -74,7 +79,7 @@ def post_order_refund_journal(
         refund_lines.append(
             ("5200", 0, commission_reversal_cents, "Reversal of 1% commission expense")
         )
-    return SqlAlchemyAccountingRepository().post_balanced_journal(
+    return _accounting_repo().post_balanced_journal(
         ctx=ctx,
         branch_id=branch_id,
         reference_type=reference_type,
@@ -92,9 +97,9 @@ def post_lookup_fee_journal(
     lookup_order_id: UUID,
     record_code: str,
     fee_cents: int,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> dict[str, Any]:
-    return SqlAlchemyAccountingRepository().post_balanced_journal(
+    return _accounting_repo().post_balanced_journal(
         ctx=ctx,
         branch_id=None,
         reference_type="paid_lookup",
@@ -118,9 +123,9 @@ def post_payroll_journal(
     employee_count: int,
     total_salary_cents: int,
     entry_date: date | None = None,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> dict[str, Any]:
-    return SqlAlchemyAccountingRepository().post_balanced_journal(
+    return _accounting_repo().post_balanced_journal(
         ctx=ctx,
         branch_id=branch_id,
         reference_type="hrm_payroll_run",
@@ -142,7 +147,7 @@ def post_commission_invoice_payment_journal(
     invoice_number: str,
     due_cents: int,
     commission_due_cents: int,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> dict[str, Any]:
     journal_lines: list[tuple[str, int, int, str]] = []
     comm_debit = min(commission_due_cents, due_cents)
@@ -154,7 +159,7 @@ def post_commission_invoice_payment_journal(
             ("5100", sub_debit, 0, f"Platform subscription & modules fee {invoice_number}")
         )
     journal_lines.append(("1120", 0, due_cents, f"Paid platform invoice {invoice_number}"))
-    return SqlAlchemyAccountingRepository().post_balanced_journal(
+    return _accounting_repo().post_balanced_journal(
         ctx=ctx,
         branch_id=None,
         reference_type="platform_commission_paid",
@@ -171,9 +176,9 @@ def post_subscription_payment_journal(
     reference_id: UUID,
     plan_name: str,
     amount_cents: int,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> dict[str, Any]:
-    return SqlAlchemyAccountingRepository().post_balanced_journal(
+    return _accounting_repo().post_balanced_journal(
         ctx=ctx,
         branch_id=None,
         reference_type="platform_subscription",
@@ -191,16 +196,14 @@ def get_journal_entry_numbers_by_ids(
     ctx: CompanyContext,
     entry_ids: Iterable[UUID],
     *,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> dict[UUID, str]:
-    return SqlAlchemyAccountingRepository().get_journal_entry_numbers_by_ids(
-        ctx, entry_ids, conn=conn
-    )
+    return _accounting_repo().get_journal_entry_numbers_by_ids(ctx, entry_ids, conn=conn)
 
 
 def count_journal_entries(
     ctx: CompanyContext,
     *,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> int:
-    return SqlAlchemyAccountingRepository().count_journal_entries(ctx, conn=conn)
+    return _accounting_repo().count_journal_entries(ctx, conn=conn)

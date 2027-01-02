@@ -16,8 +16,8 @@ MAX_LINES_BY_ROLE: dict[str, int] = {
 }
 
 # Staged Strict Clean Architecture rollout gates (Waves 2-3 opt-in; Wave 4 locks to ("app/",)).
-STRICT_CLEAN_APP_PREFIXES: tuple[str, ...] = ()
-STRICT_PUBLIC_NO_SQLALCHEMY_PREFIXES: tuple[str, ...] = ()
+STRICT_CLEAN_APP_PREFIXES: tuple[str, ...] = ("app/modules/",)
+STRICT_PUBLIC_NO_SQLALCHEMY_PREFIXES: tuple[str, ...] = ("app/modules/",)
 
 DOMAIN_ALLOWED_FILENAMES: frozenset[str] = frozenset(
     {

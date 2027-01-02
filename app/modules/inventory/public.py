@@ -1,21 +1,18 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Connection
-
+from app.modules.inventory.domain.ports import InventoryRepositoryPort
+from app.shared_kernel.domain.ports import TransactionHandle
 from app.shared_kernel.domain.value_objects import CompanyContext
 
-if TYPE_CHECKING:
-    from app.modules.inventory.infrastructure.repository import SqlAlchemyInventoryRepository
 
+def _inventory_repo() -> InventoryRepositoryPort:
+    from app.modules.inventory.wiring import get_inventory_repository_port
 
-def _inventory_repo() -> SqlAlchemyInventoryRepository:
-    from app.modules.inventory.infrastructure.repository import SqlAlchemyInventoryRepository
-
-    return SqlAlchemyInventoryRepository()
+    return get_inventory_repository_port()
 
 
 def get_branch_stock_map(
@@ -23,7 +20,7 @@ def get_branch_stock_map(
     *,
     product_ids: Iterable[UUID],
     branch_id: UUID | None = None,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> dict[UUID, int]:
     return _inventory_repo().get_branch_stock_map(
         ctx,
@@ -37,7 +34,7 @@ def list_product_branch_stocks(
     ctx: CompanyContext,
     *,
     product_id: UUID,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> list[dict[str, Any]]:
     return _inventory_repo().list_product_branch_stocks(
         ctx,
@@ -52,7 +49,7 @@ def ensure_initial_stock(
     product_id: UUID,
     branch_id: UUID,
     stock_qty: int,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> None:
     _inventory_repo().ensure_initial_stock(
         ctx,
@@ -68,7 +65,7 @@ def reserve_branch_stock(
     *,
     branch_id: UUID,
     items: list[tuple[UUID, int]],
-    conn: Connection,
+    conn: TransactionHandle,
     product_names: dict[UUID, str] | None = None,
 ) -> dict[UUID, int]:
     return _inventory_repo().reserve_branch_stock(
@@ -85,7 +82,7 @@ def restock_branch_items(
     *,
     branch_id: UUID,
     items: list[tuple[UUID, int]],
-    conn: Connection,
+    conn: TransactionHandle,
 ) -> dict[UUID, int]:
     return _inventory_repo().restock_branch_items(
         ctx,

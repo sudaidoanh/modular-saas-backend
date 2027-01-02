@@ -2,13 +2,17 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.modules.inventory.infrastructure.repository import SqlAlchemyInventoryRepository
+from app.modules.inventory.domain.entities import (
+    StockAdjustmentSpec,
+    StockTransferSpec,
+)
+from app.modules.inventory.domain.ports import InventoryRepositoryPort
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 
 
 class InventoryApplicationService:
-    def __init__(self, inventory: SqlAlchemyInventoryRepository | None = None) -> None:
-        self._inventory = inventory or SqlAlchemyInventoryRepository()
+    def __init__(self, inventory: InventoryRepositoryPort) -> None:
+        self._inventory = inventory
 
     def list_inventory(
         self,
@@ -52,11 +56,16 @@ class InventoryApplicationService:
         product_id: str,
         stock_qty: int,
     ) -> dict[str, Any]:
-        return self._inventory.upsert_stock(
-            ctx,
+        spec = StockAdjustmentSpec.from_raw(
             branch_id=branch_id,
             product_id=product_id,
             stock_qty=stock_qty,
+        )
+        return self._inventory.upsert_stock(
+            ctx,
+            branch_id=str(spec.branch_id),
+            product_id=str(spec.product_id),
+            stock_qty=spec.stock_qty,
         )
 
     def list_transfers(
@@ -93,14 +102,21 @@ class InventoryApplicationService:
         notes: str,
         principal: AuthPrincipal,
     ) -> dict[str, Any]:
-        role = principal.role_for_company(ctx.slug)
-        return self._inventory.transfer_stock(
-            ctx,
+        spec = StockTransferSpec.from_raw(
             product_id=product_id,
             from_branch_id=from_branch_id,
             to_branch_id=to_branch_id,
             quantity=quantity,
             notes=notes,
+        )
+        role = principal.role_for_company(ctx.slug)
+        return self._inventory.transfer_stock(
+            ctx,
+            product_id=str(spec.product_id),
+            from_branch_id=str(spec.from_branch_id),
+            to_branch_id=str(spec.to_branch_id),
+            quantity=spec.quantity,
+            notes=spec.notes,
             transferred_by_email=principal.email,
             actor_role=role.value if role else "",
         )

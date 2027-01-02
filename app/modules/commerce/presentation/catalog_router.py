@@ -5,7 +5,6 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Query, Response
 
-from app.modules.commerce.application.service import CommerceApplicationService
 from app.modules.commerce.presentation.schemas import (
     CategoryCreateRequest,
     CategoryUpdateRequest,
@@ -16,6 +15,7 @@ from app.modules.commerce.presentation.validators import (
     assert_product_branch_mutable,
     validate_product_image_url,
 )
+from app.modules.commerce.wiring import build_commerce_service
 from app.shared_kernel.domain.constants import MAX_PAGE, MAX_PAGE_SIZE, ModuleKey, Permission
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
@@ -41,7 +41,7 @@ def list_categories(
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> list[dict[str, Any]]:
     try:
-        items, total_count = CommerceApplicationService().list_categories_paginated(
+        items, total_count = build_commerce_service().list_categories_paginated(
             ctx,
             q=q,
             is_visible=is_visible,
@@ -61,7 +61,7 @@ def get_category(
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> dict[str, Any]:
     try:
-        return CommerceApplicationService().get_category(ctx, category_id)
+        return build_commerce_service().get_category(ctx, category_id)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -82,7 +82,7 @@ def create_category(
             "/api/admin/categories",
             payload,
             response,
-            lambda: CommerceApplicationService().create_category(ctx, payload),
+            lambda: build_commerce_service().create_category(ctx, payload),
             ctx=ctx,
             success_status=201,
         )
@@ -98,7 +98,7 @@ def update_category(
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> dict[str, Any]:
     try:
-        return CommerceApplicationService().update_category(
+        return build_commerce_service().update_category(
             ctx, category_id, body.model_dump(exclude_unset=True)
         )
     except DomainError as exc:
@@ -112,7 +112,7 @@ def delete_category(
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> Response:
     try:
-        CommerceApplicationService().delete_category(ctx, category_id)
+        build_commerce_service().delete_category(ctx, category_id)
     except DomainError as exc:
         raise_http_from_domain(exc)
     return Response(status_code=204)
@@ -131,7 +131,7 @@ def list_products(
 ) -> list[dict[str, Any]]:
     effective_branch = enforce_branch_scope(principal, ctx.slug, branch_id)
     try:
-        items, total_count = CommerceApplicationService().list_products_paginated(
+        items, total_count = build_commerce_service().list_products_paginated(
             ctx,
             category_id=category_id,
             branch_id=effective_branch,
@@ -152,7 +152,7 @@ def get_product(
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> dict[str, Any]:
     try:
-        product = CommerceApplicationService().get_product(ctx, product_id)
+        product = build_commerce_service().get_product(ctx, product_id)
     except DomainError as exc:
         raise_http_from_domain(exc)
     enforce_branch_scope(principal, ctx.slug, product["branch_id"])
@@ -177,7 +177,7 @@ def create_product(
             "/api/admin/products",
             data,
             response,
-            lambda: CommerceApplicationService().create_product(ctx, data),
+            lambda: build_commerce_service().create_product(ctx, data),
             ctx=ctx,
             success_status=201,
         )
@@ -192,7 +192,7 @@ def update_product(
     principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_WRITE)),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> dict[str, Any]:
-    service = CommerceApplicationService()
+    service = build_commerce_service()
     try:
         existing_branch_id = service.get_product_branch_id(ctx, product_id)
     except DomainError as exc:
@@ -215,7 +215,7 @@ def delete_product(
     principal: AuthPrincipal = Depends(require_company_permission(Permission.CATALOG_WRITE)),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> Response:
-    service = CommerceApplicationService()
+    service = build_commerce_service()
     try:
         existing_branch_id = service.get_product_branch_id(ctx, product_id)
     except DomainError as exc:

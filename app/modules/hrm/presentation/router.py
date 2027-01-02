@@ -5,7 +5,6 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Query, Response
 
-from app.modules.hrm.application.service import HrmApplicationService
 from app.modules.hrm.presentation.schemas import (
     EmployeeCreateRequest,
     EmployeeUpdateRequest,
@@ -15,6 +14,7 @@ from app.modules.hrm.presentation.validators import (
     resolve_hrm_branch_scope,
     validate_pay_month,
 )
+from app.modules.hrm.wiring import build_hrm_service
 from app.shared_kernel.domain.constants import MAX_PAGE, MAX_PAGE_SIZE, ModuleKey, Permission
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
@@ -42,7 +42,7 @@ def list_employees(
 ) -> list[dict[str, Any]]:
     try:
         effective_branch = resolve_hrm_branch_scope(principal, ctx.slug, branch_id)
-        items, total_count = HrmApplicationService().list_employees_paginated(
+        items, total_count = build_hrm_service().list_employees_paginated(
             ctx,
             branch_id=effective_branch,
             q=q,
@@ -62,7 +62,7 @@ def get_employee(
     principal: AuthPrincipal = Depends(require_company_permission(Permission.HRM_READ)),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.HRM)),
 ) -> dict[str, Any]:
-    service = HrmApplicationService()
+    service = build_hrm_service()
     try:
         existing_branch_id = service.get_employee_branch_id(ctx, employee_id)
     except DomainError as exc:
@@ -91,7 +91,7 @@ def create_employee(
             "/api/admin/hrm/employees",
             data,
             response,
-            lambda: HrmApplicationService().create_employee(ctx, data),
+            lambda: build_hrm_service().create_employee(ctx, data),
             ctx=ctx,
             success_status=201,
         )
@@ -106,7 +106,7 @@ def update_employee(
     principal: AuthPrincipal = Depends(require_company_permission(Permission.HRM_WRITE)),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.HRM)),
 ) -> dict[str, Any]:
-    service = HrmApplicationService()
+    service = build_hrm_service()
     try:
         existing_branch_id = service.get_employee_branch_id(ctx, employee_id)
     except DomainError as exc:
@@ -127,7 +127,7 @@ def delete_employee(
     principal: AuthPrincipal = Depends(require_company_permission(Permission.HRM_WRITE)),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.HRM)),
 ) -> Response:
-    service = HrmApplicationService()
+    service = build_hrm_service()
     try:
         existing_branch_id = service.get_employee_branch_id(ctx, employee_id)
     except DomainError as exc:
@@ -152,7 +152,7 @@ def list_payroll_runs(
 ) -> list[dict[str, Any]]:
     try:
         effective_branch = resolve_hrm_branch_scope(principal, ctx.slug, branch_id)
-        items, total_count = HrmApplicationService().list_payroll_runs_paginated(
+        items, total_count = build_hrm_service().list_payroll_runs_paginated(
             ctx,
             branch_id=effective_branch,
             pay_month=pay_month,
@@ -184,7 +184,7 @@ def run_monthly_payroll(
             "/api/admin/hrm/payroll/run",
             payload,
             response,
-            lambda: HrmApplicationService().run_monthly_payroll(
+            lambda: build_hrm_service().run_monthly_payroll(
                 ctx,
                 pay_month=body.pay_month,
                 branch_id=effective_branch,

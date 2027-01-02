@@ -3,13 +3,18 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from app.modules.hrm.infrastructure.repository import SqlAlchemyHrmRepository
+from app.modules.hrm.domain.entities import (
+    PayrollSummary,
+    validate_base_salary_cents,
+    validate_pay_month,
+)
+from app.modules.hrm.domain.ports import HrmRepositoryPort
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 
 
 class HrmApplicationService:
-    def __init__(self, hrm: SqlAlchemyHrmRepository | None = None) -> None:
-        self._hrm = hrm or SqlAlchemyHrmRepository()
+    def __init__(self, hrm: HrmRepositoryPort) -> None:
+        self._hrm = hrm
 
     def list_employees_paginated(
         self,
@@ -37,11 +42,15 @@ class HrmApplicationService:
         return self._hrm.get_employee(ctx, employee_id)
 
     def create_employee(self, ctx: CompanyContext, data: dict[str, Any]) -> dict[str, Any]:
+        if data.get("monthly_salary_cents") is not None:
+            validate_base_salary_cents(data["monthly_salary_cents"])
         return self._hrm.create_employee(ctx, data)
 
     def update_employee(
         self, ctx: CompanyContext, employee_id: UUID, data: dict[str, Any]
     ) -> dict[str, Any]:
+        if data.get("monthly_salary_cents") is not None:
+            validate_base_salary_cents(data["monthly_salary_cents"])
         return self._hrm.update_employee(ctx, employee_id, data)
 
     def delete_employee(self, ctx: CompanyContext, employee_id: UUID) -> None:
@@ -77,11 +86,19 @@ class HrmApplicationService:
         branch_id: str | None,
         principal: AuthPrincipal,
     ) -> dict[str, Any]:
+        valid_month = validate_pay_month(pay_month)
         role = principal.role_for_company(ctx.slug)
-        return self._hrm.run_monthly_payroll(
+        result = self._hrm.run_monthly_payroll(
             ctx,
-            pay_month=pay_month,
+            pay_month=valid_month,
             branch_id=branch_id,
             run_by_email=principal.email,
             actor_role=role.value if role else "",
         )
+        if "employee_count" in result and "total_salary_cents" in result:
+            PayrollSummary(
+                pay_month=str(result.get("pay_month", valid_month)),
+                employee_count=int(result["employee_count"]),
+                total_gross_cents=int(result["total_salary_cents"]),
+            )
+        return result

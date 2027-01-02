@@ -5,7 +5,6 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Query, Response
 
-from app.modules.commerce.application.service import CommerceApplicationService
 from app.modules.commerce.presentation.schemas import (
     OrderCreateRequest,
     OrderRefundRequest,
@@ -16,6 +15,7 @@ from app.modules.commerce.presentation.validators import (
     validate_order_status,
     validate_refund_input,
 )
+from app.modules.commerce.wiring import build_commerce_service
 from app.shared_kernel.domain.constants import MAX_PAGE, MAX_PAGE_SIZE, ModuleKey, Permission
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
@@ -47,7 +47,7 @@ def create_storefront_order(
             "/api/storefront/orders",
             payload,
             response,
-            lambda: CommerceApplicationService().create_order(
+            lambda: build_commerce_service().create_order(
                 ctx,
                 branch_id=body.branch_id,
                 customer_name=body.customer_name,
@@ -74,7 +74,7 @@ def list_orders(
 ) -> list[dict[str, Any]]:
     effective_branch = enforce_branch_scope(principal, ctx.slug, branch_id)
     try:
-        items, total_count = CommerceApplicationService().list_orders_paginated(
+        items, total_count = build_commerce_service().list_orders_paginated(
             ctx,
             branch_id=effective_branch,
             q=q,
@@ -94,7 +94,7 @@ def get_order_detail(
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ORDERS_READ)),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> dict[str, Any]:
-    service = CommerceApplicationService()
+    service = build_commerce_service()
     try:
         existing_branch_id = service.get_order_branch_id(ctx, order_id)
     except DomainError as exc:
@@ -113,7 +113,7 @@ def update_order_status(
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ORDERS_MANAGE)),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> dict[str, Any]:
-    service = CommerceApplicationService()
+    service = build_commerce_service()
     try:
         existing_branch_id = service.get_order_branch_id(ctx, order_id)
     except DomainError as exc:
@@ -141,7 +141,7 @@ def refund_order(
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ORDERS_MANAGE)),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> dict[str, Any]:
-    service = CommerceApplicationService()
+    service = build_commerce_service()
     try:
         order_branch_id = service.get_order_branch_id(ctx, order_id)
     except DomainError as exc:
@@ -177,7 +177,7 @@ def list_order_refunds(
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ORDERS_READ)),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> list[dict[str, Any]]:
-    service = CommerceApplicationService()
+    service = build_commerce_service()
     try:
         order_branch_id = service.get_order_branch_id(ctx, order_id)
     except DomainError as exc:

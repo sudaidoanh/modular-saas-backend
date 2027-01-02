@@ -3,10 +3,12 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from app.modules.commerce.infrastructure.catalog_repository import SqlAlchemyCatalogRepository
-from app.modules.commerce.infrastructure.order_repository import SqlAlchemyOrderRepository
+from app.modules.commerce.domain.ports import CatalogRepositoryPort, OrderRepositoryPort
+from app.modules.commerce.domain.rules import (
+    assert_product_branch_mutable,
+    resolve_branch_scope,
+)
 from app.organization.workspace.public import get_workspace_config
-from app.shared_kernel.domain.exceptions import ForbiddenRoleError
 from app.shared_kernel.domain.rules import apply_localized_fields, resolve_locale
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 
@@ -25,45 +27,14 @@ _WORKSPACE_LOCALIZED_FIELDS: tuple[str, ...] = (
 )
 
 
-def _resolve_branch_scope(
-    principal: AuthPrincipal,
-    company_slug: str,
-    target_branch_id: str | None,
-) -> str | None:
-    scope = principal.branch_scope_for(company_slug)
-    if scope is None:
-        return target_branch_id
-    if target_branch_id is None:
-        return scope
-    if str(target_branch_id) != str(scope):
-        raise ForbiddenRoleError(
-            f"Forbidden: user is scoped to branch '{scope}' and "
-            f"cannot access branch '{target_branch_id}'"
-        )
-    return scope
-
-
-def _assert_product_branch_mutable(
-    principal: AuthPrincipal,
-    company_slug: str,
-    product_branch_id: str | None,
-) -> None:
-    scope = principal.branch_scope_for(company_slug)
-    if scope is not None and product_branch_id is None:
-        raise ForbiddenRoleError(
-            f"Forbidden: user is scoped to branch '{scope}' and cannot modify company-wide products"
-        )
-    _resolve_branch_scope(principal, company_slug, product_branch_id)
-
-
 class CommerceApplicationService:
     def __init__(
         self,
-        catalog: SqlAlchemyCatalogRepository | None = None,
-        orders: SqlAlchemyOrderRepository | None = None,
+        catalog: CatalogRepositoryPort,
+        orders: OrderRepositoryPort,
     ) -> None:
-        self._catalog = catalog or SqlAlchemyCatalogRepository()
-        self._orders = orders or SqlAlchemyOrderRepository()
+        self._catalog = catalog
+        self._orders = orders
 
     def get_public_product_detail(
         self,
@@ -142,7 +113,7 @@ class CommerceApplicationService:
         localize: bool = False,
     ) -> tuple[list[dict[str, Any]], int]:
         effective_branch = (
-            _resolve_branch_scope(principal, ctx.slug, branch_id)
+            resolve_branch_scope(principal, ctx.slug, branch_id)
             if principal is not None
             else branch_id
         )
@@ -178,7 +149,7 @@ class CommerceApplicationService:
     ) -> dict[str, Any]:
         payload = dict(data)
         if principal is not None:
-            payload["branch_id"] = _resolve_branch_scope(
+            payload["branch_id"] = resolve_branch_scope(
                 principal, ctx.slug, payload.get("branch_id")
             )
         return self._catalog.create_product(ctx, payload)
@@ -193,9 +164,9 @@ class CommerceApplicationService:
     ) -> dict[str, Any]:
         if principal is not None:
             existing_branch_id = self._catalog.get_product_branch_id(ctx, product_id)
-            _assert_product_branch_mutable(principal, ctx.slug, existing_branch_id)
+            assert_product_branch_mutable(principal, ctx.slug, existing_branch_id)
             if "branch_id" in data:
-                _assert_product_branch_mutable(principal, ctx.slug, data["branch_id"])
+                assert_product_branch_mutable(principal, ctx.slug, data["branch_id"])
         return self._catalog.update_product(ctx, product_id, data)
 
     def delete_product(
@@ -207,7 +178,7 @@ class CommerceApplicationService:
     ) -> None:
         if principal is not None:
             existing_branch_id = self._catalog.get_product_branch_id(ctx, product_id)
-            _assert_product_branch_mutable(principal, ctx.slug, existing_branch_id)
+            assert_product_branch_mutable(principal, ctx.slug, existing_branch_id)
         self._catalog.delete_product(ctx, product_id)
 
     def create_order(
@@ -239,7 +210,7 @@ class CommerceApplicationService:
         principal: AuthPrincipal | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         effective_branch = (
-            _resolve_branch_scope(principal, ctx.slug, branch_id)
+            resolve_branch_scope(principal, ctx.slug, branch_id)
             if principal is not None
             else branch_id
         )
@@ -270,7 +241,7 @@ class CommerceApplicationService:
     ) -> dict[str, Any]:
         if principal is not None:
             existing_branch_id = self._orders.get_order_branch_id(ctx, order_id)
-            _resolve_branch_scope(principal, ctx.slug, existing_branch_id)
+            resolve_branch_scope(principal, ctx.slug, existing_branch_id)
         return self._orders.update_order_status(
             ctx, order_id, status, notes=notes, expected_version=expected_version
         )
@@ -286,7 +257,7 @@ class CommerceApplicationService:
         principal: AuthPrincipal,
     ) -> dict[str, Any]:
         order_branch_id = self._orders.get_order_branch_id(ctx, order_id)
-        _resolve_branch_scope(principal, ctx.slug, order_branch_id)
+        resolve_branch_scope(principal, ctx.slug, order_branch_id)
         role = principal.role_for_company(ctx.slug)
         return self._orders.refund_order(
             ctx=ctx,
@@ -307,5 +278,5 @@ class CommerceApplicationService:
     ) -> list[dict[str, Any]]:
         if principal is not None:
             order_branch_id = self._orders.get_order_branch_id(ctx, order_id)
-            _resolve_branch_scope(principal, ctx.slug, order_branch_id)
+            resolve_branch_scope(principal, ctx.slug, order_branch_id)
         return self._orders.list_order_refunds(ctx, order_id)

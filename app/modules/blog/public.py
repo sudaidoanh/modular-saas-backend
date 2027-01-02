@@ -2,11 +2,16 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import Connection
-
-from app.modules.blog.infrastructure.repository import SqlAlchemyBlogRepository
+from app.modules.blog.domain.ports import BlogRepositoryPort
+from app.shared_kernel.domain.ports import TransactionHandle
 from app.shared_kernel.domain.rules import apply_localized_blog_post
 from app.shared_kernel.domain.value_objects import CompanyContext
+
+
+def _blog_repo() -> BlogRepositoryPort:
+    from app.modules.blog.wiring import get_blog_repository_port
+
+    return get_blog_repository_port()
 
 
 def list_published_blog_posts_brief(
@@ -14,9 +19,9 @@ def list_published_blog_posts_brief(
     *,
     limit: int = 3,
     locale: str | None = None,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> list[dict[str, Any]]:
-    posts, _total = SqlAlchemyBlogRepository().list_posts_paginated(
+    posts, _total = _blog_repo().list_posts_paginated(
         ctx,
         published_only=True,
         page=1,
@@ -32,9 +37,9 @@ def list_published_blog_posts_for_portal(
     ctx: CompanyContext,
     *,
     limit: int | None = None,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    repo = SqlAlchemyBlogRepository()
+    repo = _blog_repo()
     if limit is not None:
         return repo.list_posts_paginated(
             ctx,
@@ -50,14 +55,14 @@ def list_published_blog_posts_for_portal(
 def list_public_sitemap_posts(
     ctx: CompanyContext,
     *,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> list[dict[str, Any]]:
-    return SqlAlchemyBlogRepository().list_public_sitemap_posts(ctx, conn=conn)
+    return _blog_repo().list_public_sitemap_posts(ctx, conn=conn)
 
 
 def count_blog_posts(
     ctx: CompanyContext,
     *,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> int:
-    return SqlAlchemyBlogRepository().count_posts(ctx, conn=conn)
+    return _blog_repo().count_posts(ctx, conn=conn)
