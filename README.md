@@ -5,7 +5,7 @@
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL_16-Schema%2BFORCE_RLS-336791?style=flat-square&logo=postgresql&logoColor=white)](https://www.postgresql.org)
 [![Redis](https://img.shields.io/badge/Redis_7-Cache_%C2%B7_Lua_RateLimit_%C2%B7_PubSub-DC382D?style=flat-square&logo=redis&logoColor=white)](https://redis.io)
 
-Multi-tenant enterprise SaaS platform built with **100% Strict Clean Architecture**, **Strict Modular Monolith** isolation, and **SQLAlchemy 2.0 ORM** — pairing with [`modular-saas-frontend`](../modular-saas-frontend).
+Multi-tenant enterprise SaaS platform built with **100% Strict Clean Architecture**, **Strict Modular Monolith** isolation, and **SQLAlchemy 2.0 ORM** — pairing with [`modular-saas-frontend`](https://github.com/sudaidoanh/modular-saas-frontend).
 
 > **22 Isolated Bounded Contexts** · **251 Files / 0 AST Violations** · **27-Table `FORCE RLS`** · **362 Passing Tests** · **400+ RPS (4 vCPU / 8 GB RAM)**
 

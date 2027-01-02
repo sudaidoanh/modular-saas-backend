@@ -166,13 +166,13 @@ flowchart TD
             direction LR
             T_A[("company_kuro_group\nKuro Retail Group\n27 FORCE-RLS tables")]
             T_B[("company_volt_labs\nVolt Hardware Labs\n27 FORCE-RLS tables")]
-            T_N[("company_<new>\nAuto-migrated by msb_owner\nwhen tenant signs up")]
+            T_N[("company_{new}\nAuto-migrated by msb_owner\nwhen tenant signs up")]
         end
     end
 
     Req --> Auth --> LockBox
     LockBox --> T_A
-    LockBox -. "Blocked if token\nbelongs to Kuro" .x T_B
+    LockBox --x|"Blocked if token\nbelongs to Kuro"| T_B
     Auth -->|"Platform realm only"| Pub
 ```
 

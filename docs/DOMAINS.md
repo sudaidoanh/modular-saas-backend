@@ -11,7 +11,7 @@ flowchart TD
         PayEngine["Unified HMAC Payment Engine\n4 Flows: Sub · Order/Refund · Lookup · 1% Fee"]
     end
 
-    subgraph Org["Tier 2 — Company Workspace Core (company_<slug> + FORCE RLS)"]
+    subgraph Org["Tier 2 — Company Workspace Core (company_{slug} + FORCE RLS)"]
         Branches["Branches (Chi nhanh)\nSelf-managed operational units"]
         RBAC["Identity & Scoped RBAC\nPlatform · Company · Branch"]
         UI["Workspace UI, Menu & SSR SEO"]
