@@ -2,8 +2,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import redis
+
 from app.shared_kernel.domain.constants import CloudProviderKind
 from app.shared_kernel.domain.ports import ObjectStoragePort, QueuePort, SecretProviderPort
+from app.shared_kernel.infrastructure.cache.redis_client import (
+    create_redis_client_for_settings,
+)
 from app.shared_kernel.infrastructure.cloud.aws_floci_adapters import (
     AwsFlociObjectStorageAdapter,
     AwsFlociQueueAdapter,
@@ -19,6 +24,7 @@ from app.shared_kernel.infrastructure.cloud.local_adapters import (
     LocalQueueAdapter,
     LocalSecretProviderAdapter,
 )
+from app.shared_kernel.infrastructure.cloud.redis_queue_adapter import RedisQueueAdapter
 from app.shared_kernel.infrastructure.config import Settings, get_settings
 
 
@@ -28,6 +34,34 @@ class CloudServices:
     storage: ObjectStoragePort
     queue: QueuePort
     secrets: SecretProviderPort
+
+
+def _is_redis_client_reachable(client: redis.Redis) -> bool:
+    try:
+        return bool(client.ping())
+    except Exception:
+        return False
+
+
+def _build_local_or_redis_queue(cfg: Settings) -> QueuePort:
+    backend = cfg.queue_backend.strip().lower()
+    if backend not in {"local", "redis", "auto"}:
+        raise ValueError(
+            f"Unsupported QUEUE_BACKEND={cfg.queue_backend!r} "
+            "(expected 'local', 'redis', or 'auto')"
+        )
+    if backend == "redis":
+        if not (cfg.redis_url or "").strip():
+            raise RuntimeError("QUEUE_BACKEND=redis requires REDIS_URL to be configured")
+        client = create_redis_client_for_settings(cfg)
+        if client is None or not _is_redis_client_reachable(client):
+            raise RuntimeError("QUEUE_BACKEND=redis requires a reachable Redis server")
+        return RedisQueueAdapter(client, key_prefix=cfg.redis_key_prefix)
+    if backend == "auto":
+        client = create_redis_client_for_settings(cfg)
+        if client is not None and _is_redis_client_reachable(client):
+            return RedisQueueAdapter(client, key_prefix=cfg.redis_key_prefix)
+    return LocalQueueAdapter(cfg.local_storage_dir)
 
 
 def build_cloud_services(settings: Settings | None = None) -> CloudServices:
@@ -50,6 +84,6 @@ def build_cloud_services(settings: Settings | None = None) -> CloudServices:
     return CloudServices(
         provider=CloudProviderKind.LOCAL.value,
         storage=LocalObjectStorageAdapter(cfg.local_storage_dir),
-        queue=LocalQueueAdapter(cfg.local_storage_dir),
+        queue=_build_local_or_redis_queue(cfg),
         secrets=LocalSecretProviderAdapter(),
     )

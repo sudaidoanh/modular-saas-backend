@@ -60,9 +60,29 @@ def _harden_version_table_privileges(conn: Connection, scope: str, target_schema
     if not exists:
         return
 
-    conn.execute(text(f"REVOKE ALL ON TABLE {version_table_ref} FROM PUBLIC, {APP_RUNTIME_ROLE}"))
+    all_privs = "SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER"
+    needs_revoke = bool(
+        conn.execute(
+            text(
+                "SELECT has_table_privilege('public', :tbl, :privs) "
+                "OR has_table_privilege(:app_role, :tbl, :privs)"
+            ),
+            {"tbl": version_table_ref, "app_role": APP_RUNTIME_ROLE, "privs": all_privs},
+        ).scalar_one()
+    )
+    if needs_revoke:
+        conn.execute(
+            text(f"REVOKE ALL ON TABLE {version_table_ref} FROM PUBLIC, {APP_RUNTIME_ROLE}")
+        )
     if scope == "control":
-        conn.execute(text(f"GRANT SELECT ON TABLE {version_table_ref} TO {DB_OWNER_ROLE}"))
+        has_owner_select = bool(
+            conn.execute(
+                text("SELECT has_table_privilege(:owner_role, :tbl, 'SELECT')"),
+                {"owner_role": DB_OWNER_ROLE, "tbl": version_table_ref},
+            ).scalar_one()
+        )
+        if not has_owner_select:
+            conn.execute(text(f"GRANT SELECT ON TABLE {version_table_ref} TO {DB_OWNER_ROLE}"))
 
 
 def _run_online_with_connection(conn: Connection, scope: str, target_schema: str) -> None:

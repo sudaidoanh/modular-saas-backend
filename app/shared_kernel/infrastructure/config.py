@@ -20,6 +20,7 @@ class Settings(BaseSettings):
     )
 
     environment: str = "development"
+    bootstrap_on_startup: bool = True
     log_level: str = "INFO"
     log_format: str = "json"
     trust_gateway_request_id: bool = True
@@ -81,6 +82,7 @@ class Settings(BaseSettings):
     outbox_scale_down_idle_seconds: float = 30.0
 
     cloud_provider: str = CloudProviderKind.LOCAL.value
+    queue_backend: str = "local"
     local_storage_dir: str = ".local_storage"
 
     aws_endpoint_url: str = "http://localhost:4566"
