@@ -10,10 +10,9 @@ from fastapi.testclient import TestClient
 from scripts.check_architecture import scan_tree
 from sqlalchemy import text
 
-from app.platform.application.service import PlatformApplicationService
 from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
-from app.platform.payments.application.use_cases import UnifiedPaymentWebhookUseCase
 from app.platform.payments.infrastructure.repository import SqlAlchemyPaymentWebhookRepository
+from app.platform.payments.wiring import build_payment_webhook_use_case
 from app.platform.plans.infrastructure.repository import SqlAlchemyPlanRepository
 from app.platform.presentation import (
     company_billing_router,
@@ -22,6 +21,7 @@ from app.platform.presentation import (
     schemas,
 )
 from app.platform.presentation import ws_router as platform_ws_router
+from app.platform.wiring import build_platform_service
 from app.shared_kernel.domain.exceptions import NotFoundError
 from app.shared_kernel.infrastructure.db.session import company_session, control_session
 from app.shared_kernel.infrastructure.payment.sandbox_gateway import SandboxPaymentGateway
@@ -133,7 +133,7 @@ def test_payment_webhook_repository_idempotency_and_use_case_duplicate_short_cir
         ).encode("utf-8")
         sig = gateway.sign_webhook_payload(raw)
 
-        result = UnifiedPaymentWebhookUseCase(gateway, mail).execute(ctx, raw, sig)
+        result = build_payment_webhook_use_case(gateway=gateway, mail=mail).execute(ctx, raw, sig)
         assert result["status"] == "duplicate_ignored"
         assert result["idempotency_key"] == idem_key
         assert mail.calls == []
@@ -146,7 +146,7 @@ def test_payment_webhook_repository_idempotency_and_use_case_duplicate_short_cir
 
 
 def test_platform_application_service_directory_and_invoice_idor_guard() -> None:
-    svc = PlatformApplicationService()
+    svc = build_platform_service()
     directory = svc.get_public_directory("local", "http://localhost:8025")
     assert directory["cloud_provider"] == "local"
     assert directory["mailpit_ui_url"] == "http://localhost:8025"

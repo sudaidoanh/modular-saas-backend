@@ -15,10 +15,6 @@ MAX_LINES_BY_ROLE: dict[str, int] = {
     "module_wiring": 80,
 }
 
-# Staged Strict Clean Architecture rollout gates (Waves 2-3 opt-in; Wave 4 locks to ("app/",)).
-STRICT_CLEAN_APP_PREFIXES: tuple[str, ...] = ("app/modules/", "app/organization/")
-STRICT_PUBLIC_NO_SQLALCHEMY_PREFIXES: tuple[str, ...] = ("app/modules/", "app/organization/")
-
 # Explicit process Composition Root CLI entrypoints permitted to import build_* from own wiring.py.
 APPLICATION_CLI_WIRING_ALLOWLIST: frozenset[str] = frozenset(
     {
@@ -1104,10 +1100,6 @@ def _is_orm_base_ref(expr: ast.expr, symbol_map: dict[str, set[str]]) -> bool:
     )
 
 
-def _matches_prefix(norm_rel: str, prefixes: tuple[str, ...]) -> bool:
-    return any(norm_rel.startswith(prefix) for prefix in prefixes)
-
-
 def _is_module_package_root(mod_segs: list[str]) -> bool:
     if len(mod_segs) == 2 and mod_segs[0] == "app" and mod_segs[1] in {"shared_kernel", "platform"}:
         return True
@@ -1126,6 +1118,32 @@ def _is_shared_kernel_db_session_or_engine(mod: str) -> bool:
         and segs[:4] == ["app", "shared_kernel", "infrastructure", "db"]
         and segs[4] in {"session", "engine"}
     )
+
+
+def _is_forbidden_wiring_db_import(entry: _ImportEntry) -> bool:
+    """Return True if *entry* imports DB session/engine or package/wildcard db into wiring.py."""
+    if (
+        entry.is_from
+        and entry.imported_name == "*"
+        and entry.resolved_module
+        in {
+            "app.shared_kernel.infrastructure",
+            "app.shared_kernel.infrastructure.db",
+        }
+    ):
+        return True
+    if entry.resolved_module == "app.shared_kernel.infrastructure.db" and (
+        not entry.is_from or entry.imported_name in {"session", "engine"}
+    ):
+        return True
+    if _is_shared_kernel_db_session_or_engine(entry.resolved_module):
+        return True
+    for target in _import_full_targets(entry):
+        if target == "app.shared_kernel.infrastructure.db":
+            return True
+        if _is_shared_kernel_db_session_or_engine(target):
+            return True
+    return False
 
 
 def _is_own_module_wiring_import(entry: _ImportEntry, norm_rel: str) -> bool:
@@ -1228,13 +1246,7 @@ def _check_module_wiring_rules(
                     message=f"Pydantic settings import is forbidden in {role}",
                 )
             )
-        if (
-            _is_shared_kernel_db_session_or_engine(entry.resolved_module)
-            or any(
-                _is_shared_kernel_db_session_or_engine(target)
-                for target in _import_full_targets(entry)
-            )
-        ) and entry.lineno not in seen_db_import_lines:
+        if _is_forbidden_wiring_db_import(entry) and entry.lineno not in seen_db_import_lines:
             seen_db_import_lines.add(entry.lineno)
             violations.append(
                 Violation(
@@ -1242,8 +1254,8 @@ def _check_module_wiring_rules(
                     line=entry.lineno,
                     rule="ARCH802",
                     message=(
-                        f"Database session/engine import '{entry.resolved_module}' is forbidden "
-                        f"in {role}"
+                        f"Database session/engine/package import '{entry.resolved_module}' is "
+                        f"forbidden in {role}"
                     ),
                 )
             )
@@ -1284,8 +1296,6 @@ def _check_public_gateway_rules(
     symbol_map: dict[str, set[str]],
     router_vars: set[str],
     norm_rel: str,
-    *,
-    strict_no_sqlalchemy: bool = False,
 ) -> list[Violation]:
     role = "module_public_gateway"
     violations: list[Violation] = []
@@ -1293,40 +1303,37 @@ def _check_public_gateway_rules(
     violations.extend(_check_pydantic_imports(imports, norm_rel, "ARCH905", role))
     violations.extend(_check_basemodel_subclasses(tree, symbol_map, norm_rel, "ARCH905", role))
     violations.extend(_check_router_decorators(tree, router_vars, norm_rel, "ARCH905", role))
-    if strict_no_sqlalchemy:
-        violations.extend(
-            _check_sqlalchemy_and_db_calls(tree, imports, symbol_map, norm_rel, "ARCH905", role)
-        )
-        seen_db_lines: set[int] = set()
-        for entry in imports:
-            if (
-                _is_shared_kernel_db_path(entry.resolved_module)
-                or any(_is_shared_kernel_db_path(target) for target in _import_full_targets(entry))
-            ) and entry.lineno not in seen_db_lines:
-                seen_db_lines.add(entry.lineno)
-                violations.append(
-                    Violation(
-                        file=norm_rel,
-                        line=entry.lineno,
-                        rule="ARCH905",
-                        message=(
-                            f"Database infrastructure import '{entry.resolved_module}' is "
-                            f"forbidden in {role}"
-                        ),
-                    )
+    violations.extend(
+        _check_sqlalchemy_and_db_calls(tree, imports, symbol_map, norm_rel, "ARCH905", role)
+    )
+    seen_db_lines: set[int] = set()
+    for entry in imports:
+        if (
+            _is_shared_kernel_db_path(entry.resolved_module)
+            or any(_is_shared_kernel_db_path(target) for target in _import_full_targets(entry))
+        ) and entry.lineno not in seen_db_lines:
+            seen_db_lines.add(entry.lineno)
+            violations.append(
+                Violation(
+                    file=norm_rel,
+                    line=entry.lineno,
+                    rule="ARCH905",
+                    message=(
+                        f"Database infrastructure import '{entry.resolved_module}' is "
+                        f"forbidden in {role}"
+                    ),
                 )
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and _is_exec_driver_sql_call(node, symbol_map):
-                violations.append(
-                    Violation(
-                        file=norm_rel,
-                        line=node.lineno,
-                        rule="ARCH905",
-                        message=f"Raw SQL exec_driver_sql() call is forbidden in {role}",
-                    )
+            )
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _is_exec_driver_sql_call(node, symbol_map):
+            violations.append(
+                Violation(
+                    file=norm_rel,
+                    line=node.lineno,
+                    rule="ARCH905",
+                    message=f"Raw SQL exec_driver_sql() call is forbidden in {role}",
                 )
-    else:
-        violations.extend(_check_no_raw_text(tree, imports, symbol_map, norm_rel, "ARCH905", role))
+            )
 
     seen_model_lines: set[int] = set()
     for entry in imports:
@@ -1384,25 +1391,11 @@ def _check_public_gateway_rules(
 def scan_file(
     path: Path,
     rel_path: str,
-    *,
-    strict_clean_app_prefixes: tuple[str, ...] | None = None,
-    strict_public_no_sqlalchemy_prefixes: tuple[str, ...] | None = None,
 ) -> list[Violation]:
     """Scan a single Python file against its classified architectural role."""
     norm_rel = _normalize_rel_path(rel_path)
     if PurePosixPath(norm_rel).name == "__init__.py":
         return []
-
-    active_clean_app_prefixes = (
-        STRICT_CLEAN_APP_PREFIXES
-        if strict_clean_app_prefixes is None
-        else strict_clean_app_prefixes
-    )
-    active_public_no_sqla_prefixes = (
-        STRICT_PUBLIC_NO_SQLALCHEMY_PREFIXES
-        if strict_public_no_sqlalchemy_prefixes is None
-        else strict_public_no_sqlalchemy_prefixes
-    )
 
     role = classify_file(norm_rel)
     if role is None:
@@ -1518,8 +1511,7 @@ def scan_file(
         violations.extend(
             _check_sqlalchemy_and_db_calls(tree, imports, symbol_map, norm_rel, "ARCH503", role)
         )
-        if _matches_prefix(norm_rel, active_clean_app_prefixes):
-            violations.extend(_check_no_infrastructure_imports(imports, norm_rel, "ARCH504", role))
+        violations.extend(_check_no_infrastructure_imports(imports, norm_rel, "ARCH504", role))
 
     elif role == "module_wiring":
         violations.extend(
@@ -1552,7 +1544,6 @@ def scan_file(
                 symbol_map,
                 router_vars,
                 norm_rel,
-                strict_no_sqlalchemy=_matches_prefix(norm_rel, active_public_no_sqla_prefixes),
             )
         )
 

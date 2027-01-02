@@ -5,13 +5,16 @@ import logging
 from typing import Any
 from uuid import UUID
 
-from app.platform.payments.infrastructure.repository import SqlAlchemyPaymentWebhookRepository
+from app.platform.payments.domain.ports import PaymentWebhookRepositoryPort
 from app.shared_kernel.domain.constants import PaymentEventType, PaymentFlowType
 from app.shared_kernel.domain.exceptions import InvalidWebhookSignatureError, ValidationError
-from app.shared_kernel.domain.ports import MailPort, PaymentGatewayPort
+from app.shared_kernel.domain.ports import (
+    MailPort,
+    NotificationHubPort,
+    PaymentGatewayPort,
+    RequestContextPort,
+)
 from app.shared_kernel.domain.value_objects import CompanyContext
-from app.shared_kernel.infrastructure.observability.request_context import get_request_id
-from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
 
 logger = logging.getLogger(__name__)
 
@@ -28,11 +31,15 @@ class UnifiedPaymentWebhookUseCase:
         self,
         gateway: PaymentGatewayPort,
         mail: MailPort,
-        repo: SqlAlchemyPaymentWebhookRepository | None = None,
+        repo: PaymentWebhookRepositoryPort,
+        request_ctx: RequestContextPort,
+        notification_hub: NotificationHubPort,
     ) -> None:
         self._gateway = gateway
         self._mail = mail
-        self._repo = repo or SqlAlchemyPaymentWebhookRepository()
+        self._repo = repo
+        self._request_ctx = request_ctx
+        self._notification_hub = notification_hub
 
     def execute(self, ctx: CompanyContext, raw_body: bytes, signature: str) -> dict[str, Any]:
         if not self._gateway.verify_webhook_signature(raw_body, signature):
@@ -93,7 +100,7 @@ class UnifiedPaymentWebhookUseCase:
                 "idempotency_key": idempotency_key,
                 "reference_id": str(reference_id),
             }
-            req_id = get_request_id()
+            req_id = self._request_ctx.get_request_id()
             if req_id is not None:
                 dup_result["request_id"] = req_id
             return dup_result
@@ -123,7 +130,7 @@ class UnifiedPaymentWebhookUseCase:
             raise
 
         self._repo.mark_idempotency_processed(idempotency_key)
-        req_id = get_request_id()
+        req_id = self._request_ctx.get_request_id()
         if req_id is not None:
             result.setdefault("request_id", req_id)
         return result
@@ -172,7 +179,7 @@ class UnifiedPaymentWebhookUseCase:
                 ),
             )
             if event_type == PaymentEventType.SUCCEEDED.value:
-                notification_hub.publish_tenant(
+                self._notification_hub.publish_tenant(
                     ctx.slug,
                     "order.paid",
                     "Order Payment Settled",
@@ -189,7 +196,7 @@ class UnifiedPaymentWebhookUseCase:
                     },
                 )
             elif event_type == PaymentEventType.REFUNDED.value:
-                notification_hub.publish_tenant(
+                self._notification_hub.publish_tenant(
                     ctx.slug,
                     "order.refunded",
                     "Order Refund Settled",

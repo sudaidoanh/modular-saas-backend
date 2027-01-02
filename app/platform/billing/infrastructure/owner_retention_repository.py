@@ -5,6 +5,10 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
+from app.platform.billing.domain.rules import (
+    ensure_utc_datetime,
+    evaluate_retention_countdown,
+)
 from app.platform.companies.public import (
     list_expired_company_purges,
     list_expired_module_purges,
@@ -19,7 +23,7 @@ from app.platform.companies.public import (
 )
 from app.shared_kernel.domain.constants import DB_OWNER_ROLE, ModuleKey
 from app.shared_kernel.domain.ports import MailPort
-from app.shared_kernel.domain.rules import RETENTION_WARNING_DAYS, days_remaining_until
+from app.shared_kernel.domain.rules import RETENTION_WARNING_DAYS
 from app.shared_kernel.infrastructure.db.alembic_runner import (
     downgrade_schema,
     get_alembic_revisions,
@@ -37,10 +41,6 @@ logger = logging.getLogger(__name__)
 _PURGE_ORDER_RANK: dict[str, int] = {
     mk.value: idx for idx, mk in enumerate(reversed(MODULE_PROVISION_ORDER))
 }
-
-
-def _ensure_utc(dt: datetime) -> datetime:
-    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 
 def _safe_send_email(
@@ -67,7 +67,7 @@ class SqlAlchemyOwnerRetentionRepository:
         as_of: datetime | None = None,
         mail: MailPort | None = None,
     ) -> dict[str, Any]:
-        ref = _ensure_utc(as_of) if as_of is not None else datetime.now(UTC)
+        ref = ensure_utc_datetime(as_of) if as_of is not None else datetime.now(UTC)
 
         with owner_advisory_lock("msb_retention_sweep") as acquired:
             if not acquired:
@@ -111,7 +111,10 @@ class SqlAlchemyOwnerRetentionRepository:
 
         if mail is not None:
             for row in warn_mod_candidates:
-                days_left = days_remaining_until(row["purge_after"], ref)
+                countdown = evaluate_retention_countdown(row["purge_after"], ref)
+                if not countdown.in_warning_window:
+                    continue
+                days_left = countdown.days_remaining
                 subject = (
                     f"[Action Required] {row['company_name']}: Module '{row['module_name']}' "
                     f"data will be permanently purged in {days_left} day(s)"
@@ -143,7 +146,10 @@ class SqlAlchemyOwnerRetentionRepository:
                     )
 
             for row in warn_plan_candidates:
-                days_left = days_remaining_until(row["purge_after"], ref)
+                countdown = evaluate_retention_countdown(row["purge_after"], ref)
+                if not countdown.in_warning_window:
+                    continue
+                days_left = countdown.days_remaining
                 subject = (
                     f"[Action Required] Workspace '{row['company_name']}' ({row['plan_name']}) "
                     f"will be permanently purged in {days_left} day(s)"

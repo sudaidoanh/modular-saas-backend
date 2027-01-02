@@ -34,6 +34,7 @@ from app.shared_kernel.domain.constants import (
     PaymentStatus,
 )
 from app.shared_kernel.domain.exceptions import NotFoundError
+from app.shared_kernel.domain.ports import TransactionHandle
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
@@ -41,6 +42,7 @@ from app.shared_kernel.infrastructure.db.session import (
     company_read_only_session,
     company_session,
     control_session,
+    narrow_connection,
 )
 from app.shared_kernel.infrastructure.observability.request_context import get_request_id
 
@@ -125,8 +127,9 @@ class SqlAlchemyPaymentWebhookRepository:
         currency: str = "USD",
         provider: str = "sandbox_hmac",
         request_id: str | None = None,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[str, Any]:
+        sa_conn = narrow_connection(conn)
         entry_id = uuid4()
         effective_req_id = request_id if request_id is not None else get_request_id()
 
@@ -163,8 +166,8 @@ class SqlAlchemyPaymentWebhookRepository:
                 "request_id": effective_req_id,
             }
 
-        if conn is not None:
-            return _insert(conn)
+        if sa_conn is not None:
+            return _insert(sa_conn)
         with company_session(ctx) as session_conn:
             return _insert(session_conn)
 
@@ -174,13 +177,14 @@ class SqlAlchemyPaymentWebhookRepository:
         request_id: str,
         *,
         limit: int = 200,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[dict[str, Any]]:
+        sa_conn = narrow_connection(conn)
         clean_req = request_id.strip()
         if not clean_req:
             return []
         safe_limit = max(1, min(int(limit), 500))
-        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
+        cm = nullcontext(sa_conn) if sa_conn is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "payment_ledger"):
                 return []

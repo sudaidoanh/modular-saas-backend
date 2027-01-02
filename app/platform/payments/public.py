@@ -3,12 +3,15 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Connection
-
-from app.platform.payments.application.use_cases import UnifiedPaymentWebhookUseCase
-from app.platform.payments.infrastructure.repository import SqlAlchemyPaymentWebhookRepository
-from app.shared_kernel.domain.ports import MailPort, PaymentGatewayPort
+from app.platform.payments.domain.ports import PaymentWebhookRepositoryPort
+from app.shared_kernel.domain.ports import MailPort, PaymentGatewayPort, TransactionHandle
 from app.shared_kernel.domain.value_objects import CompanyContext
+
+
+def _payment_repo() -> PaymentWebhookRepositoryPort:
+    from app.platform.payments.wiring import get_payment_webhook_repository_port
+
+    return get_payment_webhook_repository_port()
 
 
 def record_payment_ledger_entry(
@@ -24,9 +27,9 @@ def record_payment_ledger_entry(
     branch_id: UUID | None = None,
     currency: str = "USD",
     provider: str = "sandbox_hmac",
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> dict[str, Any]:
-    return SqlAlchemyPaymentWebhookRepository().record_payment_ledger_entry(
+    return _payment_repo().record_payment_ledger_entry(
         ctx,
         flow_type=flow_type,
         reference_id=reference_id,
@@ -49,15 +52,17 @@ def process_unified_webhook(
     gateway: PaymentGatewayPort,
     mail: MailPort,
 ) -> dict[str, Any]:
-    return UnifiedPaymentWebhookUseCase(gateway, mail).execute(ctx, raw_body, signature)
+    from app.platform.payments.wiring import build_payment_webhook_use_case
+
+    return build_payment_webhook_use_case(gateway=gateway, mail=mail).execute(
+        ctx, raw_body, signature
+    )
 
 
 def list_ledger_by_request_id(
     ctx: CompanyContext,
     request_id: str,
     *,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> list[dict[str, Any]]:
-    return SqlAlchemyPaymentWebhookRepository().list_ledger_by_request_id(
-        ctx, request_id, conn=conn
-    )
+    return _payment_repo().list_ledger_by_request_id(ctx, request_id, conn=conn)

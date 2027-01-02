@@ -5,7 +5,6 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Response
 
-from app.platform.support.application.service import PlatformSupportApplicationService
 from app.platform.support.presentation.schemas import (
     PlatformMessageCreateRequest,
     PlatformSupportTicketMessageCreateRequest,
@@ -18,6 +17,7 @@ from app.platform.support.presentation.validators import (
     validate_platform_ticket_filters,
     validate_platform_ticket_update,
 )
+from app.platform.support.wiring import build_platform_support_service
 from app.shared_kernel.domain.constants import MAX_PAGE, MAX_PAGE_SIZE
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal
@@ -32,7 +32,7 @@ def list_platform_message_contacts(
     principal: AuthPrincipal = Depends(require_platform_admin),
 ) -> list[dict[str, Any]]:
     try:
-        return PlatformSupportApplicationService().list_contacts(principal)
+        return build_platform_support_service().list_contacts(principal)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -52,7 +52,7 @@ def list_platform_messages(
             peer_user_id=peer_user_id,
             room_key=room_key,
         )
-        items, total = PlatformSupportApplicationService().list_messages(
+        items, total = build_platform_support_service().list_messages(
             room_key=effective_room,
             page=page,
             page_size=page_size,
@@ -75,7 +75,7 @@ def create_platform_message(
             recipient_user_id=body.recipient_user_id,
             room_key=body.room_key,
         )
-        return PlatformSupportApplicationService().send_message(
+        return build_platform_support_service().send_message(
             principal,
             room_key=effective_room,
             recipient_user_id=effective_recipient,
@@ -98,7 +98,7 @@ def list_platform_support_tickets(
 ) -> list[dict[str, Any]]:
     try:
         norm_status, norm_priority = validate_platform_ticket_filters(status, priority)
-        items, total = PlatformSupportApplicationService().list_tickets(
+        items, total = build_platform_support_service().list_tickets(
             status=norm_status,
             priority=norm_priority,
             company_slug=company_slug,
@@ -122,7 +122,7 @@ def get_platform_support_kanban(
 ) -> dict[str, Any]:
     try:
         _, norm_priority = validate_platform_ticket_filters(None, priority)
-        return PlatformSupportApplicationService().get_kanban_board(
+        return build_platform_support_service().get_kanban_board(
             principal,
             priority=norm_priority,
             company_slug=company_slug,
@@ -139,7 +139,7 @@ def get_platform_support_ticket(
     _principal: AuthPrincipal = Depends(require_platform_admin),
 ) -> dict[str, Any]:
     try:
-        return PlatformSupportApplicationService().get_ticket_detail(ticket_id)
+        return build_platform_support_service().get_ticket_detail(ticket_id)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -157,7 +157,7 @@ def update_platform_support_ticket(
             body.resolution_summary,
         )
         assignee_provided = "assignee_user_id" in body.model_fields_set
-        return PlatformSupportApplicationService().update_ticket(
+        return build_platform_support_service().update_ticket(
             principal,
             ticket_id,
             status=norm_status,
@@ -179,7 +179,7 @@ def reply_platform_support_ticket(
 ) -> dict[str, Any]:
     try:
         clean_body = validate_platform_message_body(body.body)
-        return PlatformSupportApplicationService().reply_to_ticket(
+        return build_platform_support_service().reply_to_ticket(
             principal,
             ticket_id,
             body=clean_body,

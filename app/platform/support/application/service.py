@@ -3,16 +3,21 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from app.platform.support.infrastructure.repository import SqlAlchemyPlatformSupportRepository
+from app.platform.support.domain.ports import PlatformSupportRepositoryPort
 from app.shared_kernel.domain.constants import Role
 from app.shared_kernel.domain.exceptions import NotFoundError
+from app.shared_kernel.domain.ports import NotificationHubPort
 from app.shared_kernel.domain.value_objects import AuthPrincipal
-from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
 
 
 class PlatformSupportApplicationService:
-    def __init__(self, repo: SqlAlchemyPlatformSupportRepository | None = None) -> None:
-        self._repo = repo or SqlAlchemyPlatformSupportRepository()
+    def __init__(
+        self,
+        repo: PlatformSupportRepositoryPort,
+        notification_hub: NotificationHubPort,
+    ) -> None:
+        self._repo = repo
+        self._notification_hub = notification_hub
 
     def list_contacts(self, principal: AuthPrincipal) -> list[dict[str, Any]]:
         return self._repo.list_platform_contacts(current_user_id=principal.user_id)
@@ -66,7 +71,7 @@ class PlatformSupportApplicationService:
             notif_message = body if len(body) <= 120 else f"{body[:117]}..."
             target_user_ids = None
 
-        notification_hub.publish_platform(
+        self._notification_hub.publish_platform(
             "message.platform_received",
             notif_title,
             notif_message,
@@ -182,7 +187,7 @@ class PlatformSupportApplicationService:
             f"Ticket {ticket['ticket_number']} updated to '{ticket['status']}' "
             f"(priority: {ticket['priority']})"
         )
-        notification_hub.publish_tenant(
+        self._notification_hub.publish_tenant(
             ticket["company_slug"],
             "support.ticket_updated",
             f"Support Ticket {ticket['ticket_number']} Updated",
@@ -191,7 +196,7 @@ class PlatformSupportApplicationService:
             metadata=meta,
             exclude_roles={Role.MAINTENANCE_TECH.value},
         )
-        notification_hub.publish_platform(
+        self._notification_hub.publish_platform(
             "support.ticket_updated",
             f"Kanban Ticket {ticket['ticket_number']} Updated",
             f"[{ticket['company_name']}] {summary_msg}",
@@ -213,7 +218,7 @@ class PlatformSupportApplicationService:
             body=body,
         )
         preview = body if len(body) <= 120 else f"{body[:117]}..."
-        notification_hub.publish_tenant(
+        self._notification_hub.publish_tenant(
             ticket["company_slug"],
             "support.ticket_reply",
             f"Platform Reply on {ticket['ticket_number']}",

@@ -3,9 +3,15 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from app.platform.support.infrastructure.repository import SqlAlchemyPlatformSupportRepository
+from app.platform.support.domain.ports import PlatformSupportRepositoryPort
 from app.shared_kernel.domain.exceptions import ValidationError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
+
+
+def _support_repo() -> PlatformSupportRepositoryPort:
+    from app.platform.support.wiring import get_platform_support_repository_port
+
+    return get_platform_support_repository_port()
 
 
 def list_company_tickets(
@@ -16,7 +22,7 @@ def list_company_tickets(
     page: int = 1,
     page_size: int = 50,
 ) -> tuple[list[dict[str, Any]], int]:
-    return SqlAlchemyPlatformSupportRepository().list_company_tickets(
+    return _support_repo().list_company_tickets(
         company_id,
         status=status,
         priority=priority,
@@ -26,7 +32,7 @@ def list_company_tickets(
 
 
 def get_company_ticket_detail(company_id: UUID, ticket_id: UUID) -> dict[str, Any]:
-    return SqlAlchemyPlatformSupportRepository().get_ticket_detail(
+    return _support_repo().get_ticket_detail(
         ticket_id,
         company_id=company_id,
     )
@@ -42,7 +48,7 @@ def create_company_ticket(
     priority: str,
     module_code: str,
 ) -> dict[str, Any]:
-    return SqlAlchemyPlatformSupportRepository().create_company_ticket(
+    return _support_repo().create_company_ticket(
         ctx,
         principal=principal,
         subject=subject,
@@ -63,7 +69,7 @@ def append_ticket_message(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     if sender_realm != "platform" and company_id is None:
         raise ValidationError("company_id is required for non-platform ticket messages")
-    return SqlAlchemyPlatformSupportRepository().append_ticket_message(
+    return _support_repo().append_ticket_message(
         ticket_id,
         principal=principal,
         body=body,
@@ -73,4 +79,4 @@ def append_ticket_message(
 
 
 def count_open_tickets(*, company_id: UUID | None = None) -> int:
-    return SqlAlchemyPlatformSupportRepository().count_open_tickets(company_id=company_id)
+    return _support_repo().count_open_tickets(company_id=company_id)

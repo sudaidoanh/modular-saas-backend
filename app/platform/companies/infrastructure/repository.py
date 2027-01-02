@@ -25,6 +25,7 @@ from app.platform.plans.public import (
 )
 from app.shared_kernel.domain.constants import DB_OWNER_ROLE, ModuleKey, PlanCode
 from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError, ValidationError
+from app.shared_kernel.domain.ports import TransactionHandle
 from app.shared_kernel.domain.rules import (
     DEFAULT_RETENTION_DAYS,
     add_calendar_months,
@@ -48,6 +49,7 @@ from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.session import (
     control_read_session,
     control_session,
+    narrow_connection,
     owner_transaction,
 )
 
@@ -158,8 +160,9 @@ def _invalidate_company_caches(
 
 class SqlAlchemyCompanyRepository:
     def get_active_company_by_slug(
-        self, slug: str, *, conn: Connection | None = None
+        self, slug: str, *, conn: TransactionHandle | None = None
     ) -> CompanyContext:
+        sa_conn = narrow_connection(conn)
         cache_key = slug.strip().lower()
 
         def _query(active_conn: Connection) -> CompanyContext:
@@ -194,8 +197,8 @@ class SqlAlchemyCompanyRepository:
                 owner_email=str(company.owner_email),
             )
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         cached = _deserialize_company_context(cache_service.get_json("company_ctx", cache_key))
         if cached is not None:
             return cached
@@ -213,16 +216,18 @@ class SqlAlchemyCompanyRepository:
         self,
         company_id: UUID,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[str, Any] | None:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> dict[str, Any] | None:
             company = orm_session(active_conn).scalar(
                 select(CompanyModel).where(CompanyModel.id == company_id)
             )
             return _serialize_company_brief(company) if company is not None else None
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with control_read_session() as session_conn:
             return _query(session_conn)
 
@@ -231,8 +236,9 @@ class SqlAlchemyCompanyRepository:
         company_ids: Sequence[UUID],
         *,
         active_only: bool = False,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[UUID, dict[str, Any]]:
+        sa_conn = narrow_connection(conn)
         unique_ids = list(dict.fromkeys(company_ids))
         if not unique_ids:
             return {}
@@ -244,12 +250,14 @@ class SqlAlchemyCompanyRepository:
             rows = orm_session(active_conn).scalars(stmt).all()
             return {c.id: _serialize_company_brief(c) for c in rows}
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with control_read_session() as session_conn:
             return _query(session_conn)
 
-    def list_companies(self, *, conn: Connection | None = None) -> list[dict[str, Any]]:
+    def list_companies(self, *, conn: TransactionHandle | None = None) -> list[dict[str, Any]]:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> list[dict[str, Any]]:
             rows = (
                 orm_session(active_conn)
@@ -270,8 +278,8 @@ class SqlAlchemyCompanyRepository:
                 for c, s in rows
             ]
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with control_read_session() as session_conn:
             return _query(session_conn)
 
@@ -490,8 +498,10 @@ class SqlAlchemyCompanyRepository:
         new_discount_pct: int,
         catalog_map: dict[str, dict[str, Any]],
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> int:
+        sa_conn = narrow_connection(conn)
+
         def _recalc(active_conn: Connection) -> int:
             db = orm_session(active_conn)
             rows = db.scalars(
@@ -527,14 +537,16 @@ class SqlAlchemyCompanyRepository:
                 updated_count += 1
             return updated_count
 
-        if conn is not None:
-            return _recalc(conn)
+        if sa_conn is not None:
+            return _recalc(sa_conn)
         with control_session() as session_conn:
             return _recalc(session_conn)
 
     def get_company_subscription_details(
-        self, company_id: UUID, *, conn: Connection | None = None
+        self, company_id: UUID, *, conn: TransactionHandle | None = None
     ) -> dict[str, Any]:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> dict[str, Any]:
             sub = orm_session(active_conn).scalar(
                 select(CompanySubscriptionModel).where(
@@ -567,14 +579,16 @@ class SqlAlchemyCompanyRepository:
                 "plan_warning_email_sent": sub.warning_email_sent_at is not None,
             }
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with control_read_session() as session_conn:
             return _query(session_conn)
 
     def get_subscription_snapshot(
-        self, company_id: UUID, *, conn: Connection | None = None
+        self, company_id: UUID, *, conn: TransactionHandle | None = None
     ) -> dict[str, Any]:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> dict[str, Any]:
             details = self.get_company_subscription_details(company_id, conn=active_conn)
             active_mods = self.list_company_module_subscriptions(
@@ -585,8 +599,8 @@ class SqlAlchemyCompanyRepository:
                 "active_modules": active_mods,
             }
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with control_read_session() as session_conn:
             return _query(session_conn)
 
@@ -595,8 +609,10 @@ class SqlAlchemyCompanyRepository:
         company_id: UUID,
         *,
         status: str | None = None,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[dict[str, Any]]:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> list[dict[str, Any]]:
             stmt = select(CompanyModuleSubscriptionModel).where(
                 CompanyModuleSubscriptionModel.company_id == company_id
@@ -629,8 +645,8 @@ class SqlAlchemyCompanyRepository:
             enriched.sort(key=lambda m: (int(m["sort_order"]), str(m["module_code"])))
             return enriched
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with control_read_session() as session_conn:
             return _query(session_conn)
 
@@ -1148,8 +1164,10 @@ class SqlAlchemyCompanyRepository:
         self,
         as_of: datetime,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[dict[str, Any]]:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> list[dict[str, Any]]:
             rows = (
                 orm_session(active_conn)
@@ -1198,8 +1216,8 @@ class SqlAlchemyCompanyRepository:
                 )
             return result
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with control_session() as session_conn:
             return _query(session_conn)
 
@@ -1210,8 +1228,10 @@ class SqlAlchemyCompanyRepository:
         next_billing_at: datetime,
         current_period_start: date,
         current_period_end: date,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> None:
+        sa_conn = narrow_connection(conn)
+
         def _advance(active_conn: Connection) -> None:
             orm_session(active_conn).execute(
                 update(CompanySubscriptionModel)
@@ -1224,8 +1244,8 @@ class SqlAlchemyCompanyRepository:
                 )
             )
 
-        if conn is not None:
-            _advance(conn)
+        if sa_conn is not None:
+            _advance(sa_conn)
             return
         with control_session() as session_conn:
             _advance(session_conn)
@@ -1235,8 +1255,10 @@ class SqlAlchemyCompanyRepository:
         as_of: datetime,
         warning_cutoff: datetime,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[dict[str, Any]]:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> list[dict[str, Any]]:
             rows = (
                 orm_session(active_conn)
@@ -1285,8 +1307,8 @@ class SqlAlchemyCompanyRepository:
                 for cms, comp, _sub in rows
             ]
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with control_session() as session_conn:
             return _query(session_conn)
 
@@ -1295,8 +1317,10 @@ class SqlAlchemyCompanyRepository:
         module_sub_id: UUID,
         sent_at: datetime,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> None:
+        sa_conn = narrow_connection(conn)
+
         def _mark(active_conn: Connection) -> None:
             orm_session(active_conn).execute(
                 update(CompanyModuleSubscriptionModel)
@@ -1307,8 +1331,8 @@ class SqlAlchemyCompanyRepository:
                 .values(warning_email_sent_at=sent_at)
             )
 
-        if conn is not None:
-            _mark(conn)
+        if sa_conn is not None:
+            _mark(sa_conn)
             return
         with control_session() as session_conn:
             _mark(session_conn)
@@ -1317,8 +1341,10 @@ class SqlAlchemyCompanyRepository:
         self,
         as_of: datetime,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[dict[str, Any]]:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> list[dict[str, Any]]:
             rows = (
                 orm_session(active_conn)
@@ -1352,8 +1378,8 @@ class SqlAlchemyCompanyRepository:
                 for cms, comp in rows
             ]
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with control_session() as session_conn:
             return _query(session_conn)
 
@@ -1363,9 +1389,12 @@ class SqlAlchemyCompanyRepository:
         module_sub_id: UUID,
         as_of: datetime,
         *,
-        conn: Connection,
+        conn: TransactionHandle,
     ) -> bool:
-        db = orm_session(conn)
+        sa_conn = narrow_connection(conn)
+        if sa_conn is None:
+            raise TypeError("Expected SQLAlchemy Connection, got None")
+        db = orm_session(sa_conn)
         sub_lock = db.scalar(
             select(CompanySubscriptionModel)
             .where(CompanySubscriptionModel.company_id == company_id)
@@ -1390,8 +1419,10 @@ class SqlAlchemyCompanyRepository:
         company_id: UUID,
         module_sub_id: UUID,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[str]:
+        sa_conn = narrow_connection(conn)
+
         def _mark(active_conn: Connection) -> tuple[list[str], str | None]:
             db = orm_session(active_conn)
             raw_slug = db.scalar(select(CompanyModel.slug).where(CompanyModel.id == company_id))
@@ -1408,9 +1439,9 @@ class SqlAlchemyCompanyRepository:
                 str(raw_slug) if raw_slug is not None else None,
             )
 
-        if conn is not None:
-            enabled, slug = _mark(conn)
-            _invalidate_company_caches(slug, company_id, conn=conn)
+        if sa_conn is not None:
+            enabled, slug = _mark(sa_conn)
+            _invalidate_company_caches(slug, company_id, conn=sa_conn)
             return enabled
         with control_session() as session_conn:
             enabled, slug = _mark(session_conn)
@@ -1422,8 +1453,10 @@ class SqlAlchemyCompanyRepository:
         as_of: datetime,
         warning_cutoff: datetime,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[dict[str, Any]]:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> list[dict[str, Any]]:
             rows = (
                 orm_session(active_conn)
@@ -1459,8 +1492,8 @@ class SqlAlchemyCompanyRepository:
                 for sub, comp in rows
             ]
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with control_session() as session_conn:
             return _query(session_conn)
 
@@ -1469,8 +1502,10 @@ class SqlAlchemyCompanyRepository:
         sub_id: UUID,
         sent_at: datetime,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> None:
+        sa_conn = narrow_connection(conn)
+
         def _mark(active_conn: Connection) -> None:
             orm_session(active_conn).execute(
                 update(CompanySubscriptionModel)
@@ -1481,8 +1516,8 @@ class SqlAlchemyCompanyRepository:
                 .values(warning_email_sent_at=sent_at)
             )
 
-        if conn is not None:
-            _mark(conn)
+        if sa_conn is not None:
+            _mark(sa_conn)
             return
         with control_session() as session_conn:
             _mark(session_conn)
@@ -1491,8 +1526,10 @@ class SqlAlchemyCompanyRepository:
         self,
         as_of: datetime,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[dict[str, Any]]:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> list[dict[str, Any]]:
             rows = (
                 orm_session(active_conn)
@@ -1520,8 +1557,8 @@ class SqlAlchemyCompanyRepository:
                 for sub, comp in rows
             ]
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with control_session() as session_conn:
             return _query(session_conn)
 
@@ -1530,9 +1567,12 @@ class SqlAlchemyCompanyRepository:
         sub_id: UUID,
         as_of: datetime,
         *,
-        conn: Connection,
+        conn: TransactionHandle,
     ) -> bool:
-        locked = orm_session(conn).scalar(
+        sa_conn = narrow_connection(conn)
+        if sa_conn is None:
+            raise TypeError("Expected SQLAlchemy Connection, got None")
+        locked = orm_session(sa_conn).scalar(
             select(CompanySubscriptionModel)
             .where(
                 CompanySubscriptionModel.id == sub_id,
@@ -1549,8 +1589,10 @@ class SqlAlchemyCompanyRepository:
         company_id: UUID,
         sub_id: UUID,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> None:
+        sa_conn = narrow_connection(conn)
+
         def _mark(active_conn: Connection) -> str | None:
             db = orm_session(active_conn)
             raw_slug = db.scalar(select(CompanyModel.slug).where(CompanyModel.id == company_id))
@@ -1580,9 +1622,9 @@ class SqlAlchemyCompanyRepository:
             )
             return str(raw_slug) if raw_slug is not None else None
 
-        if conn is not None:
-            slug = _mark(conn)
-            _invalidate_company_caches(slug, company_id, invalidate_principals=True, conn=conn)
+        if sa_conn is not None:
+            slug = _mark(sa_conn)
+            _invalidate_company_caches(slug, company_id, invalidate_principals=True, conn=sa_conn)
             return
         with control_session() as session_conn:
             slug = _mark(session_conn)
@@ -1592,8 +1634,10 @@ class SqlAlchemyCompanyRepository:
         self,
         *,
         active_only: bool = True,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[str, int]:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> dict[str, int]:
             stmt = select(
                 CompanySubscriptionModel.plan_code,
@@ -1604,16 +1648,18 @@ class SqlAlchemyCompanyRepository:
             rows = orm_session(active_conn).execute(stmt).all()
             return {str(code): int(cnt) for code, cnt in rows}
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with control_read_session() as session_conn:
             return _query(session_conn)
 
     def count_active_module_subscriptions_map(
         self,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[str, int]:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> dict[str, int]:
             rows = (
                 orm_session(active_conn)
@@ -1629,7 +1675,7 @@ class SqlAlchemyCompanyRepository:
             )
             return {str(code): int(cnt) for code, cnt in rows}
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with control_read_session() as session_conn:
             return _query(session_conn)

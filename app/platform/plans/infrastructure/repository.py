@@ -5,12 +5,18 @@ from typing import Any
 from sqlalchemy import Connection, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
+from app.platform.plans.domain.rules import validate_plan_update_fields
 from app.platform.plans.infrastructure.models import ModuleCatalogModel, PlanModel
 from app.shared_kernel.domain.constants import ModuleKey, PlanCode
-from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError, ValidationError
+from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError
+from app.shared_kernel.domain.ports import TransactionHandle
 from app.shared_kernel.infrastructure.cache.cache_service import cache_service
 from app.shared_kernel.infrastructure.db.orm import orm_session
-from app.shared_kernel.infrastructure.db.session import control_read_session, control_session
+from app.shared_kernel.infrastructure.db.session import (
+    control_read_session,
+    control_session,
+    narrow_connection,
+)
 
 DEFAULT_PLANS: tuple[dict[str, Any], ...] = (
     {
@@ -152,7 +158,9 @@ def _serialize_module_catalog_item(item: ModuleCatalogModel) -> dict[str, Any]:
 
 
 class SqlAlchemyPlanRepository:
-    def seed_default_plans(self, *, conn: Connection | None = None) -> None:
+    def seed_default_plans(self, *, conn: TransactionHandle | None = None) -> None:
+        sa_conn = narrow_connection(conn)
+
         def _seed(active_conn: Connection) -> None:
             db = orm_session(active_conn)
             for plan in DEFAULT_PLANS:
@@ -182,13 +190,15 @@ class SqlAlchemyPlanRepository:
                     )
                 )
 
-        if conn is not None:
-            _seed(conn)
+        if sa_conn is not None:
+            _seed(sa_conn)
             return
         with control_session() as session_conn:
             _seed(session_conn)
 
-    def seed_default_modules(self, *, conn: Connection | None = None) -> None:
+    def seed_default_modules(self, *, conn: TransactionHandle | None = None) -> None:
+        sa_conn = narrow_connection(conn)
+
         def _seed(active_conn: Connection) -> None:
             db = orm_session(active_conn)
             for mod in DEFAULT_MODULE_CATALOG:
@@ -215,13 +225,15 @@ class SqlAlchemyPlanRepository:
                     )
                 )
 
-        if conn is not None:
-            _seed(conn)
+        if sa_conn is not None:
+            _seed(sa_conn)
             return
         with control_session() as session_conn:
             _seed(session_conn)
 
-    def list_plans(self, *, conn: Connection | None = None) -> list[dict[str, Any]]:
+    def list_plans(self, *, conn: TransactionHandle | None = None) -> list[dict[str, Any]]:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> list[dict[str, Any]]:
             rows = (
                 orm_session(active_conn)
@@ -230,25 +242,32 @@ class SqlAlchemyPlanRepository:
             )
             return [_serialize_plan(p) for p in rows]
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with control_read_session() as session_conn:
             return _query(session_conn)
 
-    def get_plan(self, code: str, *, conn: Connection | None = None) -> dict[str, Any] | None:
+    def get_plan(
+        self, code: str, *, conn: TransactionHandle | None = None
+    ) -> dict[str, Any] | None:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> dict[str, Any] | None:
             plan = orm_session(active_conn).scalar(select(PlanModel).where(PlanModel.code == code))
             return _serialize_plan(plan) if plan is not None else None
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with control_read_session() as session_conn:
             return _query(session_conn)
 
-    def get_plans_map(self, *, conn: Connection | None = None) -> dict[str, dict[str, Any]]:
-        return {str(p["code"]): p for p in self.list_plans(conn=conn)}
+    def get_plans_map(self, *, conn: TransactionHandle | None = None) -> dict[str, dict[str, Any]]:
+        sa_conn = narrow_connection(conn)
+        return {str(p["code"]): p for p in self.list_plans(conn=sa_conn)}
 
-    def list_module_catalog(self, *, conn: Connection | None = None) -> list[dict[str, Any]]:
+    def list_module_catalog(self, *, conn: TransactionHandle | None = None) -> list[dict[str, Any]]:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> list[dict[str, Any]]:
             rows = (
                 orm_session(active_conn)
@@ -262,14 +281,15 @@ class SqlAlchemyPlanRepository:
             )
             return [_serialize_module_catalog_item(item) for item in rows]
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with control_read_session() as session_conn:
             return _query(session_conn)
 
     def get_module_catalog_item(
-        self, code: str, *, conn: Connection | None = None
+        self, code: str, *, conn: TransactionHandle | None = None
     ) -> dict[str, Any] | None:
+        sa_conn = narrow_connection(conn)
         clean = code.strip().lower()
 
         def _query(active_conn: Connection) -> dict[str, Any] | None:
@@ -278,51 +298,19 @@ class SqlAlchemyPlanRepository:
             )
             return _serialize_module_catalog_item(item) if item is not None else None
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with control_read_session() as session_conn:
             return _query(session_conn)
 
     def get_module_catalog_map(
-        self, *, conn: Connection | None = None
+        self, *, conn: TransactionHandle | None = None
     ) -> dict[str, dict[str, Any]]:
-        return {str(item["code"]): item for item in self.list_module_catalog(conn=conn)}
+        sa_conn = narrow_connection(conn)
+        return {str(item["code"]): item for item in self.list_module_catalog(conn=sa_conn)}
 
     def update_plan(self, plan_code: str, data: dict[str, Any]) -> dict[str, Any]:
-        updates: dict[str, Any] = {}
-
-        if "monthly_price_cents" in data and data["monthly_price_cents"] is not None:
-            price = data["monthly_price_cents"]
-            if isinstance(price, bool) or not isinstance(price, int) or price < 0:
-                raise ValidationError("monthly_price_cents must be an integer >= 0")
-            updates["monthly_price_cents"] = price
-
-        if "max_branches" in data and data["max_branches"] is not None:
-            max_branches = data["max_branches"]
-            if (
-                isinstance(max_branches, bool)
-                or not isinstance(max_branches, int)
-                or max_branches < 1
-            ):
-                raise ValidationError("max_branches must be an integer >= 1")
-            updates["max_branches"] = max_branches
-
-        if "module_discount_pct" in data and data["module_discount_pct"] is not None:
-            discount_pct = data["module_discount_pct"]
-            if (
-                isinstance(discount_pct, bool)
-                or not isinstance(discount_pct, int)
-                or discount_pct < 0
-                or discount_pct > 90
-            ):
-                raise ValidationError("module_discount_pct must be an integer between 0 and 90")
-            updates["module_discount_pct"] = discount_pct
-
-        if "description" in data and data["description"] is not None:
-            description = data["description"]
-            if not isinstance(description, str) or not description.strip():
-                raise ValidationError("description must be a non-empty string")
-            updates["description"] = description.strip()
+        updates = validate_plan_update_fields(data)
 
         expected_version = data.get("version_lock")
         if not updates:

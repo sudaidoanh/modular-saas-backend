@@ -1,16 +1,19 @@
-# Backend DDD, Strict Modular Monolith & SQLAlchemy 2.0 ORM Rules
+# Backend DDD, 100% Strict Clean Architecture, Strict Modular Monolith & SQLAlchemy 2.0 ORM Rules
 
-- **Layer Dependency Rule:** `presentation` -> `application` -> `domain` <- `infrastructure`. Never invert this dependency direction.
+- **Strict Dependency Rule (100% DIP — `ARCH504` & `ARCH802`):** `presentation` -> `application` -> `domain` <- `infrastructure`. Never invert this dependency direction.
+  - Every `application/` service/use case depends **exclusively** on `Protocol` interfaces in `domain/ports.py` (own module + `app/shared_kernel/domain/ports.py`), pure domain invariants in `domain/{entities,rules}.py`, and cross-module `public.py` gateways — **zero** `*.infrastructure*` or `*.wiring*` imports (`ARCH504`, enforced across 100% of `app/`).
+  - The exact 4-file `APPLICATION_CLI_WIRING_ALLOWLIST` (`outbox_worker_cli.py`, `monthly_close_cli.py`, `anniversary_billing_cli.py`, `retention_worker_cli.py`) may import ONLY `build_*` factories from their own bounded context's `wiring.py` (still zero `*.infrastructure*` imports).
+  - Each bounded context exposes a factory-only Composition Root `wiring.py` (`module_wiring`, `<= 80L`, explicit `__all__`, explicit `is not None` injection, `ARCH802`) that wires concrete `infrastructure/` adapters into `application/` services for routers, CLIs, and `public.py`.
 - **Strict Modular Monolith Isolation (`ARCH901`):** Every bounded context (`app/platform/<ctx>/`, `app/organization/<ctx>/`, `app/modules/<ctx>/`) is strictly encapsulated. A module may ONLY import:
   1. Its own bounded context,
   2. `app.shared_kernel.*`, or
   3. Another module's exact `public.py` gateway (`app.<group>.<other_ctx>.public`).
-  Never import another module's `infrastructure/`, `application/`, `domain/`, or `presentation/` internals (neither absolute nor relative `from ...other.*` imports).
-- **Public Gateway Contract (`public.py` — `module_public_gateway`, `ARCH905`):**
+  Never import another module's `infrastructure/`, `application/`, `domain/`, `presentation/`, or `wiring.py` internals (neither absolute nor relative `from ...other.*` imports).
+- **Public Gateway Contract (`public.py` — `module_public_gateway`, strict `ARCH905`):**
   - The **only** allowed cross-module entrypoint.
-  - Returns pure Python DTOs/dataclasses/dicts/primitives — NEVER FastAPI, Pydantic, `sqlalchemy.text`/`exec_driver_sql`, ORM `models.py` imports, or `ControlBase`/`TenantBase` ORM classes.
-  - Accepts an optional keyword-only `conn: Connection | None = None` on transactional methods so multi-module workflows (e.g. `commerce` -> `inventory` -> `accounting` -> `audit`) commit or roll back atomically inside the caller's single DB transaction.
-  - Exposes batch lookup methods (`get_branches_by_ids`, `get_users_by_ids`, `get_products_by_ids`, `get_branch_stock_map`) to prevent cross-module N+1 queries.
+  - Returns pure Python DTOs/dataclasses/dicts/primitives — NEVER FastAPI, Pydantic, `sqlalchemy`, `app.shared_kernel.infrastructure.db.*`, `exec_driver_sql`, ORM `models.py` imports, or `ControlBase`/`TenantBase` ORM classes.
+  - Accepts an optional keyword-only opaque `conn: TransactionHandle | None = None` (from `app.shared_kernel.domain.ports`) on transactional methods so multi-module workflows (e.g. `commerce` -> `inventory` -> `accounting` -> `audit`) commit or roll back atomically inside the caller's single DB transaction. Infrastructure repositories MUST narrow `conn` fail-closed at method entry via `narrow_connection(conn)` (raising `TypeError` on non-`Connection` handles).
+  - Resolves concrete repository/service ports lazily via its own `wiring.py` and exposes batch lookup methods (`get_branches_by_ids`, `get_users_by_ids`, `get_products_by_ids`, `get_branch_stock_map`) to prevent cross-module N+1 queries.
 - **Single-Owner SQLAlchemy 2.0 ORM Models (`infrastructure/models.py` — `infrastructure_models`, `ARCH904`):**
   - Dual-plane ORM bases defined in `app/shared_kernel/infrastructure/db/orm.py`:
     - `ControlBase` (`schema="public"`) for control-plane tables.
@@ -36,27 +39,30 @@ Every Python file under `app/` (except `__init__.py`) MUST match an allowed arch
 | Role | Allowed Path / Filename Pattern | Max Lines | Forbidden Constructs (Rule Codes) |
 | :--- | :--- | :---: | :--- |
 | **Entrypoint / Bootstrap** | `app/main.py`, `app/bootstrap/app_factory.py`, `app/bootstrap/seed.py` | — | `@router.*`, `BaseModel` subclasses, and direct `*_repository` imports (`ARCH801`); `sqlalchemy`/DB session calls forbidden in `main.py` and `app_factory.py`; `text()`/`exec_driver_sql()` forbidden in `seed.py` (`ARCH904`) |
-| **`module_public_gateway`** | `app/{modules,organization,platform}/<ctx>/public.py` | — | `fastapi`, `pydantic`/`BaseModel`, `@router.*`, `sqlalchemy.text`/`exec_driver_sql()`, ORM `models.py` or `ControlBase`/`TenantBase` imports/subclasses (`ARCH905`), cross-module internal imports (`ARCH901`), `app.bootstrap.*` (`ARCH903`) |
+| **`module_wiring`** | `app/shared_kernel/wiring.py`, `app/platform/wiring.py`, `app/{modules,organization,platform}/<ctx>/wiring.py` | `<= 80L` | Factory functions only: forbids class definitions, `fastapi`, `pydantic`/`pydantic_settings`/`BaseModel`, `@router.*`, `sqlalchemy`, DB session/engine/package/wildcard imports, and DB/raw-SQL calls (`ARCH802`); respects `ARCH901`–`ARCH903` |
+| **`module_public_gateway`** | `app/{modules,organization,platform}/<ctx>/public.py` | — | `fastapi`, `pydantic`/`BaseModel`, `@router.*`, `sqlalchemy`, `shared_kernel.infrastructure.db.*`, DB session calls/`exec_driver_sql()`, ORM `models.py` imports, or `ControlBase`/`TenantBase` ORM classes (`ARCH905`), cross-module internal imports (`ARCH901`), `app.bootstrap.*` (`ARCH903`) |
 | **`presentation_router`** | `**/presentation/router.py`, `**/presentation/*_router.py` | `<= 260L` | `BaseModel`/`create_model()`/schema subclasses (`ARCH101`), `@field_validator`/`@model_validator` (`ARCH102`), `sqlalchemy`/DB session calls (`ARCH103`), `*Repository` classes (`ARCH104`), direct repository/DB/wildcard `infrastructure` imports (`ARCH105`), cross-module internals (`ARCH901`) |
 | **`presentation_schemas`** | `**/presentation/schemas.py`, `**/presentation/*_schemas.py` | `<= 260L` | `fastapi` imports (`ARCH201`), `@router.*` decorators (`ARCH202`), `sqlalchemy`/DB session calls, `*Repository` classes, or repository/DB/wildcard `infrastructure` imports (`ARCH203`), cross-module internals (`ARCH901`) |
 | **`presentation_validators`** | `**/presentation/validators.py`, `**/presentation/*_validators.py` | `<= 180L` | `APIRouter`/`FastAPI`/`@router.*` (`ARCH301`), `BaseModel` subclasses (`ARCH302`), `sqlalchemy`/DB session calls, `*Repository` classes, or repository/DB/wildcard `infrastructure` imports (`ARCH303`), cross-module internals (`ARCH901`) |
 | **`presentation_dependencies`** | `**/presentation/dependencies.py`, `app/shared_kernel/presentation/idempotency.py` | `<= 220L` | `sqlalchemy`/DB session calls, `BaseModel` subclasses (`ARCH401`) |
 | **`presentation_exception_handlers`** | `app/shared_kernel/presentation/exception_handlers.py` | `<= 120L` | `sqlalchemy`/DB session calls, `BaseModel` subclasses (`ARCH402`) |
-| **`application`** | `**/application/{service,*_service,use_cases,*_cli}.py` | — | `fastapi` imports or `@router.*` decorators (`ARCH501`), `pydantic` imports or `BaseModel` subclasses (`ARCH502`), `sqlalchemy`/DB session calls (`ARCH503`), cross-module internals (`ARCH901`), `app.bootstrap.*` (`ARCH903`) |
+| **`application`** | `**/application/{service,*_service,use_cases,*_cli}.py` | — | `fastapi` imports or `@router.*` decorators (`ARCH501`), `pydantic` imports or `BaseModel` subclasses (`ARCH502`), `sqlalchemy`/DB session calls (`ARCH503`), ANY `*.infrastructure*` or `*.wiring*` import (`ARCH504`, 4-file `APPLICATION_CLI_WIRING_ALLOWLIST` permits own `build_*` only), cross-module internals (`ARCH901`), `app.bootstrap.*` (`ARCH903`) |
 | **`infrastructure_repository`** | `**/infrastructure/{repository,*_repository}.py` | — | `fastapi` (`ARCH601`), `pydantic`/`BaseModel` (`ARCH602`), `@router.*` (`ARCH603`), `admin_transaction()`/`owner_transaction()` outside allowlists (`ARCH604`), cross-module internals (`ARCH901`), `text()`/`exec_driver_sql()` outside `isolation/infrastructure/repository.py` (`ARCH904`) |
 | **`infrastructure_models`** | `**/infrastructure/{models,*_models}.py`, `app/shared_kernel/infrastructure/db/{models,*_models}.py` | — | `fastapi` (`ARCH601`), `pydantic`/`BaseModel` (`ARCH602`), `@router.*` (`ARCH603`), DB session calls (`ARCH604`), `text()`/`exec_driver_sql()` (`ARCH904`), cross-module internals (`ARCH901`) |
-| **`shared_infrastructure`** | `app/shared_kernel/infrastructure/config.py`, `app/shared_kernel/infrastructure/{cloud,db,mail,payment,realtime,security}/*.py` | — | `fastapi`, `BaseModel` (`BaseSettings` allowed in `config.py`), `@router.*` (`ARCH605`), `admin_transaction()`/`owner_transaction()` outside `db/*` (`ARCH604`), reverse imports into modules/org/platform/bootstrap (`ARCH902`/`ARCH903`) |
+| **`shared_infrastructure`** | `app/shared_kernel/infrastructure/config.py`, `app/shared_kernel/infrastructure/{cache,cloud,db,mail,observability,payment,realtime,security}/*.py` | — | `fastapi`, `BaseModel` (`BaseSettings` allowed in `config.py`), `@router.*` (`ARCH605`), `admin_transaction()`/`owner_transaction()` outside `db/*` (`ARCH604`), reverse imports into modules/org/platform/bootstrap (`ARCH902`/`ARCH903`) |
 | **`domain`** | `**/domain/{constants,entities,value_objects,exceptions,ports,rules,gateway_registry}.py` | — | `fastapi`/`sqlalchemy`/`pydantic`/`pydantic_settings` imports (`ARCH701`), outer-layer `app.*.{application,infrastructure,presentation}` imports (`ARCH702`), cross-module internals (`ARCH901`) |
 
-### Cross-Cutting Modular Monolith & ORM CI Rules (`ARCH901`–`ARCH905`)
+### Strict Clean Architecture & Modular Monolith CI Rules (`ARCH504`, `ARCH802`, `ARCH901`–`ARCH905`)
 
 | Rule | Scope | Mechanical Guarantee |
 | :--- | :--- | :--- |
+| **`ARCH504`** | 100% of `application` files across `app/` | Zero `*.infrastructure*` or `*.wiring*` imports (100% DIP via `domain/ports.py`); exact 4-file `APPLICATION_CLI_WIRING_ALLOWLIST` may import `build_*` from own `wiring.py` only. |
+| **`ARCH802`** | 100% of `module_wiring` (`wiring.py`) files | Max 80 lines (`ARCH002`), factory functions only (zero classes, FastAPI, Pydantic, `sqlalchemy`, DB session/engine/package/wildcard imports, or DB calls). |
 | **`ARCH901`** | All `app/{modules,organization,platform}/**` | Only own context, `app.shared_kernel.*`, or `app.<group>.<other>.public` may be imported (blocks absolute, relative `from ...other.*`, and package-level cross-module imports). |
 | **`ARCH902`** | All `app/shared_kernel/**` | Zero reverse dependencies on `app.modules.*`, `app.organization.*`, `app.platform.*`, or `app.bootstrap.*`. |
 | **`ARCH903`** | All runtime modules (`modules`, `organization`, `platform`, `shared_kernel`) | Zero imports of `app.bootstrap.*`. |
 | **`ARCH904`** | All `infrastructure_repository`, `infrastructure_models`, `idempotency_repository.py`, `principal_repository.py`, and `app/bootstrap/seed.py` | Zero `sqlalchemy.text(...)` or `exec_driver_sql(...)` calls (sole allowlist: `app/organization/isolation/infrastructure/repository.py`). |
-| **`ARCH905`** | All `module_public_gateway` (`public.py`) | Zero FastAPI, Pydantic, `text()`/`exec_driver_sql()`, ORM `models.py` imports, or `ControlBase`/`TenantBase` ORM classes. |
+| **`ARCH905`** | 100% of `module_public_gateway` (`public.py`) | Zero FastAPI, Pydantic, `sqlalchemy`, `shared_kernel.infrastructure.db.*`, DB session calls/`exec_driver_sql()`, ORM `models.py` imports, or `ControlBase`/`TenantBase` ORM classes (`TransactionHandle` only). |
 
 ### Mandatory Agent Pre-Commit Gate
 

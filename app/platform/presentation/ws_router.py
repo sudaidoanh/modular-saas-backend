@@ -5,7 +5,7 @@ import json
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
-from app.platform.application.service import PlatformApplicationService
+from app.platform.wiring import build_platform_service
 from app.shared_kernel.domain.constants import Role
 from app.shared_kernel.domain.exceptions import AuthenticationError, AuthorizationError
 from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
@@ -28,7 +28,7 @@ async def platform_notifications_ws(websocket: WebSocket) -> None:
     token = _extract_ws_token(websocket)
     try:
         principal = await asyncio.to_thread(
-            PlatformApplicationService().authenticate_ws_principal, token
+            build_platform_service().authenticate_ws_principal, token
         )
     except AuthenticationError:
         await websocket.close(code=4401, reason="Unauthorized")
