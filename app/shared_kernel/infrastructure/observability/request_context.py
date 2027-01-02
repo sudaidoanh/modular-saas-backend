@@ -1,13 +1,16 @@
 from __future__ import annotations
 
-import re
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 
-REQUEST_ID_HEADER = "X-Request-ID"
-SAFE_REQUEST_ID_RE = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
+from app.shared_kernel.domain.rules import (
+    REQUEST_ID_HEADER as REQUEST_ID_HEADER,
+)
+from app.shared_kernel.domain.rules import (
+    SAFE_REQUEST_ID_RE as SAFE_REQUEST_ID_RE,
+)
 
 _request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)
 _company_slug_var: ContextVar[str | None] = ContextVar("company_slug", default=None)
