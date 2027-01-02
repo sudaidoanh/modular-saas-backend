@@ -8,21 +8,20 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from scripts.check_architecture import scan_tree
 
-from app.organization.audit.application.service import AuditApplicationService
 from app.organization.audit.presentation import router as audit_router
 from app.organization.audit.presentation import ws_router as audit_ws_router
 from app.organization.audit.presentation.validators import require_company_wide_outbox_scope
-from app.organization.branches.application.service import BranchApplicationService
+from app.organization.audit.wiring import build_audit_service
 from app.organization.branches.presentation import router as branches_router
 from app.organization.branches.presentation import schemas as branch_schemas
 from app.organization.branches.presentation.validators import (
     require_company_wide_branch_creation,
 )
-from app.organization.customer_portal.application.service import CustomerPortalApplicationService
+from app.organization.branches.wiring import build_branch_service
 from app.organization.customer_portal.presentation import router as customer_portal_router
 from app.organization.customer_portal.presentation import schemas as customer_portal_schemas
 from app.organization.customer_portal.presentation.validators import normalize_customer_email
-from app.organization.identity.application.service import IdentityApplicationService
+from app.organization.customer_portal.wiring import build_customer_portal_service
 from app.organization.identity.presentation import router as identity_router
 from app.organization.identity.presentation import schemas as identity_schemas
 from app.organization.identity.presentation.validators import (
@@ -31,18 +30,20 @@ from app.organization.identity.presentation.validators import (
     validate_team_invite_input,
     validate_team_update_input,
 )
+from app.organization.identity.wiring import build_identity_service
 from app.organization.isolation.application.service import IsolationApplicationService
 from app.organization.isolation.presentation import router as isolation_router
-from app.organization.maintenance.application.service import MaintenanceApplicationService
+from app.organization.isolation.wiring import build_isolation_service
 from app.organization.maintenance.presentation import router as maintenance_router
 from app.organization.maintenance.presentation import schemas as maintenance_schemas
 from app.organization.maintenance.presentation.validators import (
     validate_technician_email_and_ttl,
     validate_traceable_module_code,
 )
-from app.organization.workspace.application.service import WorkspaceApplicationService
+from app.organization.maintenance.wiring import build_maintenance_service
 from app.organization.workspace.presentation import router as workspace_router
 from app.organization.workspace.presentation import schemas as workspace_schemas
+from app.organization.workspace.wiring import build_workspace_service
 from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
 from app.shared_kernel.domain.constants import Role
 from app.shared_kernel.domain.exceptions import ValidationError
@@ -144,27 +145,27 @@ def test_organization_validators_enforce_scope_and_domain_invariants() -> None:
 def test_organization_application_services_read_paths() -> None:
     ctx = SqlAlchemyCompanyRepository().get_active_company_by_slug("kuro-group")
 
-    branches = BranchApplicationService().list_branches(ctx)
+    branches = build_branch_service().list_branches(ctx)
     assert len(branches) >= 1
 
-    layout = WorkspaceApplicationService().get_layout(ctx)
+    layout = build_workspace_service().get_layout(ctx)
     assert layout["slug"] == "kuro-group"
 
-    assert IsolationApplicationService().check_readiness() is True
-    proof = IsolationApplicationService().get_isolation_proof(ctx)
+    assert build_isolation_service().check_readiness() is True
+    proof = build_isolation_service().get_isolation_proof(ctx)
     assert proof["layer_3_force_rls"]["passed"] is True
 
-    team = IdentityApplicationService().list_team(ctx)
+    team = build_identity_service().list_team(ctx)
     assert any(m["email"] == "owner@kuro.dev" for m in team)
 
-    orders = CustomerPortalApplicationService().list_orders(ctx, "nobody-exists@example.test")
+    orders = build_customer_portal_service().list_orders(ctx, "nobody-exists@example.test")
     assert orders == []
 
-    logs, total = AuditApplicationService().list_logs_paginated(ctx, page=1, page_size=5)
+    logs, total = build_audit_service().list_logs_paginated(ctx, page=1, page_size=5)
     assert isinstance(logs, list)
     assert total >= len(logs)
 
-    techs = MaintenanceApplicationService().list_technicians(ctx)
+    techs = build_maintenance_service().list_technicians(ctx)
     assert isinstance(techs, list)
 
 

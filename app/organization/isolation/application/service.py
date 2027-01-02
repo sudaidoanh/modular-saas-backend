@@ -3,25 +3,24 @@ from __future__ import annotations
 from typing import Any
 
 from app.organization.branches.public import list_branches
-from app.organization.isolation.infrastructure.repository import SqlAlchemyIsolationRepository
+from app.organization.isolation.domain.ports import IsolationRepositoryPort
 from app.organization.workspace.public import get_workspace_config
 from app.platform.billing.public import list_company_billing
 from app.platform.companies.public import (
     get_company_subscription_details,
     list_retention_notices,
 )
+from app.shared_kernel.domain.ports import AppSettingsPort, CloudServicesPort
 from app.shared_kernel.domain.value_objects import (
     AuthPrincipal,
     CompanyContext,
     permissions_for_role,
 )
-from app.shared_kernel.infrastructure.cloud.factory import CloudServices
-from app.shared_kernel.infrastructure.config import get_settings
 
 
-def _safe_secret_info(cloud: CloudServices) -> dict[str, Any]:
+def _safe_secret_info(cloud: CloudServicesPort, secret_name: str) -> dict[str, Any]:
     try:
-        return cloud.secrets.describe_secret(get_settings().aws_jwt_secret_name)
+        return cloud.secrets.describe_secret(secret_name)
     except Exception as exc:
         return {"provider": cloud.provider, "status": "unreachable", "detail": str(exc)}
 
@@ -29,15 +28,18 @@ def _safe_secret_info(cloud: CloudServices) -> dict[str, Any]:
 class IsolationApplicationService:
     def __init__(
         self,
-        isolation: SqlAlchemyIsolationRepository | None = None,
+        isolation: IsolationRepositoryPort,
+        *,
+        settings: AppSettingsPort,
     ) -> None:
-        self._isolation = isolation or SqlAlchemyIsolationRepository()
+        self._isolation = isolation
+        self._settings = settings
 
     def get_health(self, cloud_provider: str) -> dict[str, Any]:
         return {
             "status": "ok",
             "cloud_provider": cloud_provider,
-            "mailpit_ui_url": get_settings().mailpit_ui_url,
+            "mailpit_ui_url": self._settings.mailpit_ui_url,
         }
 
     def check_readiness(self) -> bool:
@@ -53,7 +55,7 @@ class IsolationApplicationService:
         self,
         ctx: CompanyContext,
         principal: AuthPrincipal,
-        cloud: CloudServices,
+        cloud: CloudServicesPort,
     ) -> dict[str, Any]:
         stats = self._isolation.get_dashboard_stats(ctx)
         billing = list_company_billing(ctx.company_id)
@@ -87,7 +89,10 @@ class IsolationApplicationService:
                     1 for i in billing["invoices"] if i["status"] in ("issued", "overdue")
                 ),
             },
-            "cloud": {"provider": cloud.provider, "secret_metadata": _safe_secret_info(cloud)},
+            "cloud": {
+                "provider": cloud.provider,
+                "secret_metadata": _safe_secret_info(cloud, self._settings.aws_jwt_secret_name),
+            },
             "ui_config": get_workspace_config(ctx),
             "actor": {
                 "email": principal.email,

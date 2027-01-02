@@ -16,6 +16,7 @@ from app.shared_kernel.domain.constants import (
     ModuleKey,
 )
 from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError
+from app.shared_kernel.domain.ports import TransactionHandle
 from app.shared_kernel.domain.rules import (
     WORKSPACE_TRANSLATION_FIELDS,
     normalize_translations,
@@ -31,6 +32,7 @@ from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.session import (
     company_read_only_session,
     company_session,
+    narrow_connection,
 )
 
 
@@ -75,8 +77,10 @@ class SqlAlchemyWorkspaceRepository:
         self,
         ctx: CompanyContext,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[str, Any]:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> dict[str, Any]:
             model = orm_session(active_conn).scalar(
                 select(WorkspaceUiConfigModel).where(
@@ -87,8 +91,8 @@ class SqlAlchemyWorkspaceRepository:
                 raise NotFoundError("Workspace UI config not found")
             return self._serialize_config(ctx, model)
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         cache_key = str(ctx.company_id)
         cached = cache_service.get_json("workspace", cache_key)
         if isinstance(cached, dict):
@@ -260,8 +264,9 @@ class SqlAlchemyWorkspaceRepository:
         *,
         brand_name: str,
         tagline: str = "",
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[str, Any]:
+        sa_conn = narrow_connection(conn)
         is_fashion = ctx.industry == "fashion"
         is_tech = ctx.industry == "electronics"
         accent = "#C2410C" if is_fashion else ("#1D4ED8" if is_tech else DEFAULT_ACCENT_COLOR)
@@ -451,10 +456,10 @@ class SqlAlchemyWorkspaceRepository:
                 "version_lock": int(row.version_lock),
             }
 
-        if conn is not None:
-            result = _ensure(conn)
+        if sa_conn is not None:
+            result = _ensure(sa_conn)
             invalidate_after_commit(
-                conn,
+                sa_conn,
                 delete=("workspace", str(ctx.company_id)),
                 delete_pattern=("public_portal", f"{ctx.company_id}:*"),
             )

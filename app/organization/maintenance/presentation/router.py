@@ -5,7 +5,6 @@ from uuid import UUID
 
 from fastapi import APIRouter, Body, Depends, Query, Response
 
-from app.organization.maintenance.application.service import MaintenanceApplicationService
 from app.organization.maintenance.presentation.schemas import (
     AccessRequestApproveRequest,
     AccessRequestCreateRequest,
@@ -17,6 +16,7 @@ from app.organization.maintenance.presentation.validators import (
     validate_technician_email_and_ttl,
     validate_traceable_module_code,
 )
+from app.organization.maintenance.wiring import build_maintenance_service
 from app.shared_kernel.domain.constants import MAX_PAGE, MAX_PAGE_SIZE, Permission
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
@@ -35,7 +35,7 @@ def list_technicians(
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.MAINTENANCE_MANAGE)),
 ) -> list[dict[str, Any]]:
     try:
-        return MaintenanceApplicationService().list_technicians(ctx)
+        return build_maintenance_service().list_technicians(ctx)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -48,7 +48,7 @@ def create_technician(
 ) -> dict[str, Any]:
     try:
         validate_technician_email_and_ttl(body.email, body.full_name, body.ttl_days)
-        return MaintenanceApplicationService().create_technician(
+        return build_maintenance_service().create_technician(
             ctx,
             principal,
             email=body.email,
@@ -69,7 +69,7 @@ def update_technician_expiry(
     principal: AuthPrincipal = Depends(require_company_permission(Permission.MAINTENANCE_MANAGE)),
 ) -> dict[str, Any]:
     try:
-        return MaintenanceApplicationService().update_technician_expiry(
+        return build_maintenance_service().update_technician_expiry(
             ctx,
             principal,
             user_id,
@@ -86,7 +86,7 @@ def revoke_technician(
     principal: AuthPrincipal = Depends(require_company_permission(Permission.MAINTENANCE_MANAGE)),
 ) -> dict[str, Any]:
     try:
-        return MaintenanceApplicationService().revoke_technician(ctx, principal, user_id)
+        return build_maintenance_service().revoke_technician(ctx, principal, user_id)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -101,7 +101,7 @@ def list_access_requests(
     principal: AuthPrincipal = Depends(require_company_permission(Permission.MAINTENANCE_TRACE)),
 ) -> list[dict[str, Any]]:
     try:
-        items, total = MaintenanceApplicationService().list_requests(
+        items, total = build_maintenance_service().list_requests(
             ctx,
             principal,
             status=status,
@@ -122,7 +122,7 @@ def create_access_request(
 ) -> dict[str, Any]:
     try:
         module_code = validate_traceable_module_code(body.module_code)
-        return MaintenanceApplicationService().create_access_request(
+        return build_maintenance_service().create_access_request(
             ctx,
             principal,
             module_code=module_code,
@@ -141,7 +141,7 @@ def approve_access_request(
     principal: AuthPrincipal = Depends(require_company_permission(Permission.MAINTENANCE_MANAGE)),
 ) -> dict[str, Any]:
     try:
-        return MaintenanceApplicationService().approve_access_request(
+        return build_maintenance_service().approve_access_request(
             ctx,
             principal,
             request_id,
@@ -160,7 +160,7 @@ def reject_access_request(
     principal: AuthPrincipal = Depends(require_company_permission(Permission.MAINTENANCE_MANAGE)),
 ) -> dict[str, Any]:
     try:
-        return MaintenanceApplicationService().reject_access_request(
+        return build_maintenance_service().reject_access_request(
             ctx,
             principal,
             request_id,
@@ -178,7 +178,7 @@ def revoke_access_request(
     principal: AuthPrincipal = Depends(require_company_permission(Permission.MAINTENANCE_MANAGE)),
 ) -> dict[str, Any]:
     try:
-        return MaintenanceApplicationService().revoke_access_request(
+        return build_maintenance_service().revoke_access_request(
             ctx,
             principal,
             request_id,
@@ -197,7 +197,7 @@ def trace_module_data(
 ) -> dict[str, Any]:
     try:
         clean_module = validate_traceable_module_code(module_code)
-        return MaintenanceApplicationService().trace_module_data(
+        return build_maintenance_service().trace_module_data(
             ctx,
             principal,
             clean_module,
@@ -217,7 +217,7 @@ def trace_module_logs(
 ) -> dict[str, Any]:
     try:
         clean_module = validate_traceable_module_code(module_code)
-        return MaintenanceApplicationService().trace_module_logs(
+        return build_maintenance_service().trace_module_logs(
             ctx,
             principal,
             clean_module,

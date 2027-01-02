@@ -1070,14 +1070,14 @@ def test_arch905_strict_public_gateway_contract(tmp_path: Path) -> None:
         tmp_path,
         clean_rel,
         (
-            "from typing import Any\n"
-            "from sqlalchemy import Connection\n"
-            "from app.organization.branches.infrastructure.repository import (\n"
-            "    SqlAlchemyBranchRepository,\n"
-            ")\n"
+            "from __future__ import annotations\n"
+            "from app.organization.branches.wiring import get_branch_repository_port\n"
+            "from app.shared_kernel.domain.ports import TransactionHandle\n"
             "from app.shared_kernel.domain.value_objects import CompanyContext\n"
-            "def count_branches(ctx: CompanyContext, *, conn: Connection | None = None) -> int:\n"
-            "    return SqlAlchemyBranchRepository().count_branches(ctx, conn=conn)\n"
+            "def count_branches(\n"
+            "    ctx: CompanyContext, *, conn: TransactionHandle | None = None\n"
+            ") -> int:\n"
+            "    return get_branch_repository_port().count_branches(ctx, conn=conn)\n"
         ),
     )
     assert scan_file(clean_path, clean_rel) == []

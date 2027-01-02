@@ -10,12 +10,14 @@ from app.modules.lookup.public import list_customer_lookup_orders_paginated
 from app.organization.branches.public import get_branches_by_ids
 from app.organization.customer_portal.infrastructure.models import CustomerOtpCodeModel
 from app.shared_kernel.domain.constants import ModuleKey
+from app.shared_kernel.domain.ports import TransactionHandle
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.session import (
     company_read_only_session,
     control_read_session,
     control_session,
+    narrow_connection,
 )
 
 
@@ -122,8 +124,10 @@ class SqlAlchemyCustomerPortalRepository:
         self,
         ctx: CompanyContext,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> int:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> int:
             return int(
                 orm_session(active_conn).scalar(
@@ -138,8 +142,8 @@ class SqlAlchemyCustomerPortalRepository:
                 or 0
             )
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with control_read_session() as session_conn:
             return _query(session_conn)
 

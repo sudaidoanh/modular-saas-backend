@@ -5,11 +5,11 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from app.organization.isolation.application.service import IsolationApplicationService
+from app.organization.isolation.wiring import build_isolation_service
 from app.shared_kernel.domain.constants import Permission
 from app.shared_kernel.domain.exceptions import DomainError
+from app.shared_kernel.domain.ports import CloudServicesPort
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
-from app.shared_kernel.infrastructure.cloud.factory import CloudServices
 from app.shared_kernel.presentation.dependencies import (
     get_cloud_services,
     get_company_context,
@@ -23,8 +23,8 @@ router = APIRouter(tags=["isolation_and_health"])
 
 
 @router.get("/api/health")
-def health(cloud: CloudServices = Depends(get_cloud_services)) -> dict[str, Any]:
-    return IsolationApplicationService().get_health(cloud.provider)
+def health(cloud: CloudServicesPort = Depends(get_cloud_services)) -> dict[str, Any]:
+    return build_isolation_service().get_health(cloud.provider)
 
 
 @router.get("/api/health/live")
@@ -34,7 +34,7 @@ def liveness() -> dict[str, str]:
 
 @router.get("/api/health/ready")
 def readiness() -> dict[str, Any]:
-    svc = IsolationApplicationService()
+    svc = build_isolation_service()
     try:
         if svc.check_readiness():
             pools = svc.get_pool_metrics()
@@ -57,10 +57,10 @@ def readiness() -> dict[str, Any]:
 def admin_dashboard(
     ctx: CompanyContext = Depends(get_company_context),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.DASHBOARD_VIEW)),
-    cloud: CloudServices = Depends(get_cloud_services),
+    cloud: CloudServicesPort = Depends(get_cloud_services),
 ) -> dict[str, Any]:
     try:
-        return IsolationApplicationService().get_admin_dashboard(ctx, principal, cloud)
+        return build_isolation_service().get_admin_dashboard(ctx, principal, cloud)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -71,6 +71,6 @@ def isolation_proof(
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.ISOLATION_INSPECT)),
 ) -> dict[str, Any]:
     try:
-        return IsolationApplicationService().get_isolation_proof(ctx)
+        return build_isolation_service().get_isolation_proof(ctx)
     except DomainError as exc:
         raise_http_from_domain(exc)

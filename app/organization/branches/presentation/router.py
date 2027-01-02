@@ -5,7 +5,6 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Query, Response
 
-from app.organization.branches.application.service import BranchApplicationService
 from app.organization.branches.presentation.schemas import (
     BranchCreateRequest,
     BranchUpdateRequest,
@@ -13,6 +12,7 @@ from app.organization.branches.presentation.schemas import (
 from app.organization.branches.presentation.validators import (
     require_company_wide_branch_creation,
 )
+from app.organization.branches.wiring import build_branch_service
 from app.shared_kernel.domain.constants import MAX_PAGE, MAX_PAGE_SIZE, Permission
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
@@ -37,7 +37,7 @@ def list_branches(
     ctx: CompanyContext = Depends(get_company_context),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.DASHBOARD_VIEW)),
 ) -> list[dict[str, Any]]:
-    items, total_count = BranchApplicationService().list_branches_paginated(
+    items, total_count = build_branch_service().list_branches_paginated(
         ctx,
         q=q,
         status=status,
@@ -56,7 +56,7 @@ def get_branch(
 ) -> dict[str, Any]:
     enforce_branch_scope(principal, ctx.slug, str(branch_id))
     try:
-        return BranchApplicationService().get_branch(ctx, branch_id)
+        return build_branch_service().get_branch(ctx, branch_id)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -78,7 +78,7 @@ def create_branch(
             "/api/admin/branches",
             payload,
             response,
-            lambda: BranchApplicationService().create_branch(ctx, payload),
+            lambda: build_branch_service().create_branch(ctx, payload),
             ctx=ctx,
             success_status=201,
         )
@@ -95,7 +95,7 @@ def update_branch(
 ) -> dict[str, Any]:
     enforce_branch_scope(principal, ctx.slug, str(branch_id))
     try:
-        return BranchApplicationService().update_branch(
+        return build_branch_service().update_branch(
             ctx, branch_id, body.model_dump(exclude_unset=True)
         )
     except DomainError as exc:
@@ -110,6 +110,6 @@ def archive_branch(
 ) -> dict[str, Any]:
     enforce_branch_scope(principal, ctx.slug, str(branch_id))
     try:
-        return BranchApplicationService().archive_branch(ctx, branch_id)
+        return build_branch_service().archive_branch(ctx, branch_id)
     except DomainError as exc:
         raise_http_from_domain(exc)

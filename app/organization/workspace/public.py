@@ -3,11 +3,21 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Connection
-
-from app.organization.workspace.infrastructure.repository import SqlAlchemyWorkspaceRepository
+from app.organization.workspace.domain.ports import WorkspaceRepositoryPort
+from app.shared_kernel.domain.ports import CacheServicePort, TransactionHandle
 from app.shared_kernel.domain.value_objects import CompanyContext
-from app.shared_kernel.infrastructure.cache.cache_service import cache_service
+
+
+def _workspace_repo() -> WorkspaceRepositoryPort:
+    from app.organization.workspace.wiring import get_workspace_repository_port
+
+    return get_workspace_repository_port()
+
+
+def _workspace_cache() -> CacheServicePort:
+    from app.organization.workspace.wiring import get_workspace_cache_port
+
+    return get_workspace_cache_port()
 
 
 def ensure_default_workspace_config(
@@ -15,9 +25,9 @@ def ensure_default_workspace_config(
     *,
     brand_name: str,
     tagline: str = "",
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> dict[str, Any]:
-    return SqlAlchemyWorkspaceRepository().ensure_default_workspace_config(
+    return _workspace_repo().ensure_default_workspace_config(
         ctx,
         brand_name=brand_name,
         tagline=tagline,
@@ -28,10 +38,10 @@ def ensure_default_workspace_config(
 def get_workspace_config(
     ctx: CompanyContext,
     *,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> dict[str, Any]:
-    return SqlAlchemyWorkspaceRepository().get_config(ctx, conn=conn)
+    return _workspace_repo().get_config(ctx, conn=conn)
 
 
 def invalidate_public_portal_cache(company_id: UUID) -> int:
-    return cache_service.delete_pattern("public_portal", f"{company_id}:*")
+    return _workspace_cache().delete_pattern("public_portal", f"{company_id}:*")

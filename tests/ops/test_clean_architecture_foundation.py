@@ -410,6 +410,74 @@ def test_arch504_application_forbids_infrastructure_and_wiring_when_opted_in(
         )
 
 
+def test_arch504_cli_allows_own_wiring_only_and_forbids_infra(tmp_path: Path) -> None:
+    from scripts.check_architecture import APPLICATION_CLI_WIRING_ALLOWLIST
+
+    assert (
+        frozenset(
+            {
+                "app/organization/audit/application/outbox_worker_cli.py",
+                "app/platform/billing/application/monthly_close_cli.py",
+                "app/platform/billing/application/anniversary_billing_cli.py",
+                "app/platform/billing/application/retention_worker_cli.py",
+            }
+        )
+        == APPLICATION_CLI_WIRING_ALLOWLIST
+    )
+
+    cli_rel = "app/organization/audit/application/outbox_worker_cli.py"
+    strict_prefixes = ("app/organization/",)
+
+    own_wiring = _write(
+        tmp_path,
+        cli_rel,
+        (
+            "from __future__ import annotations\n"
+            "from app.organization.audit.wiring import build_outbox_relay_service\n"
+            "_ = build_outbox_relay_service\n"
+        ),
+    )
+    assert scan_file(own_wiring, cli_rel, strict_clean_app_prefixes=strict_prefixes) == []
+
+    # Relative own wiring `build_*` import is also allowed in an allowlisted CLI
+    rel_wiring = _write(
+        tmp_path,
+        cli_rel,
+        "from ..wiring import build_outbox_relay_service\n",
+    )
+    assert scan_file(rel_wiring, cli_rel, strict_clean_app_prefixes=strict_prefixes) == []
+
+    # Non-build_* imports, wildcard/module imports, cross-module wiring, and infra remain forbidden
+    for snippet in [
+        "from app.organization.audit.wiring import SqlAlchemyAuditRepository\n",
+        "from app.organization.audit.wiring import sk\n",
+        "from app.organization.audit.wiring import *\n",
+        "import app.organization.audit.wiring\n",
+        "from app.organization.audit import wiring\n",
+        "from .. import wiring\n",
+        "from ..wiring import get_outbox_repository_port\n",
+        "from app.shared_kernel.wiring import get_mail_port\n",
+        "from app.organization.branches.wiring import build_branch_service\n",
+        "from app.organization.audit.infrastructure.repository import SqlAlchemyOutboxRepository\n",
+        "from app.shared_kernel.infrastructure.mail.smtp_mail import SmtpMailAdapter\n",
+    ]:
+        bad = _write(tmp_path, cli_rel, snippet)
+        assert "ARCH504" in _rules(
+            scan_file(bad, cli_rel, strict_clean_app_prefixes=strict_prefixes)
+        ), f"Expected ARCH504 in CLI for:\n{snippet}"
+
+    # Un-allowlisted rogue *_cli.py filename CANNOT import even its own wiring.py
+    rogue_rel = "app/organization/audit/application/rogue_cli.py"
+    rogue = _write(
+        tmp_path,
+        rogue_rel,
+        "from app.organization.audit.wiring import build_audit_service\n",
+    )
+    assert "ARCH504" in _rules(
+        scan_file(rogue, rogue_rel, strict_clean_app_prefixes=strict_prefixes)
+    )
+
+
 def test_arch905_strict_public_gateway_forbids_sqlalchemy_when_opted_in(
     tmp_path: Path,
 ) -> None:

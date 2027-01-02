@@ -3,13 +3,13 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from app.organization.branches.infrastructure.repository import SqlAlchemyBranchRepository
+from app.organization.branches.domain.ports import BranchRepositoryPort
 from app.shared_kernel.domain.value_objects import CompanyContext
 
 
 class BranchApplicationService:
-    def __init__(self, branches: SqlAlchemyBranchRepository | None = None) -> None:
-        self._branches = branches or SqlAlchemyBranchRepository()
+    def __init__(self, branches: BranchRepositoryPort) -> None:
+        self._branches = branches
 
     def list_branches(self, ctx: CompanyContext) -> list[dict[str, Any]]:
         return self._branches.list_branches(ctx)

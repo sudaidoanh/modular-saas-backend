@@ -4,7 +4,6 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Response
 
-from app.organization.customer_portal.application.service import CustomerPortalApplicationService
 from app.organization.customer_portal.presentation.schemas import (
     CustomerOtpRequest,
     CustomerOtpVerifyRequest,
@@ -13,10 +12,11 @@ from app.organization.customer_portal.presentation.validators import (
     normalize_customer_email,
     require_customer_email,
 )
+from app.organization.customer_portal.wiring import build_customer_portal_service
 from app.shared_kernel.domain.constants import MAX_PAGE, MAX_PAGE_SIZE
 from app.shared_kernel.domain.exceptions import DomainError
+from app.shared_kernel.domain.ports import MailPort
 from app.shared_kernel.domain.value_objects import CompanyContext
-from app.shared_kernel.infrastructure.mail.smtp_mail import SmtpMailAdapter
 from app.shared_kernel.presentation.dependencies import (
     get_company_context,
     get_mail_adapter,
@@ -30,11 +30,11 @@ router = APIRouter(prefix="/api/public/customer", tags=["customer-portal"])
 def request_customer_otp(
     body: CustomerOtpRequest,
     ctx: CompanyContext = Depends(get_company_context),
-    mail: SmtpMailAdapter = Depends(get_mail_adapter),
+    mail: MailPort = Depends(get_mail_adapter),
 ) -> dict[str, Any]:
     try:
         email = normalize_customer_email(body.email)
-        return CustomerPortalApplicationService().request_code(ctx, email, mail=mail)
+        return build_customer_portal_service().request_code(ctx, email, mail=mail)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -46,7 +46,7 @@ def verify_customer_otp(
 ) -> dict[str, Any]:
     try:
         email = normalize_customer_email(body.email)
-        return CustomerPortalApplicationService().verify_code(ctx, email, body.code)
+        return build_customer_portal_service().verify_code(ctx, email, body.code)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -60,7 +60,7 @@ def list_customer_orders(
     customer_email: str = Depends(require_customer_email),
 ) -> list[dict[str, Any]]:
     try:
-        items, total_count = CustomerPortalApplicationService().list_orders_paginated(
+        items, total_count = build_customer_portal_service().list_orders_paginated(
             ctx, customer_email, page=page, page_size=page_size
         )
     except DomainError as exc:
@@ -78,7 +78,7 @@ def list_customer_lookups(
     customer_email: str = Depends(require_customer_email),
 ) -> list[dict[str, Any]]:
     try:
-        items, total_count = CustomerPortalApplicationService().list_lookups_paginated(
+        items, total_count = build_customer_portal_service().list_lookups_paginated(
             ctx, customer_email, page=page, page_size=page_size
         )
     except DomainError as exc:

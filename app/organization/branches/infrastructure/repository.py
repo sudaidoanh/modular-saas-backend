@@ -8,8 +8,10 @@ from sqlalchemy import Connection, func, insert, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 
+from app.organization.branches.domain.rules import assert_branch_quota_available
 from app.organization.branches.infrastructure.models import BranchModel
 from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError, ValidationError
+from app.shared_kernel.domain.ports import TransactionHandle
 from app.shared_kernel.domain.rules import (
     BRANCH_TRANSLATION_FIELDS,
     normalize_translations,
@@ -24,6 +26,7 @@ from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.session import (
     company_read_only_session,
     company_session,
+    narrow_connection,
 )
 
 
@@ -76,16 +79,18 @@ class SqlAlchemyBranchRepository:
         ctx: CompanyContext,
         branch_id: UUID,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[str, Any] | None:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> dict[str, Any] | None:
             model = orm_session(active_conn).scalar(
                 select(BranchModel).where(BranchModel.id == branch_id)
             )
             return self._serialize_branch(model) if model is not None else None
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
@@ -94,8 +99,9 @@ class SqlAlchemyBranchRepository:
         ctx: CompanyContext,
         branch_ids: Sequence[UUID],
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[UUID, dict[str, Any]]:
+        sa_conn = narrow_connection(conn)
         unique_ids = list(dict.fromkeys(branch_ids))
         if not unique_ids:
             return {}
@@ -108,8 +114,8 @@ class SqlAlchemyBranchRepository:
             )
             return {model.id: self._serialize_branch(model) for model in models}
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
@@ -118,8 +124,9 @@ class SqlAlchemyBranchRepository:
         ctx: CompanyContext,
         *,
         q: str,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[UUID]:
+        sa_conn = narrow_connection(conn)
         clean_q = q.strip()
         if not clean_q:
             return []
@@ -132,8 +139,8 @@ class SqlAlchemyBranchRepository:
                 .all()
             )
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
@@ -141,8 +148,10 @@ class SqlAlchemyBranchRepository:
         self,
         ctx: CompanyContext,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[dict[str, Any]]:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> list[dict[str, Any]]:
             models = (
                 orm_session(active_conn)
@@ -156,8 +165,8 @@ class SqlAlchemyBranchRepository:
             )
             return [self._serialize_branch(m) for m in models]
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
@@ -165,8 +174,10 @@ class SqlAlchemyBranchRepository:
         self,
         ctx: CompanyContext,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[dict[str, Any]]:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> list[dict[str, Any]]:
             models = (
                 orm_session(active_conn)
@@ -182,8 +193,8 @@ class SqlAlchemyBranchRepository:
             )
             return [self._serialize_branch(m) for m in models]
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
@@ -191,15 +202,40 @@ class SqlAlchemyBranchRepository:
         self,
         ctx: CompanyContext,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> int:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> int:
             return int(
                 orm_session(active_conn).scalar(select(func.count()).select_from(BranchModel)) or 0
             )
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
+        with company_read_only_session(ctx) as session_conn:
+            return _query(session_conn)
+
+    def count_active_branches(
+        self,
+        ctx: CompanyContext,
+        *,
+        conn: TransactionHandle | None = None,
+    ) -> int:
+        sa_conn = narrow_connection(conn)
+
+        def _query(active_conn: Connection) -> int:
+            return int(
+                orm_session(active_conn).scalar(
+                    select(func.count())
+                    .select_from(BranchModel)
+                    .where(BranchModel.is_active.is_(True))
+                )
+                or 0
+            )
+
+        if sa_conn is not None:
+            return _query(sa_conn)
         with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
@@ -260,6 +296,13 @@ class SqlAlchemyBranchRepository:
         )
         try:
             with company_session(ctx) as conn:
+                conn.execute(
+                    select(
+                        func.pg_advisory_xact_lock(
+                            func.hashtextextended(f"branch_quota:{ctx.company_id}", 0)
+                        )
+                    )
+                )
                 db = orm_session(conn)
                 current_count = int(
                     db.scalar(
@@ -269,11 +312,9 @@ class SqlAlchemyBranchRepository:
                     )
                     or 0
                 )
-                if current_count >= ctx.max_branches:
-                    raise ValidationError(
-                        f"Branch limit reached ({ctx.max_branches}) for plan '{ctx.plan_code}'. "
-                        "Upgrade your subscription plan to add more branches."
-                    )
+                assert_branch_quota_available(
+                    current_count, ctx.max_branches, plan_code=ctx.plan_code
+                )
                 db.execute(
                     insert(BranchModel).values(
                         id=bid,
@@ -310,6 +351,13 @@ class SqlAlchemyBranchRepository:
             if data.get("is_active") is False:
                 self._assert_can_deactivate(conn, existing, branch_id)
             elif data.get("is_active") is True and not bool(existing.is_active):
+                conn.execute(
+                    select(
+                        func.pg_advisory_xact_lock(
+                            func.hashtextextended(f"branch_quota:{ctx.company_id}", 0)
+                        )
+                    )
+                )
                 active_count = int(
                     db.scalar(
                         select(func.count())
@@ -318,11 +366,9 @@ class SqlAlchemyBranchRepository:
                     )
                     or 0
                 )
-                if active_count >= ctx.max_branches:
-                    raise ValidationError(
-                        f"Branch limit reached ({ctx.max_branches}) for plan '{ctx.plan_code}'. "
-                        "Upgrade your subscription plan to add more branches."
-                    )
+                assert_branch_quota_available(
+                    active_count, ctx.max_branches, plan_code=ctx.plan_code
+                )
 
             values: dict[str, Any] = {}
             if data.get("name") is not None:
@@ -401,8 +447,10 @@ class SqlAlchemyBranchRepository:
         self,
         ctx: CompanyContext,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[str, Any] | None:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> dict[str, Any] | None:
             model = orm_session(active_conn).scalar(
                 select(BranchModel)
@@ -412,8 +460,8 @@ class SqlAlchemyBranchRepository:
             )
             return self._serialize_branch(model) if model is not None else None
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
@@ -421,8 +469,10 @@ class SqlAlchemyBranchRepository:
         self,
         ctx: CompanyContext,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[str, Any]:
+        sa_conn = narrow_connection(conn)
+
         def _ensure(active_conn: Connection) -> dict[str, Any]:
             existing = self.get_default_branch(ctx, conn=active_conn)
             if existing is not None:
@@ -451,9 +501,11 @@ class SqlAlchemyBranchRepository:
                 raise ValidationError("Company has no active branches configured")
             return ensured
 
-        if conn is not None:
-            result = _ensure(conn)
-            invalidate_after_commit(conn, delete_pattern=("public_portal", f"{ctx.company_id}:*"))
+        if sa_conn is not None:
+            result = _ensure(sa_conn)
+            invalidate_after_commit(
+                sa_conn, delete_pattern=("public_portal", f"{ctx.company_id}:*")
+            )
             return result
         with company_session(ctx) as session_conn:
             result = _ensure(session_conn)

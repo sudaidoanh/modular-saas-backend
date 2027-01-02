@@ -4,15 +4,27 @@ from collections.abc import Sequence
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Connection
-
-from app.organization.audit.infrastructure.repository import (
-    SqlAlchemyAuditRepository,
-    SqlAlchemyOutboxRepository,
-)
-from app.shared_kernel.domain.ports import MailPort
+from app.organization.audit.domain.ports import AuditRepositoryPort, OutboxRepositoryPort
+from app.shared_kernel.domain.ports import MailPort, TransactionHandle
 from app.shared_kernel.domain.value_objects import CompanyContext
-from app.shared_kernel.infrastructure.mail.smtp_mail import SmtpMailAdapter
+
+
+def _audit_repo() -> AuditRepositoryPort:
+    from app.organization.audit.wiring import get_audit_repository_port
+
+    return get_audit_repository_port()
+
+
+def _outbox_repo() -> OutboxRepositoryPort:
+    from app.organization.audit.wiring import get_outbox_repository_port
+
+    return get_outbox_repository_port()
+
+
+def _default_mail() -> MailPort:
+    from app.organization.audit.wiring import get_outbox_mail_port
+
+    return get_outbox_mail_port()
 
 
 def record_audit_event(
@@ -25,9 +37,9 @@ def record_audit_event(
     resource_id: str = "",
     branch_id: UUID | None = None,
     metadata: dict[str, Any] | None = None,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> dict[str, Any]:
-    return SqlAlchemyAuditRepository().record_event(
+    return _audit_repo().record_event(
         ctx=ctx,
         actor_email=actor_email,
         actor_role=actor_role,
@@ -48,9 +60,9 @@ def enqueue_outbox_event(
     event_type: str,
     payload: dict[str, Any],
     max_attempts: int = 3,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> dict[str, Any]:
-    return SqlAlchemyOutboxRepository().enqueue_event(
+    return _outbox_repo().enqueue_event(
         ctx=ctx,
         aggregate_type=aggregate_type,
         aggregate_id=aggregate_id,
@@ -69,9 +81,9 @@ def list_recent_audit_logs(
     action: str | None = None,
     action_prefixes: Sequence[str] | None = None,
     request_id: str | None = None,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> list[dict[str, Any]]:
-    return SqlAlchemyAuditRepository().list_recent_logs(
+    return _audit_repo().list_recent_logs(
         ctx,
         limit=limit,
         branch_id=branch_id,
@@ -89,9 +101,9 @@ def list_recent_outbox_events(
     status: str | None = None,
     aggregate_types: Sequence[str] | None = None,
     request_id: str | None = None,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> list[dict[str, Any]]:
-    return SqlAlchemyOutboxRepository().list_recent_events(
+    return _outbox_repo().list_recent_events(
         ctx,
         limit=limit,
         status=status,
@@ -109,8 +121,8 @@ def relay_outbox_events(
     target_event_id: str | None = None,
     mail: MailPort | None = None,
 ) -> dict[str, int]:
-    adapter: MailPort = mail or SmtpMailAdapter()
-    return SqlAlchemyOutboxRepository().relay_pending_events(
+    adapter: MailPort = mail if mail is not None else _default_mail()
+    return _outbox_repo().relay_pending_events(
         ctx,
         adapter,
         max_batch=max_batch,
@@ -155,6 +167,6 @@ def process_single_outbox_event(
 def count_audit_logs(
     ctx: CompanyContext,
     *,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> int:
-    return SqlAlchemyAuditRepository().count_logs(ctx, conn=conn)
+    return _audit_repo().count_logs(ctx, conn=conn)

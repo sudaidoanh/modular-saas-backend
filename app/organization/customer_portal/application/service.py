@@ -1,44 +1,46 @@
 from __future__ import annotations
 
-import hashlib
 import logging
 import secrets
 from typing import Any
-from uuid import UUID
 
-from app.organization.customer_portal.infrastructure.repository import (
-    SqlAlchemyCustomerPortalRepository,
+from app.organization.customer_portal.domain.ports import CustomerPortalRepositoryPort
+from app.organization.customer_portal.domain.rules import (
+    hash_customer_otp,
+    normalize_customer_portal_email,
+    validate_otp_max_failed_attempts,
 )
 from app.shared_kernel.domain.exceptions import (
     AuthenticationError,
     RateLimitError,
-    ValidationError,
 )
-from app.shared_kernel.domain.ports import MailPort
+from app.shared_kernel.domain.ports import (
+    AppSettingsPort,
+    MailPort,
+    RateLimiterPort,
+    TokenServicePort,
+)
+from app.shared_kernel.domain.rules import sanitize_log_value
 from app.shared_kernel.domain.value_objects import CompanyContext
-from app.shared_kernel.infrastructure.config import get_settings
-from app.shared_kernel.infrastructure.mail.smtp_mail import SmtpMailAdapter
-from app.shared_kernel.infrastructure.security.jwt_service import create_customer_portal_token
-from app.shared_kernel.infrastructure.security.rate_limiter import security_rate_limiter
-from app.shared_kernel.infrastructure.security.sanitizers import sanitize_log_value
 
 logger = logging.getLogger(__name__)
 
 
-def _normalize_email(email: str) -> str:
-    norm = email.strip().lower()
-    if "@" not in norm or len(norm) < 4:
-        raise ValidationError("A valid email address is required")
-    return norm
-
-
-def _hash_otp(company_id: UUID, norm_email: str, code: str) -> str:
-    return hashlib.sha256(f"{company_id}:{norm_email}:{code}".encode()).hexdigest()
-
-
 class CustomerPortalApplicationService:
-    def __init__(self, repo: SqlAlchemyCustomerPortalRepository | None = None) -> None:
-        self._repo = repo or SqlAlchemyCustomerPortalRepository()
+    def __init__(
+        self,
+        repo: CustomerPortalRepositoryPort,
+        *,
+        mail: MailPort,
+        rate_limiter: RateLimiterPort,
+        tokens: TokenServicePort,
+        settings: AppSettingsPort,
+    ) -> None:
+        self._repo = repo
+        self._mail = mail
+        self._rate_limiter = rate_limiter
+        self._tokens = tokens
+        self._settings = settings
 
     def request_code(
         self,
@@ -46,13 +48,12 @@ class CustomerPortalApplicationService:
         email: str,
         mail: MailPort | None = None,
     ) -> dict[str, Any]:
-        norm_email = _normalize_email(email)
-        settings = get_settings()
-        if settings.rate_limit_enabled:
-            allowed, retry_after = security_rate_limiter.check_and_record(
+        norm_email = normalize_customer_portal_email(email)
+        if self._settings.rate_limit_enabled:
+            allowed, retry_after = self._rate_limiter.check_and_record(
                 "customer_otp_request",
                 f"{ctx.slug}:{norm_email}",
-                limit=settings.otp_rate_limit_max,
+                limit=self._settings.otp_rate_limit_max,
                 window_seconds=60,
             )
             if not allowed:
@@ -68,12 +69,12 @@ class CustomerPortalApplicationService:
                 )
 
         code = f"{secrets.randbelow(1_000_000):06d}"
-        code_hash = _hash_otp(ctx.company_id, norm_email, code)
+        code_hash = hash_customer_otp(ctx.company_id, norm_email, code)
 
         self._repo.store_otp_challenge(ctx, norm_email, code_hash)
 
         try:
-            mailer: MailPort = mail or SmtpMailAdapter()
+            mailer: MailPort = mail if mail is not None else self._mail
             mailer.send_email(
                 to_email=norm_email,
                 subject=f"[{ctx.name}] Customer Portal Verification Code: {code}",
@@ -95,18 +96,18 @@ class CustomerPortalApplicationService:
             "email": norm_email,
             "expires_in_seconds": 600,
         }
-        if settings.allow_sandbox_otp_hint:
+        if self._settings.allow_sandbox_otp_hint:
             response["sandbox_otp_hint"] = code
         return response
 
     def verify_code(self, ctx: CompanyContext, email: str, code: str) -> dict[str, Any]:
-        norm_email = _normalize_email(email)
-        settings = get_settings()
-        if settings.rate_limit_enabled:
-            allowed, retry_after = security_rate_limiter.check_and_record(
+        norm_email = normalize_customer_portal_email(email)
+        max_attempts = validate_otp_max_failed_attempts(self._settings.otp_max_failed_attempts)
+        if self._settings.rate_limit_enabled:
+            allowed, retry_after = self._rate_limiter.check_and_record(
                 "customer_otp_verify",
                 f"{ctx.slug}:{norm_email}",
-                limit=settings.otp_rate_limit_max,
+                limit=self._settings.otp_rate_limit_max,
                 window_seconds=60,
             )
             if not allowed:
@@ -121,13 +122,13 @@ class CustomerPortalApplicationService:
                     retry_after_seconds=retry_after,
                 )
 
-        code_hash = _hash_otp(ctx.company_id, norm_email, code.strip())
+        code_hash = hash_customer_otp(ctx.company_id, norm_email, code.strip())
 
         if not self._repo.consume_otp_challenge(
             ctx,
             norm_email,
             code_hash,
-            max_failed_attempts=settings.otp_max_failed_attempts,
+            max_failed_attempts=max_attempts,
         ):
             logger.warning(
                 "security.auth.otp_verify_failed company=%s email=%s",
@@ -137,7 +138,7 @@ class CustomerPortalApplicationService:
             raise AuthenticationError("Invalid or expired verification code")
 
         return {
-            "customer_token": create_customer_portal_token(ctx.slug, norm_email),
+            "customer_token": self._tokens.create_customer_portal_token(ctx.slug, norm_email),
             "email": norm_email,
             "company_slug": ctx.slug,
         }

@@ -5,7 +5,6 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Response
 
-from app.organization.kanban.application.service import TenantKanbanApplicationService
 from app.organization.kanban.presentation.schemas import (
     KanbanTaskCommentCreateRequest,
     KanbanTaskCreateRequest,
@@ -18,6 +17,7 @@ from app.organization.kanban.presentation.validators import (
     validate_task_create,
     validate_task_update,
 )
+from app.organization.kanban.wiring import build_kanban_service
 from app.shared_kernel.domain.constants import Permission
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
@@ -46,7 +46,7 @@ def get_tenant_kanban_board(
             assignee_user_id,
             branch_id,
         )
-        return TenantKanbanApplicationService().get_board(
+        return build_kanban_service().get_board(
             ctx,
             priority=norm_priority,
             assignee_user_id=norm_assignee,
@@ -82,7 +82,7 @@ def create_tenant_kanban_task(
             "/api/admin/kanban/tasks",
             payload,
             response,
-            lambda: TenantKanbanApplicationService().create_task(
+            lambda: build_kanban_service().create_task(
                 ctx,
                 principal,
                 title=title,
@@ -108,7 +108,7 @@ def get_tenant_kanban_task_detail(
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.DASHBOARD_VIEW)),
 ) -> dict[str, Any]:
     try:
-        return TenantKanbanApplicationService().get_task_detail(ctx, task_id)
+        return build_kanban_service().get_task_detail(ctx, task_id)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -134,7 +134,7 @@ def update_tenant_kanban_task(
             tags=body.tags,
             position=body.position,
         )
-        return TenantKanbanApplicationService().update_task(
+        return build_kanban_service().update_task(
             ctx,
             principal,
             task_id,
@@ -164,7 +164,7 @@ def delete_tenant_kanban_task(
 ) -> dict[str, Any]:
     try:
         require_kanban_write_access(principal, ctx.slug)
-        return TenantKanbanApplicationService().delete_task(ctx, principal, task_id)
+        return build_kanban_service().delete_task(ctx, principal, task_id)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -179,7 +179,7 @@ def create_tenant_kanban_task_comment(
     try:
         require_kanban_write_access(principal, ctx.slug)
         clean_body = validate_comment_body(body.body)
-        return TenantKanbanApplicationService().add_comment(
+        return build_kanban_service().add_comment(
             ctx,
             principal,
             task_id,
