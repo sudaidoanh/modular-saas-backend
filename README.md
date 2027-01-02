@@ -59,7 +59,7 @@ flowchart TB
 | **Strict Modular Monolith** | 22 bounded contexts isolated via `ARCH901`–`ARCH905` (zero cross-module internal imports, 43 single-owner SQLAlchemy 2.0 ORM models, zero raw SQL in business repos) — ready to extract any module to a microservice. | [`docs/PROJECT_OVERVIEW_VISUAL.md`](./docs/PROJECT_OVERVIEW_VISUAL.md) |
 | **3-Layer Tenant Isolation** | Per-company PostgreSQL schema (`company_<slug>`) + restricted `app_runtime` (`NOBYPASSRLS`) + **27-table `FORCE ROW LEVEL SECURITY`**, verified live at `GET /api/admin/isolation-proof`. | [`docs/SECURITY_OWASP_AUDIT.md`](./docs/SECURITY_OWASP_AUDIT.md) |
 | **Interlocking Business Flows** | Real-world domain coupling: `Commerce` orders atomically reserve branch `Inventory`, verify HMAC `Payments` with idempotency, post balanced `Accounting` journals (`Debit == Credit`), accrue **1% monthly `Billing`**, and emit `Audit` + `Outbox` + WebSocket alerts. | [`docs/PROJECT_OVERVIEW_VISUAL.md`](./docs/PROJECT_OVERVIEW_VISUAL.md) |
-| **Scale & Multi-Worker Ready** | Primary/Replica read-write split, Redis TTL cache with deferred post-commit invalidation, atomic Lua sliding-window rate limiter, multi-node WS Pub/Sub, Cluster-safe `RedisQueueAdapter`, OS file-locked local queue, and 64-bit PostgreSQL advisory startup locks. | [`docs/OPERATIONS_GUIDE.md`](./docs/OPERATIONS_GUIDE.md) |
+| **Scale & Multi-Worker Ready** | Primary/Replica read-write split, Redis TTL cache with deferred post-commit invalidation, atomic Lua sliding-window rate limiter, multi-node WS Pub/Sub, Cluster-safe `RedisQueueAdapter`, OS file-locked local queue, and 64-bit PostgreSQL advisory startup locks. | [`docs/BENCHMARKS.md`](./docs/BENCHMARKS.md) · [`docs/OPERATIONS_GUIDE.md`](./docs/OPERATIONS_GUIDE.md) |
 | **Observability & Operations** | Fail-closed gateway-owned `X-Request-ID` tracing (`GET /api/admin/audit/trace/{request_id}`), 9-branch multi-tenant **Alembic** migrations (`msb_owner`), JIT read-only maintenance accounts, and hardened non-root Kubernetes manifests (`deploy/k8s/`). | [`docs/OPERATIONS_GUIDE.md`](./docs/OPERATIONS_GUIDE.md) |
 
 ---
@@ -99,6 +99,8 @@ Full runbooks live in [`docs/OPERATIONS_GUIDE.md`](./docs/OPERATIONS_GUIDE.md).
 ## Documentation Map
 
 - [**Visual Project Guide (Mind Map & Block Diagrams)**](./docs/PROJECT_OVERVIEW_VISUAL.md) — 60-second human-friendly tour of the entire platform.
+- [**Performance Benchmarks & Capacity Sizing (`4 vCPU / 8 GB RAM`)**](./docs/BENCHMARKS.md) — Load-test curves, Primary/Replica offload proof, 500-socket WS fan-out, and multi-worker defects caught & fixed.
+- [**Architecture Decision Records (`docs/adr/`)**](./docs/adr/README.md) — Trade-off rationale for 3-layer RLS, Modular Monolith + AST Gate, Gateway `X-Request-ID`, and Post-Commit Redis Caching.
 - [**Domain Matrix & Clean Architecture AST Rules**](./docs/DOMAINS.md) — All 22 bounded contexts, K8s workloads, and `ARCH001`–`ARCH905` gate reference.
 - [**Production Operations & Deployment Guide**](./docs/OPERATIONS_GUIDE.md) — Multi-tenant Alembic CLI, multi-worker tuning, gateway tracing, and K8s deploy.
 - [**OWASP Top 10 Security Audit**](./docs/SECURITY_OWASP_AUDIT.md) — Isolation, auth realm separation, HMAC webhooks, idempotency, and optimistic locking (`version_lock`).
