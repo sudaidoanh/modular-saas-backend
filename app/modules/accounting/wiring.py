@@ -17,4 +17,6 @@ def get_accounting_repository_port() -> AccountingRepositoryPort:
 def build_accounting_service(
     accounting: AccountingRepositoryPort | None = None,
 ) -> AccountingApplicationService:
-    return AccountingApplicationService(accounting=accounting or get_accounting_repository_port())
+    return AccountingApplicationService(
+        accounting=accounting if accounting is not None else get_accounting_repository_port()
+    )

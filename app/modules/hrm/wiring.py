@@ -17,4 +17,4 @@ def get_hrm_repository_port() -> HrmRepositoryPort:
 def build_hrm_service(
     hrm: HrmRepositoryPort | None = None,
 ) -> HrmApplicationService:
-    return HrmApplicationService(hrm=hrm or get_hrm_repository_port())
+    return HrmApplicationService(hrm=hrm if hrm is not None else get_hrm_repository_port())

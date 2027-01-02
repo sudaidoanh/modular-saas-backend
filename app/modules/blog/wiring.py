@@ -17,4 +17,4 @@ def get_blog_repository_port() -> BlogRepositoryPort:
 def build_blog_service(
     blog: BlogRepositoryPort | None = None,
 ) -> BlogApplicationService:
-    return BlogApplicationService(blog=blog or get_blog_repository_port())
+    return BlogApplicationService(blog=blog if blog is not None else get_blog_repository_port())

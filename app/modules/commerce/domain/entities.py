@@ -13,8 +13,12 @@ class OrderLineInput:
     unit_price_cents: int
 
     def __post_init__(self) -> None:
+        if isinstance(self.quantity, bool) or not isinstance(self.quantity, int):
+            raise ValidationError("Order item quantity must be an integer >= 1")
         if self.quantity < 1:
             raise ValidationError("Order item quantity must be at least 1")
+        if isinstance(self.unit_price_cents, bool) or not isinstance(self.unit_price_cents, int):
+            raise ValidationError("unit_price_cents must be an integer >= 0")
         if self.unit_price_cents < 0:
             raise ValidationError("unit_price_cents must be >= 0")
 

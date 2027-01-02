@@ -17,4 +17,6 @@ def get_lookup_repository_port() -> LookupRepositoryPort:
 def build_lookup_service(
     lookup: LookupRepositoryPort | None = None,
 ) -> LookupApplicationService:
-    return LookupApplicationService(lookup=lookup or get_lookup_repository_port())
+    return LookupApplicationService(
+        lookup=lookup if lookup is not None else get_lookup_repository_port()
+    )

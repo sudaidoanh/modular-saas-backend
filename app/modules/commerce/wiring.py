@@ -25,6 +25,6 @@ def build_commerce_service(
     orders: OrderRepositoryPort | None = None,
 ) -> CommerceApplicationService:
     return CommerceApplicationService(
-        catalog=catalog or get_catalog_repository_port(),
-        orders=orders or get_order_repository_port(),
+        catalog=catalog if catalog is not None else get_catalog_repository_port(),
+        orders=orders if orders is not None else get_order_repository_port(),
     )

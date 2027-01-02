@@ -17,6 +17,13 @@ class JournalLineSpec:
     def __post_init__(self) -> None:
         if not self.account_code or not self.account_code.strip():
             raise ValidationError("Journal line account_code must be non-empty")
+        if (
+            isinstance(self.debit_cents, bool)
+            or not isinstance(self.debit_cents, int)
+            or isinstance(self.credit_cents, bool)
+            or not isinstance(self.credit_cents, int)
+        ):
+            raise ValidationError("Journal line debit_cents and credit_cents must be integers")
         if self.debit_cents < 0 or self.credit_cents < 0:
             raise ValidationError("Journal line debit_cents and credit_cents must be >= 0")
 

@@ -1558,3 +1558,40 @@ def test_public_gateway_rejects_bogus_transaction_handle_fail_closed() -> None:
     bogus: Any = SimpleNamespace(info={})
     with pytest.raises(TypeError, match="Expected SQLAlchemy Connection"):
         accounting_public.count_journal_entries(ctx, conn=bogus)
+
+
+def test_domain_entities_and_rules_reject_bool_float_str_and_trailing_newline() -> None:
+    bad_values: tuple[Any, ...] = (True, False, 1.5, "100")
+    sample_id = uuid4()
+    other_id = uuid4()
+
+    for bad in bad_values:
+        with pytest.raises(ValidationError):
+            JournalLineSpec(account_code="1120", debit_cents=bad, credit_cents=0)
+        with pytest.raises(ValidationError):
+            JournalLineSpec(account_code="4000", debit_cents=0, credit_cents=bad)
+        with pytest.raises(ValidationError):
+            OrderLineInput(product_id=sample_id, quantity=bad, unit_price_cents=100)
+        with pytest.raises(ValidationError):
+            OrderLineInput(product_id=sample_id, quantity=1, unit_price_cents=bad)
+        with pytest.raises(ValidationError):
+            compute_order_totals(
+                [OrderLineInput(product_id=sample_id, quantity=1, unit_price_cents=100)],
+                commission_rate_bps=bad,
+            )
+        with pytest.raises(ValidationError):
+            StockAdjustmentSpec(branch_id=sample_id, product_id=other_id, stock_qty=bad)
+        with pytest.raises(ValidationError):
+            StockTransferSpec(
+                product_id=sample_id,
+                from_branch_id=sample_id,
+                to_branch_id=other_id,
+                quantity=bad,
+            )
+        with pytest.raises(ValidationError):
+            validate_base_salary_cents(bad)
+        with pytest.raises(ValidationError):
+            validate_lookup_price_cents(bad)
+
+    with pytest.raises(ValidationError):
+        validate_pay_month("2026-04\n")

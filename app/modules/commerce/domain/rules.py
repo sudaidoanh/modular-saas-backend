@@ -14,6 +14,8 @@ def compute_order_totals(
 ) -> OrderTotals:
     if not lines:
         raise ValidationError("Order must contain at least one item")
+    if isinstance(commission_rate_bps, bool) or not isinstance(commission_rate_bps, int):
+        raise ValidationError("commission_rate_bps must be an integer >= 0")
     if commission_rate_bps < 0:
         raise ValidationError("commission_rate_bps must be >= 0")
     subtotal_cents = sum(ln.line_total_cents for ln in lines)

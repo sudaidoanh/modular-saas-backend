@@ -6,9 +6,9 @@ from app.shared_kernel.domain.exceptions import ValidationError
 
 
 def validate_lookup_price_cents(price_cents: int) -> int:
-    if isinstance(price_cents, bool) or int(price_cents) < 0:
+    if isinstance(price_cents, bool) or not isinstance(price_cents, int) or price_cents < 0:
         raise ValidationError("query_fee_cents must be >= 0")
-    return int(price_cents)
+    return price_cents
 
 
 def validate_lookup_record_payload(

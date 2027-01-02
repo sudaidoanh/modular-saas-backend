@@ -17,4 +17,6 @@ def get_inventory_repository_port() -> InventoryRepositoryPort:
 def build_inventory_service(
     inventory: InventoryRepositoryPort | None = None,
 ) -> InventoryApplicationService:
-    return InventoryApplicationService(inventory=inventory or get_inventory_repository_port())
+    return InventoryApplicationService(
+        inventory=inventory if inventory is not None else get_inventory_repository_port()
+    )

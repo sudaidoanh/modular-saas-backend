@@ -22,6 +22,8 @@ class StockAdjustmentSpec:
     stock_qty: int
 
     def __post_init__(self) -> None:
+        if isinstance(self.stock_qty, bool) or not isinstance(self.stock_qty, int):
+            raise ValidationError("stock_qty must be an integer >= 0")
         if self.stock_qty < 0:
             raise ValidationError("stock_qty must be >= 0")
 
@@ -49,6 +51,8 @@ class StockTransferSpec:
     notes: str = ""
 
     def __post_init__(self) -> None:
+        if isinstance(self.quantity, bool) or not isinstance(self.quantity, int):
+            raise ValidationError("Transfer quantity must be an integer > 0")
         if self.quantity <= 0:
             raise ValidationError("Transfer quantity must be greater than zero")
         if self.from_branch_id == self.to_branch_id:

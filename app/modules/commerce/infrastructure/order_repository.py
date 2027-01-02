@@ -9,6 +9,8 @@ from sqlalchemy import Connection, func, or_, select, update
 from sqlalchemy.sql.elements import ColumnElement
 
 from app.modules.accounting import public as accounting_public
+from app.modules.commerce.domain.entities import OrderLineInput
+from app.modules.commerce.domain.rules import compute_order_totals
 from app.modules.commerce.infrastructure.models import (
     OrderItemModel,
     OrderModel,
@@ -143,11 +145,18 @@ class SqlAlchemyOrderRepository:
                     conn=conn,
                 )
 
-            total_cents = 0
+            order_lines: list[OrderLineInput] = []
             resolved_items: list[OrderItemModel] = []
             for pid, qty in parsed_items:
                 prod = prod_by_id[pid]
-                total_cents += int(prod.price_cents) * qty
+                unit_price_cents = int(prod.price_cents)
+                order_lines.append(
+                    OrderLineInput(
+                        product_id=prod.id,
+                        quantity=qty,
+                        unit_price_cents=unit_price_cents,
+                    )
+                )
                 resolved_items.append(
                     OrderItemModel(
                         id=uuid4(),
@@ -157,9 +166,11 @@ class SqlAlchemyOrderRepository:
                         product_name=str(prod.name),
                         sku=str(prod.sku),
                         quantity=qty,
-                        unit_price_cents=int(prod.price_cents),
+                        unit_price_cents=unit_price_cents,
                     )
                 )
+            order_totals = compute_order_totals(order_lines)
+            total_cents = order_totals.subtotal_cents
 
             db.add(
                 OrderModel(
