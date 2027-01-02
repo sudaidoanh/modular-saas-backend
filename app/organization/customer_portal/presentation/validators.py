@@ -2,17 +2,15 @@ from __future__ import annotations
 
 from fastapi import Depends, Header, HTTPException
 
-from app.shared_kernel.domain.exceptions import AuthenticationError, ValidationError
+from app.organization.customer_portal.domain.rules import normalize_customer_portal_email
+from app.shared_kernel.domain.exceptions import AuthenticationError
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.security.jwt_service import decode_customer_portal_token
 from app.shared_kernel.presentation.dependencies import get_company_context
 
 
 def normalize_customer_email(email: str) -> str:
-    norm = email.strip().lower()
-    if "@" not in norm or len(norm) < 4:
-        raise ValidationError("A valid email address is required")
-    return norm
+    return normalize_customer_portal_email(email)
 
 
 def require_customer_email(

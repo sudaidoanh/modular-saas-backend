@@ -5,22 +5,19 @@ from typing import Any
 from uuid import UUID
 
 from app.organization.audit.public import record_audit_event
-from app.organization.identity.infrastructure.repository import (
-    SqlAlchemyIdentityRepository,
+from app.organization.identity.domain.ports import IdentityRepositoryPort
+from app.organization.identity.domain.rules import (
+    assert_login_realm_allowed,
     serialize_principal,
+    validate_login_realm,
 )
-from app.shared_kernel.domain.constants import AuthRealm
 from app.shared_kernel.domain.exceptions import (
     AuthenticationError,
-    AuthorizationError,
     RateLimitError,
-    ValidationError,
 )
+from app.shared_kernel.domain.ports import AppSettingsPort, NotificationHubPort, RateLimiterPort
+from app.shared_kernel.domain.rules import sanitize_log_value
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
-from app.shared_kernel.infrastructure.config import get_settings
-from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
-from app.shared_kernel.infrastructure.security.rate_limiter import security_rate_limiter
-from app.shared_kernel.infrastructure.security.sanitizers import sanitize_log_value
 
 logger = logging.getLogger(__name__)
 
@@ -28,9 +25,16 @@ logger = logging.getLogger(__name__)
 class IdentityApplicationService:
     def __init__(
         self,
-        identity: SqlAlchemyIdentityRepository | None = None,
+        identity: IdentityRepositoryPort,
+        *,
+        rate_limiter: RateLimiterPort,
+        settings: AppSettingsPort,
+        notifications: NotificationHubPort,
     ) -> None:
-        self._identity = identity or SqlAlchemyIdentityRepository()
+        self._identity = identity
+        self._rate_limiter = rate_limiter
+        self._settings = settings
+        self._notifications = notifications
 
     def login(
         self,
@@ -42,22 +46,16 @@ class IdentityApplicationService:
         company_slug: str | None = None,
     ) -> dict[str, Any]:
         norm_email = email.strip().lower()
-        norm_realm = auth_realm.strip().lower() if auth_realm and auth_realm.strip() else None
-        if norm_realm is not None and norm_realm not in {
-            AuthRealm.PLATFORM.value,
-            AuthRealm.TENANT.value,
-        }:
-            raise ValidationError(f"Unsupported auth realm '{auth_realm}'")
+        norm_realm = validate_login_realm(auth_realm)
         norm_company_slug = (
             company_slug.strip().lower() if company_slug and company_slug.strip() else None
         )
 
-        settings = get_settings()
-        if settings.rate_limit_enabled:
-            allowed, retry_after = security_rate_limiter.check_and_record(
+        if self._settings.rate_limit_enabled:
+            allowed, retry_after = self._rate_limiter.check_and_record(
                 "auth_login",
                 f"{client_ip}:{norm_email}",
-                limit=settings.login_rate_limit_max,
+                limit=self._settings.login_rate_limit_max,
                 window_seconds=60,
             )
             if not allowed:
@@ -82,17 +80,11 @@ class IdentityApplicationService:
             )
             raise
 
-        user_data = auth_result["user"]
-        is_platform = bool(user_data.get("is_platform_admin", False))
-        if norm_realm == AuthRealm.PLATFORM.value and not is_platform:
-            raise AuthorizationError("Tenant accounts cannot sign in to the Platform console")
-        if norm_realm == AuthRealm.TENANT.value:
-            if is_platform:
-                raise AuthorizationError("Platform accounts cannot sign in to tenant workspaces")
-            memberships = user_data.get("memberships") or {}
-            if norm_company_slug and norm_company_slug not in memberships:
-                raise AuthorizationError("Account does not belong to this tenant workspace")
-
+        assert_login_realm_allowed(
+            auth_result["user"],
+            norm_realm=norm_realm,
+            norm_company_slug=norm_company_slug,
+        )
         return auth_result
 
     def get_me(self, principal: AuthPrincipal) -> dict[str, Any]:
@@ -160,7 +152,7 @@ class IdentityApplicationService:
             subject=subject,
             body_text=body_text,
         )
-        notification_hub.publish_tenant(
+        self._notifications.publish_tenant(
             ctx.slug,
             "team.invited",
             "Team Member Invited",

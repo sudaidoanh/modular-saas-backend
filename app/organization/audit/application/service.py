@@ -1,13 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from app.modules.async_jobs import public as async_jobs_public
-from app.organization.audit.infrastructure.repository import (
-    SqlAlchemyAuditRepository,
-    SqlAlchemyOutboxRepository,
-)
-from app.platform.companies.public import get_company_by_slug
+from app.organization.audit.domain.ports import AuditRepositoryPort, OutboxRepositoryPort
+from app.platform.companies.public import get_company_by_slug, list_active_companies
 from app.platform.payments import public as payments_public
 from app.shared_kernel.domain.constants import AuthRealm
 from app.shared_kernel.domain.exceptions import (
@@ -15,31 +13,41 @@ from app.shared_kernel.domain.exceptions import (
     AuthorizationError,
     ValidationError,
 )
-from app.shared_kernel.domain.ports import MailPort
-from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
-from app.shared_kernel.infrastructure.observability.request_context import SAFE_REQUEST_ID_RE
-from app.shared_kernel.infrastructure.realtime.dynamic_outbox_queue import dynamic_outbox_queue
-from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
-from app.shared_kernel.infrastructure.security.jwt_service import decode_access_token
-from app.shared_kernel.infrastructure.security.principal_repository import (
-    SqlAlchemyPrincipalRepository,
+from app.shared_kernel.domain.ports import (
+    MailPort,
+    NotificationHubPort,
+    OutboxQueueMetricsPort,
+    PrincipalRepositoryPort,
+    RequestContextPort,
+    TokenServicePort,
 )
+from app.shared_kernel.domain.rules import SAFE_REQUEST_ID_RE
+from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 
 
 class AuditApplicationService:
     def __init__(
         self,
-        audit_repo: SqlAlchemyAuditRepository | None = None,
-        outbox_repo: SqlAlchemyOutboxRepository | None = None,
+        audit_repo: AuditRepositoryPort,
+        outbox_repo: OutboxRepositoryPort,
+        *,
+        tokens: TokenServicePort,
+        principals: PrincipalRepositoryPort,
+        outbox_queue: OutboxQueueMetricsPort,
+        notifications: NotificationHubPort,
     ) -> None:
-        self._audit = audit_repo or SqlAlchemyAuditRepository()
-        self._outbox = outbox_repo or SqlAlchemyOutboxRepository()
+        self._audit = audit_repo
+        self._outbox = outbox_repo
+        self._tokens = tokens
+        self._principals = principals
+        self._outbox_queue = outbox_queue
+        self._notifications = notifications
 
     def authenticate_tenant_ws(self, token: str | None, company_slug: str) -> AuthPrincipal:
         if not token or not token.strip():
             raise AuthenticationError("Missing authentication token")
-        decoded = decode_access_token(token.strip())
-        principal = SqlAlchemyPrincipalRepository().load_principal(decoded.user_id)
+        decoded = self._tokens.decode_access_token(token.strip())
+        principal = self._principals.load_principal(decoded.user_id)
         if principal is None:
             raise AuthenticationError("User account no longer exists")
         if decoded.realm != principal.realm:
@@ -126,7 +134,7 @@ class AuditApplicationService:
         return self._outbox.relay_pending_events(ctx, mail)
 
     def get_outbox_queue_status(self) -> dict[str, Any]:
-        return dynamic_outbox_queue.get_metrics()
+        return self._outbox_queue.get_metrics()
 
     def dispatch_pending_outbox_events(self, ctx: CompanyContext) -> dict[str, Any]:
         pending_events, _ = self._outbox.list_events_paginated(
@@ -136,10 +144,10 @@ class AuditApplicationService:
             page_size=200,
         )
         for ev in pending_events:
-            dynamic_outbox_queue.enqueue(ctx.slug, str(ev["id"]), request_id=ev.get("request_id"))
+            self._outbox_queue.enqueue(ctx.slug, str(ev["id"]), request_id=ev.get("request_id"))
         return {
             "dispatched_count": len(pending_events),
-            "queue_metrics": dynamic_outbox_queue.get_metrics(),
+            "queue_metrics": self._outbox_queue.get_metrics(),
         }
 
     def list_tenant_notifications(
@@ -152,12 +160,70 @@ class AuditApplicationService:
     ) -> dict[str, Any]:
         channel = f"tenant:{company_slug.strip().lower()}"
         return {
-            "unread_count": notification_hub.unread_count(channel, user_id=user_id, role=role),
-            "notifications": notification_hub.list_notifications(
+            "unread_count": self._notifications.unread_count(channel, user_id=user_id, role=role),
+            "notifications": self._notifications.list_notifications(
                 channel, limit=limit, user_id=user_id, role=role
             ),
         }
 
     def mark_tenant_notifications_read(self, company_slug: str) -> dict[str, int]:
         channel = f"tenant:{company_slug.strip().lower()}"
-        return {"marked_read": notification_hub.mark_all_read(channel)}
+        return {"marked_read": self._notifications.mark_all_read(channel)}
+
+
+class OutboxRelayApplicationService:
+    def __init__(
+        self,
+        outbox_repo: OutboxRepositoryPort,
+        *,
+        mail: MailPort,
+        request_ctx: RequestContextPort,
+    ) -> None:
+        self._outbox = outbox_repo
+        self._mail = mail
+        self._request_ctx = request_ctx
+
+    def run_cycle(
+        self,
+        *,
+        max_batch: int = 50,
+        retry_backoff_seconds: int = 30,
+        companies: list[dict[str, Any]] | None = None,
+        company_resolver: Callable[[str], CompanyContext | None] | None = None,
+    ) -> dict[str, Any]:
+        """Relay pending outbox events across all active company schemas."""
+        active_companies = companies if companies is not None else list_active_companies()
+        resolve_company = company_resolver if company_resolver is not None else get_company_by_slug
+
+        companies_summary: dict[str, dict[str, Any]] = {}
+        totals = {"relayed_count": 0, "failed_count": 0, "dead_lettered_count": 0}
+        errors: dict[str, str] = {}
+
+        for company in active_companies:
+            slug = str(company["slug"])
+            try:
+                ctx = resolve_company(slug)
+                if ctx is None:
+                    continue
+                with self._request_ctx.bind_request_context(company_slug=slug):
+                    res = self._outbox.relay_pending_events(
+                        ctx,
+                        self._mail,
+                        max_batch=max_batch,
+                        retry_backoff_seconds=retry_backoff_seconds,
+                    )
+                companies_summary[slug] = res
+                totals["relayed_count"] += res["relayed_count"]
+                totals["failed_count"] += res["failed_count"]
+                totals["dead_lettered_count"] += res["dead_lettered_count"]
+            except Exception as exc:
+                err_msg = str(exc)[:400]
+                companies_summary[slug] = {"error": err_msg}
+                errors[slug] = err_msg
+
+        return {
+            "companies_processed": len(companies_summary),
+            "totals": totals,
+            "companies": companies_summary,
+            "errors": errors,
+        }

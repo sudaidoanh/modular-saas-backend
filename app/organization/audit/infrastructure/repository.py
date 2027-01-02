@@ -10,12 +10,13 @@ from sqlalchemy import Connection, func, insert, or_, select, update
 from app.organization.audit.infrastructure.models import AuditLogModel, OutboxEventModel
 from app.organization.branches.public import get_branches_by_ids
 from app.shared_kernel.domain.exceptions import ValidationError
-from app.shared_kernel.domain.ports import MailPort
+from app.shared_kernel.domain.ports import MailPort, TransactionHandle
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.session import (
     company_read_only_session,
     company_session,
+    narrow_connection,
 )
 from app.shared_kernel.infrastructure.observability.request_context import (
     bind_request_context,
@@ -124,11 +125,12 @@ class SqlAlchemyAuditRepository:
         metadata: dict[str, Any] | None = None,
         branch_id: UUID | None = None,
         request_id: str | None = None,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[str, Any]:
-        if conn is not None:
+        sa_conn = narrow_connection(conn)
+        if sa_conn is not None:
             return self._insert_audit_row(
-                conn,
+                sa_conn,
                 ctx,
                 actor_email=actor_email,
                 actor_role=actor_role,
@@ -239,8 +241,9 @@ class SqlAlchemyAuditRepository:
         action: str | None = None,
         action_prefixes: Sequence[str] | None = None,
         request_id: str | None = None,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[dict[str, Any]]:
+        sa_conn = narrow_connection(conn)
         stmt = select(AuditLogModel)
         if branch_id is not None:
             bid = branch_id if isinstance(branch_id, UUID) else _parse_uuid(branch_id, "branch_id")
@@ -263,8 +266,8 @@ class SqlAlchemyAuditRepository:
             models = list(orm_session(active_conn).scalars(ordered_stmt).all())
             return self._enrich_audit_models(ctx, active_conn, models)
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
@@ -274,8 +277,9 @@ class SqlAlchemyAuditRepository:
         request_id: str,
         *,
         limit: int = 200,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[dict[str, Any]]:
+        sa_conn = narrow_connection(conn)
         clean_req = request_id.strip()
         if not clean_req:
             return []
@@ -291,8 +295,8 @@ class SqlAlchemyAuditRepository:
             models = list(orm_session(active_conn).scalars(ordered_stmt).all())
             return self._enrich_audit_models(ctx, active_conn, models)
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
@@ -300,16 +304,18 @@ class SqlAlchemyAuditRepository:
         self,
         ctx: CompanyContext,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> int:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> int:
             return int(
                 orm_session(active_conn).scalar(select(func.count()).select_from(AuditLogModel))
                 or 0
             )
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
@@ -362,11 +368,12 @@ class SqlAlchemyOutboxRepository:
         payload: dict[str, Any],
         max_attempts: int = 3,
         request_id: str | None = None,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[str, Any]:
-        if conn is not None:
+        sa_conn = narrow_connection(conn)
+        if sa_conn is not None:
             row = self._insert_outbox_row(
-                conn,
+                sa_conn,
                 ctx,
                 aggregate_type=aggregate_type,
                 aggregate_id=aggregate_id,
@@ -375,7 +382,7 @@ class SqlAlchemyOutboxRepository:
                 max_attempts=max_attempts,
                 request_id=request_id,
             )
-            pending = conn.info.get("pending_outbox_dispatches")
+            pending = sa_conn.info.get("pending_outbox_dispatches")
             if isinstance(pending, list):
                 pending.append((ctx.slug, str(row["id"])))
             return row
@@ -442,8 +449,9 @@ class SqlAlchemyOutboxRepository:
         status: str | None = None,
         aggregate_types: Sequence[str] | None = None,
         request_id: str | None = None,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[dict[str, Any]]:
+        sa_conn = narrow_connection(conn)
         stmt = select(OutboxEventModel)
         clean_status = status.strip() if status else ""
         if clean_status:
@@ -462,8 +470,8 @@ class SqlAlchemyOutboxRepository:
             models = orm_session(active_conn).scalars(ordered_stmt).all()
             return [_serialize_outbox(m) for m in models]
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
@@ -473,8 +481,9 @@ class SqlAlchemyOutboxRepository:
         request_id: str,
         *,
         limit: int = 200,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[dict[str, Any]]:
+        sa_conn = narrow_connection(conn)
         clean_req = request_id.strip()
         if not clean_req:
             return []
@@ -490,8 +499,8 @@ class SqlAlchemyOutboxRepository:
             models = orm_session(active_conn).scalars(ordered_stmt).all()
             return [_serialize_outbox(m) for m in models]
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 

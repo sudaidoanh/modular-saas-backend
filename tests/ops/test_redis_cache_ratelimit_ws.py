@@ -13,8 +13,8 @@ import redis
 from fastapi.testclient import TestClient
 
 from app.organization.identity.infrastructure.repository import SqlAlchemyIdentityRepository
-from app.organization.workspace.application.service import WorkspaceApplicationService
 from app.organization.workspace.infrastructure.repository import SqlAlchemyWorkspaceRepository
+from app.organization.workspace.wiring import build_workspace_service
 from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
 from app.shared_kernel.domain.exceptions import NotFoundError
 from app.shared_kernel.infrastructure.cache.cache_service import (
@@ -290,7 +290,7 @@ def test_workspace_and_public_portal_cache_invalidation(
     _ = client
     company_repo = SqlAlchemyCompanyRepository()
     ws_repo = SqlAlchemyWorkspaceRepository()
-    ws_svc = WorkspaceApplicationService(ws_repo)
+    ws_svc = build_workspace_service(ws_repo)
     ctx = company_repo.get_active_company_by_slug("kuro-group")
     orig_cfg = ws_repo.get_config(ctx)
 

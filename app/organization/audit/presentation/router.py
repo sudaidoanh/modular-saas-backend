@@ -4,12 +4,12 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Response
 
-from app.organization.audit.application.service import AuditApplicationService
 from app.organization.audit.presentation.validators import require_company_wide_outbox_scope
+from app.organization.audit.wiring import build_audit_service
 from app.shared_kernel.domain.constants import MAX_PAGE, MAX_PAGE_SIZE, Permission, Role
 from app.shared_kernel.domain.exceptions import AuthorizationError, DomainError
+from app.shared_kernel.domain.ports import MailPort
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
-from app.shared_kernel.infrastructure.mail.smtp_mail import SmtpMailAdapter
 from app.shared_kernel.presentation.dependencies import (
     enforce_branch_scope,
     get_company_context,
@@ -35,7 +35,7 @@ def list_audit_logs(
 ) -> list[dict[str, Any]]:
     effective_branch = enforce_branch_scope(principal, ctx.slug, branch_id)
     try:
-        items, total = AuditApplicationService().list_logs_paginated(
+        items, total = build_audit_service().list_logs_paginated(
             ctx,
             branch_id=effective_branch,
             q=q,
@@ -62,7 +62,7 @@ def list_outbox_events(
 ) -> list[dict[str, Any]]:
     require_company_wide_outbox_scope(principal, ctx.slug)
     try:
-        items, total = AuditApplicationService().list_outbox_events_paginated(
+        items, total = build_audit_service().list_outbox_events_paginated(
             ctx,
             status=status,
             request_id=request_id,
@@ -83,7 +83,7 @@ def get_audit_request_trace(
 ) -> dict[str, Any]:
     require_company_wide_outbox_scope(principal, ctx.slug)
     try:
-        return AuditApplicationService().get_request_trace(ctx, request_id)
+        return build_audit_service().get_request_trace(ctx, request_id)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -92,11 +92,11 @@ def get_audit_request_trace(
 def relay_outbox_events(
     ctx: CompanyContext = Depends(get_company_context),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ISOLATION_INSPECT)),
-    mail: SmtpMailAdapter = Depends(get_mail_adapter),
+    mail: MailPort = Depends(get_mail_adapter),
 ) -> dict[str, int]:
     require_company_wide_outbox_scope(principal, ctx.slug)
     try:
-        return AuditApplicationService().relay_outbox_events(ctx, mail)
+        return build_audit_service().relay_outbox_events(ctx, mail)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -107,7 +107,7 @@ def get_outbox_queue_status(
     principal: AuthPrincipal = Depends(require_company_permission(Permission.ISOLATION_INSPECT)),
 ) -> dict[str, Any]:
     require_company_wide_outbox_scope(principal, ctx.slug)
-    return AuditApplicationService().get_outbox_queue_status()
+    return build_audit_service().get_outbox_queue_status()
 
 
 @router.post("/api/admin/audit/outbox/dispatch")
@@ -117,7 +117,7 @@ def dispatch_pending_outbox(
 ) -> dict[str, Any]:
     require_company_wide_outbox_scope(principal, ctx.slug)
     try:
-        return AuditApplicationService().dispatch_pending_outbox_events(ctx)
+        return build_audit_service().dispatch_pending_outbox_events(ctx)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -129,7 +129,7 @@ def list_tenant_notifications(
     principal: AuthPrincipal = Depends(require_company_permission(Permission.DASHBOARD_VIEW)),
 ) -> dict[str, Any]:
     role = principal.role_for_company(ctx.slug)
-    return AuditApplicationService().list_tenant_notifications(
+    return build_audit_service().list_tenant_notifications(
         ctx.slug,
         limit=limit,
         user_id=str(principal.user_id),
@@ -146,4 +146,4 @@ def mark_tenant_notifications_read(
         raise_http_from_domain(
             AuthorizationError("Temporary maintenance accounts are strictly read-only")
         )
-    return AuditApplicationService().mark_tenant_notifications_read(ctx.slug)
+    return build_audit_service().mark_tenant_notifications_read(ctx.slug)

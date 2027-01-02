@@ -15,13 +15,15 @@ from app.organization.identity.public import (
     update_temp_maintenance_expiry,
     upsert_temp_maintenance_membership,
 )
-from app.organization.maintenance.infrastructure.models import MaintenanceAccessRequestModel
-from app.shared_kernel.domain.constants import (
-    DEFAULT_TECH_TTL_DAYS,
-    MAX_TECH_TTL_DAYS,
-    TRACEABLE_MODULES,
+from app.organization.maintenance.domain.rules import (
+    validate_maintenance_ttl_days,
+    validate_maintenance_ttl_hours,
+    validate_readonly_module_scope,
 )
+from app.organization.maintenance.infrastructure.models import MaintenanceAccessRequestModel
+from app.shared_kernel.domain.constants import DEFAULT_TECH_TTL_DAYS
 from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError, ValidationError
+from app.shared_kernel.domain.ports import TransactionHandle
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.pg_introspection import (
@@ -33,6 +35,7 @@ from app.shared_kernel.infrastructure.db.pg_introspection import (
 from app.shared_kernel.infrastructure.db.session import (
     company_read_only_session,
     company_session,
+    narrow_connection,
 )
 from app.shared_kernel.infrastructure.security.jwt_service import hash_password
 
@@ -115,13 +118,7 @@ _SENSITIVE_FIELD_FRAGMENTS: tuple[str, ...] = (
 
 
 def _validate_module_code(module_code: str) -> str:
-    norm = module_code.strip().lower()
-    if norm not in TRACEABLE_MODULES:
-        raise ValidationError(
-            f"Unsupported traceable module '{module_code}'. "
-            f"Must be one of: {', '.join(TRACEABLE_MODULES)}"
-        )
-    return norm
+    return validate_readonly_module_scope(module_code)
 
 
 def _sanitize_value(value: Any) -> Any:
@@ -231,10 +228,9 @@ class SqlAlchemyMaintenanceRepository:
             raise ValidationError("A valid email address is required")
         if not clean_name:
             raise ValidationError("Full name is required")
-        if ttl_days < 1 or ttl_days > MAX_TECH_TTL_DAYS:
-            raise ValidationError(f"ttl_days must be between 1 and {MAX_TECH_TTL_DAYS}")
+        valid_ttl = validate_maintenance_ttl_days(ttl_days)
 
-        new_expires_at = datetime.now(UTC) + timedelta(days=int(ttl_days))
+        new_expires_at = datetime.now(UTC) + timedelta(days=valid_ttl)
         tech = upsert_temp_maintenance_membership(
             ctx.company_id,
             email=normalized_email,
@@ -249,10 +245,9 @@ class SqlAlchemyMaintenanceRepository:
     def update_technician_expiry(
         self, ctx: CompanyContext, target_user_id: UUID, ttl_days: int
     ) -> dict[str, Any]:
-        if ttl_days < 1 or ttl_days > MAX_TECH_TTL_DAYS:
-            raise ValidationError(f"ttl_days must be between 1 and {MAX_TECH_TTL_DAYS}")
+        valid_ttl = validate_maintenance_ttl_days(ttl_days)
 
-        new_expires_at = datetime.now(UTC) + timedelta(days=int(ttl_days))
+        new_expires_at = datetime.now(UTC) + timedelta(days=valid_ttl)
         tech = update_temp_maintenance_expiry(
             ctx.company_id,
             target_user_id,
@@ -291,8 +286,10 @@ class SqlAlchemyMaintenanceRepository:
         self,
         ctx: CompanyContext,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> int:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> int:
             return int(
                 orm_session(active_conn).scalar(
@@ -303,8 +300,8 @@ class SqlAlchemyMaintenanceRepository:
                 or 0
             )
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
@@ -379,10 +376,9 @@ class SqlAlchemyMaintenanceRepository:
         requested_duration_hours: int = 24,
     ) -> dict[str, Any]:
         norm_module = _validate_module_code(module_code)
-        if requested_duration_hours <= 0 or requested_duration_hours > MAX_TECH_TTL_DAYS * 24:
-            raise ValidationError(
-                f"requested_duration_hours must be between 1 and {MAX_TECH_TTL_DAYS * 24}"
-            )
+        valid_hours = validate_maintenance_ttl_hours(
+            requested_duration_hours, field_name="requested_duration_hours"
+        )
 
         req_id = uuid4()
         with company_session(ctx) as conn:
@@ -399,7 +395,7 @@ class SqlAlchemyMaintenanceRepository:
                         module_code=norm_module,
                         reason=reason.strip(),
                         status="pending",
-                        requested_duration_hours=int(requested_duration_hours),
+                        requested_duration_hours=valid_hours,
                     )
                     .returning(MaintenanceAccessRequestModel)
                 )
@@ -451,13 +447,12 @@ class SqlAlchemyMaintenanceRepository:
             return _serialize_request(updated)
 
         tech_uid = existing.technician_user_id
-        effective_hours = (
-            int(duration_hours)
+        effective_hours = validate_maintenance_ttl_hours(
+            duration_hours
             if duration_hours is not None
-            else int(existing.requested_duration_hours)
+            else int(existing.requested_duration_hours),
+            field_name="duration_hours",
         )
-        if effective_hours <= 0 or effective_hours > MAX_TECH_TTL_DAYS * 24:
-            raise ValidationError(f"duration_hours must be between 1 and {MAX_TECH_TTL_DAYS * 24}")
 
         membership = get_company_membership(ctx.company_id, tech_uid)
         if membership is None or bool(membership["is_inactive"]):
@@ -546,8 +541,9 @@ class SqlAlchemyMaintenanceRepository:
         technician_user_id: UUID,
         module_code: str,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[str, Any] | None:
+        sa_conn = narrow_connection(conn)
         norm_module = _validate_module_code(module_code)
         membership = get_company_membership(ctx.company_id, technician_user_id)
         if (
@@ -574,8 +570,8 @@ class SqlAlchemyMaintenanceRepository:
             )
             return _serialize_request(model) if model is not None else None
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 

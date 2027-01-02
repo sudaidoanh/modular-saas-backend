@@ -13,29 +13,25 @@ from app.modules.commerce.public import (
 )
 from app.modules.lookup.public import list_public_lookup_records_for_portal
 from app.organization.branches.public import list_branches
+from app.organization.workspace.domain.ports import WorkspaceRepositoryPort
 from app.organization.workspace.domain.rules import (
     filter_published_custom_pages,
     localize_custom_page,
     sanitize_workspace_layout_payload,
 )
-from app.organization.workspace.infrastructure.repository import SqlAlchemyWorkspaceRepository
 from app.shared_kernel.domain.constants import ModuleKey, StorageBucketKind
 from app.shared_kernel.domain.exceptions import NotFoundError
+from app.shared_kernel.domain.ports import AppSettingsPort, CacheServicePort, CloudServicesPort
 from app.shared_kernel.domain.rules import (
     WORKSPACE_TRANSLATION_FIELDS,
     apply_localized_blog_post,
     apply_localized_fields,
     normalize_translations,
     resolve_locale,
-)
-from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
-from app.shared_kernel.infrastructure.cache.cache_service import cache_service
-from app.shared_kernel.infrastructure.cloud.factory import CloudServices
-from app.shared_kernel.infrastructure.config import get_settings
-from app.shared_kernel.infrastructure.security.sanitizers import (
     validate_logo_upload,
     validate_safe_url,
 )
+from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 
 _WORKSPACE_FIELDS: tuple[str, ...] = (
     "brand_name",
@@ -56,9 +52,14 @@ _ALLOWED_LOGO_CONTENT_TYPES: frozenset[str] = frozenset(
 class WorkspaceApplicationService:
     def __init__(
         self,
-        workspaces: SqlAlchemyWorkspaceRepository | None = None,
+        workspaces: WorkspaceRepositoryPort,
+        *,
+        cache: CacheServicePort,
+        settings: AppSettingsPort,
     ) -> None:
-        self._workspaces = workspaces or SqlAlchemyWorkspaceRepository()
+        self._workspaces = workspaces
+        self._cache = cache
+        self._settings = settings
 
     def get_public_portal(
         self,
@@ -79,7 +80,7 @@ class WorkspaceApplicationService:
             mode = "home" if apply_home_limits else "full"
             cache_key = f"{ctx.company_id}:{locale_seg}:{mode}:{category or '_'}:{branch_id or '_'}"
 
-        cached = cache_service.get_json("public_portal", cache_key)
+        cached = self._cache.get_json("public_portal", cache_key)
         if isinstance(cached, dict):
             return {**cached, "cloud_provider": cloud_provider}
 
@@ -167,11 +168,11 @@ class WorkspaceApplicationService:
             "lookup_records": lookup_records,
             "total_lookup_records": total_lookup_records,
         }
-        cache_service.set_json(
+        self._cache.set_json(
             "public_portal",
             cache_key,
             payload,
-            ttl_seconds=get_settings().cache_ttl_portal_seconds,
+            ttl_seconds=self._settings.cache_ttl_portal_seconds,
         )
         return payload
 
@@ -268,7 +269,7 @@ class WorkspaceApplicationService:
         raw_bytes: bytes,
         filename: str | None,
         content_type: str | None,
-        cloud: CloudServices,
+        cloud: CloudServicesPort,
     ) -> dict[str, Any]:
         ext, canonical_ct = validate_logo_upload(raw_bytes, filename, content_type)
         logo_key = f"{ctx.slug}/branding/logo.{ext}"
@@ -300,7 +301,7 @@ class WorkspaceApplicationService:
             "version_lock": version_lock,
         }
 
-    def get_logo(self, ctx: CompanyContext, cloud: CloudServices) -> tuple[bytes, str]:
+    def get_logo(self, ctx: CompanyContext, cloud: CloudServicesPort) -> tuple[bytes, str]:
         meta_key = f"{ctx.slug}/branding/logo.meta.json"
         expected_key_re = rf"{re.escape(ctx.slug)}/branding/logo\.(png|jpg|webp|svg)"
         try:

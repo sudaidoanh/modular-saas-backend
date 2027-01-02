@@ -4,20 +4,21 @@ from typing import Any
 from uuid import UUID
 
 from app.organization.audit.public import record_audit_event
-from app.organization.messaging.infrastructure.repository import (
-    SqlAlchemyTenantMessagingRepository,
-)
+from app.organization.messaging.domain.ports import MessagingRepositoryPort
 from app.shared_kernel.domain.exceptions import NotFoundError
+from app.shared_kernel.domain.ports import NotificationHubPort
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
-from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
 
 
 class TenantMessagingApplicationService:
     def __init__(
         self,
-        repo: SqlAlchemyTenantMessagingRepository | None = None,
+        repo: MessagingRepositoryPort,
+        *,
+        notifications: NotificationHubPort,
     ) -> None:
-        self._repo = repo or SqlAlchemyTenantMessagingRepository()
+        self._repo = repo
+        self._notifications = notifications
 
     @staticmethod
     def _actor_role_str(principal: AuthPrincipal, ctx: CompanyContext) -> str:
@@ -75,7 +76,7 @@ class TenantMessagingApplicationService:
             notif_message = body if len(body) <= 120 else f"{body[:117]}..."
             target_user_ids = None
 
-        notification_hub.publish_tenant(
+        self._notifications.publish_tenant(
             ctx.slug,
             "message.tenant_received",
             notif_title,
@@ -144,7 +145,7 @@ class TenantMessagingApplicationService:
                 "module_code": ticket["module_code"],
             },
         )
-        notification_hub.publish_platform(
+        self._notifications.publish_platform(
             "support.ticket_created",
             f"New Support Ticket {ticket['ticket_number']}",
             f"[{ctx.name}] {ticket['subject']} ({ticket['priority'].upper()})",
@@ -179,7 +180,7 @@ class TenantMessagingApplicationService:
             body=body,
         )
         preview = body if len(body) <= 120 else f"{body[:117]}..."
-        notification_hub.publish_platform(
+        self._notifications.publish_platform(
             "support.ticket_message",
             f"Tenant Reply on {ticket['ticket_number']}",
             f"[{ctx.name}] {principal.email}: {preview}",

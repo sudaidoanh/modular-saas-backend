@@ -16,8 +16,8 @@ MAX_LINES_BY_ROLE: dict[str, int] = {
 }
 
 # Staged Strict Clean Architecture rollout gates (Waves 2-3 opt-in; Wave 4 locks to ("app/",)).
-STRICT_CLEAN_APP_PREFIXES: tuple[str, ...] = ("app/modules/",)
-STRICT_PUBLIC_NO_SQLALCHEMY_PREFIXES: tuple[str, ...] = ("app/modules/",)
+STRICT_CLEAN_APP_PREFIXES: tuple[str, ...] = ("app/modules/", "app/organization/")
+STRICT_PUBLIC_NO_SQLALCHEMY_PREFIXES: tuple[str, ...] = ("app/modules/", "app/organization/")
 
 DOMAIN_ALLOWED_FILENAMES: frozenset[str] = frozenset(
     {
@@ -1118,6 +1118,26 @@ def _is_shared_kernel_db_session_or_engine(mod: str) -> bool:
     )
 
 
+def _is_own_module_wiring_import(entry: _ImportEntry, norm_rel: str) -> bool:
+    """Return True if *entry* imports ONLY this file's own bounded context wiring module."""
+    own_mod = _extract_module_root(norm_rel)
+    if own_mod is None:
+        return False
+    expected_wiring = (
+        f"app.{own_mod[0]}.wiring"
+        if own_mod[1] == "__root__"
+        else f"app.{own_mod[0]}.{own_mod[1]}.wiring"
+    )
+    if entry.is_from:
+        if entry.resolved_module == expected_wiring:
+            return True
+        return (
+            entry.imported_name == "wiring"
+            and f"{entry.resolved_module}.{entry.imported_name}" == expected_wiring
+        )
+    return entry.resolved_module == expected_wiring
+
+
 def _check_no_infrastructure_imports(
     imports: list[_ImportEntry],
     norm_rel: str,
@@ -1126,6 +1146,7 @@ def _check_no_infrastructure_imports(
 ) -> list[Violation]:
     violations: list[Violation] = []
     seen_lines: set[int] = set()
+    is_cli_entrypoint = PurePosixPath(norm_rel).name.endswith("_cli.py")
     for entry in imports:
         if entry.lineno in seen_lines:
             continue
@@ -1161,6 +1182,8 @@ def _check_no_infrastructure_imports(
                 )
             )
         elif is_wiring_mod:
+            if is_cli_entrypoint and _is_own_module_wiring_import(entry, norm_rel):
+                continue
             seen_lines.add(entry.lineno)
             violations.append(
                 Violation(

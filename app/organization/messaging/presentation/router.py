@@ -5,7 +5,6 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Response
 
-from app.organization.messaging.application.service import TenantMessagingApplicationService
 from app.organization.messaging.presentation.schemas import (
     TenantMessageCreateRequest,
     TenantSupportTicketCreateRequest,
@@ -19,6 +18,7 @@ from app.organization.messaging.presentation.validators import (
     validate_support_ticket_create,
     validate_ticket_filters,
 )
+from app.organization.messaging.wiring import build_messaging_service
 from app.shared_kernel.domain.constants import MAX_PAGE, MAX_PAGE_SIZE, Permission
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
@@ -37,7 +37,7 @@ def list_tenant_message_contacts(
     principal: AuthPrincipal = Depends(require_company_permission(Permission.DASHBOARD_VIEW)),
 ) -> list[dict[str, Any]]:
     try:
-        return TenantMessagingApplicationService().list_contacts(ctx, principal)
+        return build_messaging_service().list_contacts(ctx, principal)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -58,7 +58,7 @@ def list_tenant_messages(
             peer_user_id=peer_user_id,
             room_key=room_key,
         )
-        items, total = TenantMessagingApplicationService().list_messages(
+        items, total = build_messaging_service().list_messages(
             ctx,
             room_key=effective_room,
             page=page,
@@ -83,7 +83,7 @@ def create_tenant_message(
             recipient_user_id=body.recipient_user_id,
             room_key=body.room_key,
         )
-        return TenantMessagingApplicationService().send_message(
+        return build_messaging_service().send_message(
             ctx,
             principal,
             room_key=effective_room,
@@ -107,7 +107,7 @@ def list_tenant_support_tickets(
     try:
         require_non_maintenance_tenant_staff(principal, ctx.slug)
         norm_status, norm_priority = validate_ticket_filters(status, priority)
-        items, total = TenantMessagingApplicationService().list_support_tickets(
+        items, total = build_messaging_service().list_support_tickets(
             ctx,
             status=norm_status,
             priority=norm_priority,
@@ -135,7 +135,7 @@ def create_tenant_support_ticket(
             body.priority,
             body.module_code,
         )
-        return TenantMessagingApplicationService().create_support_ticket(
+        return build_messaging_service().create_support_ticket(
             ctx,
             principal,
             subject=subj,
@@ -156,7 +156,7 @@ def get_tenant_support_ticket(
 ) -> dict[str, Any]:
     try:
         require_non_maintenance_tenant_staff(principal, ctx.slug)
-        return TenantMessagingApplicationService().get_support_ticket_detail(ctx, ticket_id)
+        return build_messaging_service().get_support_ticket_detail(ctx, ticket_id)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -171,7 +171,7 @@ def reply_tenant_support_ticket(
     try:
         require_non_maintenance_tenant_staff(principal, ctx.slug)
         clean_body = validate_message_body(body.body)
-        return TenantMessagingApplicationService().reply_to_support_ticket(
+        return build_messaging_service().reply_to_support_ticket(
             ctx,
             principal,
             ticket_id,

@@ -5,7 +5,6 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 
-from app.organization.identity.application.service import IdentityApplicationService
 from app.organization.identity.presentation.schemas import (
     ChangePasswordRequest,
     LoginRequest,
@@ -17,6 +16,7 @@ from app.organization.identity.presentation.validators import (
     validate_team_invite_input,
     validate_team_update_input,
 )
+from app.organization.identity.wiring import build_identity_service
 from app.shared_kernel.domain.constants import MAX_PAGE, MAX_PAGE_SIZE, Permission
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
@@ -40,7 +40,7 @@ def login(
 ) -> dict[str, Any]:
     client_ip = request.client.host if request.client and request.client.host else "unknown"
     try:
-        return IdentityApplicationService().login(
+        return build_identity_service().login(
             body.email,
             body.password,
             client_ip=client_ip,
@@ -53,7 +53,7 @@ def login(
 
 @router.get("/api/auth/me")
 def me(principal: AuthPrincipal = Depends(get_current_principal)) -> dict[str, Any]:
-    return IdentityApplicationService().get_me(principal)
+    return build_identity_service().get_me(principal)
 
 
 @router.post("/api/auth/change-password")
@@ -62,7 +62,7 @@ def change_password(
     principal: AuthPrincipal = Depends(get_current_principal),
 ) -> dict[str, str]:
     try:
-        return IdentityApplicationService().change_password(
+        return build_identity_service().change_password(
             principal.user_id, body.current_password, body.new_password
         )
     except DomainError as exc:
@@ -80,7 +80,7 @@ def list_team(
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.TEAM_MANAGE)),
 ) -> list[dict[str, Any]]:
     try:
-        items, total_count = IdentityApplicationService().list_team_paginated(
+        items, total_count = build_identity_service().list_team_paginated(
             ctx,
             q=q,
             role=role,
@@ -100,7 +100,7 @@ def get_team_member(
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.TEAM_MANAGE)),
 ) -> dict[str, Any]:
     try:
-        return IdentityApplicationService().get_team_member(ctx, user_id)
+        return build_identity_service().get_team_member(ctx, user_id)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -122,7 +122,7 @@ def invite_team_member(
             "/api/admin/team",
             payload,
             response,
-            lambda: IdentityApplicationService().invite_member(
+            lambda: build_identity_service().invite_member(
                 ctx,
                 principal,
                 email=body.email,
@@ -153,7 +153,7 @@ def update_team_member(
             body.branch_id,
             body.clear_branch_scope,
         )
-        return IdentityApplicationService().update_member(
+        return build_identity_service().update_member(
             ctx,
             principal,
             user_id,
@@ -173,6 +173,6 @@ def remove_team_member(
 ) -> None:
     try:
         validate_not_self_revoke(principal.user_id, user_id)
-        IdentityApplicationService().remove_member(ctx, principal, user_id)
+        build_identity_service().remove_member(ctx, principal, user_id)
     except DomainError as exc:
         raise_http_from_domain(exc)

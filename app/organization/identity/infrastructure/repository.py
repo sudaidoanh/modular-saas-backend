@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.organization.audit.public import enqueue_outbox_event, record_audit_event
 from app.organization.branches.public import get_branch_by_id, get_branches_by_ids
+from app.organization.identity.domain.rules import serialize_principal
 from app.organization.identity.infrastructure.models import (
     CompanyMembershipModel,
     UserModel,
@@ -23,6 +24,7 @@ from app.shared_kernel.domain.exceptions import (
     NotFoundError,
     ValidationError,
 )
+from app.shared_kernel.domain.ports import TransactionHandle
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext, MembershipClaim
 from app.shared_kernel.infrastructure.cache.cache_service import (
     cache_service,
@@ -34,6 +36,7 @@ from app.shared_kernel.infrastructure.db.session import (
     company_session,
     control_read_session,
     control_session,
+    narrow_connection,
 )
 from app.shared_kernel.infrastructure.security.jwt_service import (
     DUMMY_PASSWORD_HASH,
@@ -41,29 +44,6 @@ from app.shared_kernel.infrastructure.security.jwt_service import (
     hash_password,
     verify_password,
 )
-
-
-def serialize_principal(principal: AuthPrincipal) -> dict[str, Any]:
-    return {
-        "id": str(principal.user_id),
-        "email": principal.email,
-        "full_name": principal.full_name,
-        "is_platform_admin": principal.is_platform_admin,
-        "realm": principal.realm.value,
-        "memberships": (
-            {}
-            if principal.is_platform_admin
-            else {
-                slug: {
-                    "role": claim.role.value,
-                    "branch_id": claim.branch_id,
-                    "is_temp_maintenance": claim.is_temp_maintenance,
-                    "expires_at": claim.expires_at,
-                }
-                for slug, claim in principal.memberships.items()
-            }
-        ),
-    }
 
 
 def _parse_company_role(role: str) -> Role:
@@ -268,8 +248,10 @@ class SqlAlchemyIdentityRepository:
         self,
         user_id: UUID,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> AuthPrincipal | None:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> AuthPrincipal | None:
             user = orm_session(active_conn).scalar(select(UserModel).where(UserModel.id == user_id))
             if user is None:
@@ -293,8 +275,8 @@ class SqlAlchemyIdentityRepository:
                 memberships=memberships,
             )
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
 
         cache_key = str(user_id)
         cached_raw = cache_service.get_json("principal", cache_key)
@@ -769,14 +751,16 @@ class SqlAlchemyIdentityRepository:
         self,
         user_id: UUID,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[str, Any] | None:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> dict[str, Any] | None:
             user = orm_session(active_conn).scalar(select(UserModel).where(UserModel.id == user_id))
             return _serialize_user_brief(user) if user is not None else None
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with control_read_session() as session_conn:
             return _query(session_conn)
 
@@ -784,8 +768,9 @@ class SqlAlchemyIdentityRepository:
         self,
         user_ids: Sequence[UUID],
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[UUID, dict[str, Any]]:
+        sa_conn = narrow_connection(conn)
         unique_ids = list(dict.fromkeys(user_ids))
         if not unique_ids:
             return {}
@@ -798,8 +783,8 @@ class SqlAlchemyIdentityRepository:
             )
             return {u.id: _serialize_user_brief(u) for u in users}
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with control_read_session() as session_conn:
             return _query(session_conn)
 
@@ -807,8 +792,9 @@ class SqlAlchemyIdentityRepository:
         self,
         email: str,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[str, Any] | None:
+        sa_conn = narrow_connection(conn)
         norm_email = email.strip().lower()
 
         def _query(active_conn: Connection) -> dict[str, Any] | None:
@@ -817,8 +803,8 @@ class SqlAlchemyIdentityRepository:
             )
             return _serialize_user_brief(user) if user is not None else None
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with control_read_session() as session_conn:
             return _query(session_conn)
 
@@ -826,8 +812,10 @@ class SqlAlchemyIdentityRepository:
         self,
         company_id: UUID,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[dict[str, Any]]:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> list[dict[str, Any]]:
             rows = (
                 orm_session(active_conn)
@@ -851,8 +839,8 @@ class SqlAlchemyIdentityRepository:
                 for m, u in rows
             ]
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with control_read_session() as session_conn:
             return _query(session_conn)
 
@@ -865,8 +853,9 @@ class SqlAlchemyIdentityRepository:
         password_hash: str,
         expires_at: datetime,
         notes: str = "",
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[str, Any]:
+        sa_conn = narrow_connection(conn)
         norm_email = email.strip().lower()
         clean_name = full_name.strip()
         clean_notes = notes.strip()
@@ -956,9 +945,9 @@ class SqlAlchemyIdentityRepository:
             db_now: datetime = active_conn.execute(select(func.now())).scalar_one()
             return _serialize_temp_membership(membership, user, db_now)
 
-        if conn is not None:
-            result = _upsert(conn)
-            invalidate_after_commit(conn, delete=("principal", str(result["user_id"])))
+        if sa_conn is not None:
+            result = _upsert(sa_conn)
+            invalidate_after_commit(sa_conn, delete=("principal", str(result["user_id"])))
             return result
         with control_session() as session_conn:
             result = _upsert(session_conn)
@@ -970,8 +959,10 @@ class SqlAlchemyIdentityRepository:
         company_id: UUID,
         user_id: UUID,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[str, Any] | None:
+        sa_conn = narrow_connection(conn)
+
         def _revoke(active_conn: Connection) -> dict[str, Any] | None:
             db = orm_session(active_conn)
             updated = db.scalar(
@@ -993,9 +984,9 @@ class SqlAlchemyIdentityRepository:
             db_now: datetime = active_conn.execute(select(func.now())).scalar_one()
             return _serialize_temp_membership(updated, user, db_now)
 
-        if conn is not None:
-            result = _revoke(conn)
-            invalidate_after_commit(conn, delete=("principal", str(user_id)))
+        if sa_conn is not None:
+            result = _revoke(sa_conn)
+            invalidate_after_commit(sa_conn, delete=("principal", str(user_id)))
             return result
         with control_session() as session_conn:
             result = _revoke(session_conn)
@@ -1006,8 +997,10 @@ class SqlAlchemyIdentityRepository:
         self,
         company_id: UUID,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[dict[str, Any]]:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> list[dict[str, Any]]:
             db = orm_session(active_conn)
             db_now: datetime = active_conn.execute(select(func.now())).scalar_one()
@@ -1025,8 +1018,8 @@ class SqlAlchemyIdentityRepository:
             ).all()
             return [_serialize_temp_membership(m, u, db_now) for m, u in rows]
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with control_read_session() as session_conn:
             return _query(session_conn)
 
@@ -1035,8 +1028,10 @@ class SqlAlchemyIdentityRepository:
         company_id: UUID,
         *,
         exclude_temp_maintenance: bool = False,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[dict[str, Any]]:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> list[dict[str, Any]]:
             db = orm_session(active_conn)
             stmt = (
@@ -1069,8 +1064,8 @@ class SqlAlchemyIdentityRepository:
                 for m, u in rows
             ]
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with control_read_session() as session_conn:
             return _query(session_conn)
 
@@ -1080,8 +1075,10 @@ class SqlAlchemyIdentityRepository:
         user_id: UUID,
         *,
         exclude_temp_maintenance: bool = False,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[str, Any] | None:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> dict[str, Any] | None:
             db = orm_session(active_conn)
             stmt = (
@@ -1115,8 +1112,8 @@ class SqlAlchemyIdentityRepository:
                 "is_temp_maintenance": bool(m.is_temp_maintenance),
             }
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with control_read_session() as session_conn:
             return _query(session_conn)
 
@@ -1126,8 +1123,10 @@ class SqlAlchemyIdentityRepository:
         user_id: UUID,
         *,
         expires_at: datetime,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[str, Any] | None:
+        sa_conn = narrow_connection(conn)
+
         def _update(active_conn: Connection) -> dict[str, Any] | None:
             db = orm_session(active_conn)
             updated = db.scalar(
@@ -1149,9 +1148,9 @@ class SqlAlchemyIdentityRepository:
             db_now: datetime = active_conn.execute(select(func.now())).scalar_one()
             return _serialize_temp_membership(updated, user, db_now)
 
-        if conn is not None:
-            result = _update(conn)
-            invalidate_after_commit(conn, delete=("principal", str(user_id)))
+        if sa_conn is not None:
+            result = _update(sa_conn)
+            invalidate_after_commit(sa_conn, delete=("principal", str(user_id)))
             return result
         with control_session() as session_conn:
             result = _update(session_conn)
@@ -1163,8 +1162,10 @@ class SqlAlchemyIdentityRepository:
         company_id: UUID,
         user_id: UUID,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[str, Any] | None:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> dict[str, Any] | None:
             db = orm_session(active_conn)
             membership = db.scalar(
@@ -1190,16 +1191,18 @@ class SqlAlchemyIdentityRepository:
                 "is_inactive": is_revoked or is_expired,
             }
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with control_read_session() as session_conn:
             return _query(session_conn)
 
     def list_platform_admins(
         self,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[dict[str, Any]]:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> list[dict[str, Any]]:
             users = (
                 orm_session(active_conn)
@@ -1212,7 +1215,7 @@ class SqlAlchemyIdentityRepository:
             )
             return [_serialize_user_brief(u) for u in users]
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with control_read_session() as session_conn:
             return _query(session_conn)

@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from app.modules.commerce.infrastructure.repository import SqlAlchemyCommerceRepository
 from app.organization.branches.infrastructure.repository import SqlAlchemyBranchRepository
-from app.organization.workspace.application.service import WorkspaceApplicationService
+from app.organization.workspace.wiring import build_workspace_service
 from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
 from app.shared_kernel.domain.exceptions import ValidationError
 from tests.conftest import login_as
@@ -484,7 +484,7 @@ def test_custom_page_fast_fail_404_and_service_layer_validation(
 
         # Direct WorkspaceApplicationService.update_layout() MUST enforce custom_pages validation
         ctx = SqlAlchemyCompanyRepository().get_active_company_by_slug("kuro-group")
-        svc = WorkspaceApplicationService()
+        svc = build_workspace_service()
         direct_payload = _base_layout_payload(orig)
         direct_payload["custom_pages"] = [{"slug": "admin", "title": "Bypass Attempt"}]
         with pytest.raises(ValidationError):

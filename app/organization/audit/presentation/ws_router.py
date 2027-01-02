@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
-from app.organization.audit.application.service import AuditApplicationService
+from app.organization.audit.wiring import build_audit_service
 from app.shared_kernel.domain.exceptions import AuthenticationError, AuthorizationError
 from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
 
@@ -38,7 +38,7 @@ async def tenant_notifications_ws(websocket: WebSocket, company_slug: str) -> No
     token = _extract_ws_token(websocket)
     try:
         principal = await asyncio.to_thread(
-            AuditApplicationService().authenticate_tenant_ws, token, company_slug
+            build_audit_service().authenticate_tenant_ws, token, company_slug
         )
     except AuthenticationError:
         await websocket.close(code=4401, reason="Unauthorized")

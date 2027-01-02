@@ -3,16 +3,22 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
+from app.organization.kanban.domain.ports import TenantKanbanRepositoryPort
 from app.organization.kanban.domain.rules import can_delete_kanban_task
-from app.organization.kanban.infrastructure.repository import SqlAlchemyTenantKanbanRepository
 from app.shared_kernel.domain.exceptions import ForbiddenRoleError, NotFoundError
+from app.shared_kernel.domain.ports import NotificationHubPort
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
-from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
 
 
 class TenantKanbanApplicationService:
-    def __init__(self, repo: SqlAlchemyTenantKanbanRepository | None = None) -> None:
-        self._repo = repo or SqlAlchemyTenantKanbanRepository()
+    def __init__(
+        self,
+        repo: TenantKanbanRepositoryPort,
+        *,
+        notifications: NotificationHubPort,
+    ) -> None:
+        self._repo = repo
+        self._notifications = notifications
 
     @staticmethod
     def _actor_role_str(principal: AuthPrincipal, ctx: CompanyContext) -> str:
@@ -76,7 +82,7 @@ class TenantKanbanApplicationService:
             due_date=due_date,
             tags=tags,
         )
-        notification_hub.publish_tenant(
+        self._notifications.publish_tenant(
             ctx.slug,
             "kanban.task_created",
             f"New Kanban Task {task['task_number']}",
@@ -148,7 +154,7 @@ class TenantKanbanApplicationService:
         if not changed:
             return task
 
-        notification_hub.publish_tenant(
+        self._notifications.publish_tenant(
             ctx.slug,
             "kanban.task_updated",
             f"Kanban Task {task['task_number']} Updated",
@@ -191,7 +197,7 @@ class TenantKanbanApplicationService:
     ) -> dict[str, Any]:
         task, comment = self._repo.add_comment(ctx, task_id, principal=principal, body=body)
         preview = body if len(body) <= 120 else f"{body[:117]}..."
-        notification_hub.publish_tenant(
+        self._notifications.publish_tenant(
             ctx.slug,
             "kanban.task_commented",
             f"Comment on {task['task_number']}",

@@ -4,14 +4,14 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, File, Header, Response, UploadFile
 
-from app.organization.workspace.application.service import WorkspaceApplicationService
 from app.organization.workspace.presentation.schemas import WorkspaceUiUpdateRequest
 from app.organization.workspace.presentation.validators import validate_workspace_layout_payload
+from app.organization.workspace.wiring import build_workspace_service
 from app.shared_kernel.domain.constants import Permission
 from app.shared_kernel.domain.exceptions import DomainError
+from app.shared_kernel.domain.ports import CloudServicesPort
+from app.shared_kernel.domain.rules import MAX_LOGO_BYTES
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
-from app.shared_kernel.infrastructure.cloud.factory import CloudServices
-from app.shared_kernel.infrastructure.security.sanitizers import MAX_LOGO_BYTES
 from app.shared_kernel.presentation.dependencies import (
     get_cloud_services,
     get_company_context,
@@ -43,11 +43,11 @@ def public_company_portal(
     lang: str | None = None,
     accept_language: str | None = Header(default=None, alias="Accept-Language"),
     ctx: CompanyContext = Depends(get_company_context),
-    cloud: CloudServices = Depends(get_cloud_services),
+    cloud: CloudServicesPort = Depends(get_cloud_services),
 ) -> dict[str, Any]:
     """Unified public company portal combining enabled modules (Commerce + Blog + Paid Lookup)."""
     try:
-        return WorkspaceApplicationService().get_public_portal(
+        return build_workspace_service().get_public_portal(
             ctx,
             cloud_provider=cloud.provider,
             category=category,
@@ -67,11 +67,11 @@ def public_homepage_portal(
     lang: str | None = None,
     accept_language: str | None = Header(default=None, alias="Accept-Language"),
     ctx: CompanyContext = Depends(get_company_context),
-    cloud: CloudServices = Depends(get_cloud_services),
+    cloud: CloudServicesPort = Depends(get_cloud_services),
 ) -> dict[str, Any]:
     """Public homepage portal sliced to workspace showcase limits with bilingual resolution."""
     try:
-        return WorkspaceApplicationService().get_public_portal(
+        return build_workspace_service().get_public_portal(
             ctx,
             cloud_provider=cloud.provider,
             category=category,
@@ -90,11 +90,11 @@ def get_public_custom_page(
     lang: str | None = None,
     accept_language: str | None = Header(default=None, alias="Accept-Language"),
     ctx: CompanyContext = Depends(get_company_context),
-    cloud: CloudServices = Depends(get_cloud_services),
+    cloud: CloudServicesPort = Depends(get_cloud_services),
 ) -> dict[str, Any]:
     """Public SSR bundle for a tenant-isolated published custom storefront page."""
     try:
-        return WorkspaceApplicationService().get_public_custom_page(
+        return build_workspace_service().get_public_custom_page(
             ctx,
             slug,
             cloud_provider=cloud.provider,
@@ -110,7 +110,7 @@ def get_public_sitemap_data(
     ctx: CompanyContext = Depends(get_company_context),
 ) -> dict[str, Any]:
     try:
-        return WorkspaceApplicationService().get_sitemap_data(ctx)
+        return build_workspace_service().get_sitemap_data(ctx)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -118,10 +118,10 @@ def get_public_sitemap_data(
 @router.get("/api/public/workspace/logo")
 def get_public_workspace_logo(
     ctx: CompanyContext = Depends(get_company_context_with_query),
-    cloud: CloudServices = Depends(get_cloud_services),
+    cloud: CloudServicesPort = Depends(get_cloud_services),
 ) -> Response:
     try:
-        raw_bytes, content_type = WorkspaceApplicationService().get_logo(ctx, cloud)
+        raw_bytes, content_type = build_workspace_service().get_logo(ctx, cloud)
         return Response(
             content=raw_bytes,
             media_type=content_type,
@@ -142,7 +142,7 @@ def get_admin_layout(
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.DASHBOARD_VIEW)),
 ) -> dict[str, Any]:
     try:
-        return WorkspaceApplicationService().get_layout(ctx)
+        return build_workspace_service().get_layout(ctx)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -160,7 +160,7 @@ def update_admin_layout(
         raw_payload.pop(field_name, None)
     try:
         validated = validate_workspace_layout_payload(raw_payload)
-        return WorkspaceApplicationService().update_layout(
+        return build_workspace_service().update_layout(
             ctx,
             validated,
             actor_email=principal.email,
@@ -175,11 +175,11 @@ async def upload_workspace_logo(
     file: UploadFile = File(...),
     ctx: CompanyContext = Depends(get_company_context),
     principal: AuthPrincipal = Depends(require_company_permission(Permission.LAYOUT_WRITE)),
-    cloud: CloudServices = Depends(get_cloud_services),
+    cloud: CloudServicesPort = Depends(get_cloud_services),
 ) -> dict[str, Any]:
     raw_bytes = await file.read(MAX_LOGO_BYTES + 1)
     try:
-        return WorkspaceApplicationService().upload_logo(
+        return build_workspace_service().upload_logo(
             ctx,
             principal,
             raw_bytes,

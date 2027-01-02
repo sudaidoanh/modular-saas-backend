@@ -5,21 +5,27 @@ from typing import Any
 from uuid import UUID
 
 from app.organization.audit.public import record_audit_event
-from app.organization.maintenance.infrastructure.repository import (
-    SqlAlchemyMaintenanceRepository,
+from app.organization.maintenance.domain.ports import MaintenanceRepositoryPort
+from app.organization.maintenance.domain.rules import (
+    validate_maintenance_ttl_days,
+    validate_maintenance_ttl_hours,
+    validate_readonly_module_scope,
 )
 from app.shared_kernel.domain.constants import DEFAULT_TECH_TTL_DAYS, Permission
 from app.shared_kernel.domain.exceptions import AuthorizationError
+from app.shared_kernel.domain.ports import NotificationHubPort
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
-from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
 
 
 class MaintenanceApplicationService:
     def __init__(
         self,
-        repo: SqlAlchemyMaintenanceRepository | None = None,
+        repo: MaintenanceRepositoryPort,
+        *,
+        notifications: NotificationHubPort,
     ) -> None:
-        self._repo = repo or SqlAlchemyMaintenanceRepository()
+        self._repo = repo
+        self._notifications = notifications
 
     @staticmethod
     def _actor_role_str(principal: AuthPrincipal, ctx: CompanyContext) -> str:
@@ -40,12 +46,13 @@ class MaintenanceApplicationService:
         ttl_days: int = DEFAULT_TECH_TTL_DAYS,
         notes: str = "",
     ) -> dict[str, Any]:
+        valid_ttl = validate_maintenance_ttl_days(ttl_days)
         tech = self._repo.create_technician(
             ctx,
             email=email,
             full_name=full_name,
             password=password,
-            ttl_days=ttl_days,
+            ttl_days=valid_ttl,
             notes=notes,
         )
         record_audit_event(
@@ -61,7 +68,7 @@ class MaintenanceApplicationService:
                 "expires_at": tech["expires_at"],
             },
         )
-        notification_hub.publish_tenant(
+        self._notifications.publish_tenant(
             ctx.slug,
             "maintenance.tech_created",
             "Maintenance Technician Provisioned",
@@ -79,19 +86,20 @@ class MaintenanceApplicationService:
         *,
         ttl_days: int,
     ) -> dict[str, Any]:
-        tech = self._repo.update_technician_expiry(ctx, target_user_id, ttl_days)
+        valid_ttl = validate_maintenance_ttl_days(ttl_days)
+        tech = self._repo.update_technician_expiry(ctx, target_user_id, valid_ttl)
         exp_raw = tech.get("expires_at")
         if tech.get("is_expired") or tech.get("is_revoked"):
-            notification_hub.evict_user(str(target_user_id))
+            self._notifications.evict_user(str(target_user_id))
         elif isinstance(exp_raw, str):
             try:
                 exp_dt = datetime.fromisoformat(exp_raw)
                 if exp_dt.tzinfo is None:
                     exp_dt = exp_dt.replace(tzinfo=UTC)
                 if exp_dt <= datetime.now(UTC):
-                    notification_hub.evict_user(str(target_user_id))
+                    self._notifications.evict_user(str(target_user_id))
                 else:
-                    notification_hub.update_user_expiry(str(target_user_id), exp_dt)
+                    self._notifications.update_user_expiry(str(target_user_id), exp_dt)
             except ValueError:
                 pass
         record_audit_event(
@@ -112,7 +120,7 @@ class MaintenanceApplicationService:
         target_user_id: UUID,
     ) -> dict[str, Any]:
         tech = self._repo.revoke_technician(ctx, target_user_id)
-        notification_hub.evict_user(str(target_user_id))
+        self._notifications.evict_user(str(target_user_id))
         record_audit_event(
             ctx,
             actor_email=principal.email,
@@ -122,7 +130,7 @@ class MaintenanceApplicationService:
             resource_id=str(target_user_id),
             metadata={"email": tech["email"]},
         )
-        notification_hub.publish_tenant(
+        self._notifications.publish_tenant(
             ctx.slug,
             "maintenance.tech_revoked",
             "Maintenance Technician Revoked",
@@ -160,12 +168,16 @@ class MaintenanceApplicationService:
         reason: str,
         requested_duration_hours: int = 24,
     ) -> dict[str, Any]:
+        norm_module = validate_readonly_module_scope(module_code)
+        valid_hours = validate_maintenance_ttl_hours(
+            requested_duration_hours, field_name="requested_duration_hours"
+        )
         req = self._repo.create_access_request(
             ctx,
             principal=principal,
-            module_code=module_code,
+            module_code=norm_module,
             reason=reason,
-            requested_duration_hours=requested_duration_hours,
+            requested_duration_hours=valid_hours,
         )
         record_audit_event(
             ctx,
@@ -179,7 +191,7 @@ class MaintenanceApplicationService:
                 "requested_duration_hours": req["requested_duration_hours"],
             },
         )
-        notification_hub.publish_tenant(
+        self._notifications.publish_tenant(
             ctx.slug,
             "maintenance.access_requested",
             "Maintenance Trace Request",
@@ -205,12 +217,17 @@ class MaintenanceApplicationService:
         duration_hours: int | None = None,
         review_note: str = "",
     ) -> dict[str, Any]:
+        valid_duration = (
+            validate_maintenance_ttl_hours(duration_hours, field_name="duration_hours")
+            if duration_hours is not None
+            else None
+        )
         req = self._repo.review_access_request(
             ctx,
             request_id,
             approve=True,
             reviewer_email=principal.email,
-            duration_hours=duration_hours,
+            duration_hours=valid_duration,
             review_note=review_note,
         )
         record_audit_event(
@@ -226,7 +243,7 @@ class MaintenanceApplicationService:
                 "expires_at": req["expires_at"],
             },
         )
-        notification_hub.publish_tenant(
+        self._notifications.publish_tenant(
             ctx.slug,
             "maintenance.access_approved",
             "Maintenance Trace Approved",
@@ -271,7 +288,7 @@ class MaintenanceApplicationService:
                 "review_note": req["review_note"],
             },
         )
-        notification_hub.publish_tenant(
+        self._notifications.publish_tenant(
             ctx.slug,
             "maintenance.access_rejected",
             "Maintenance Trace Rejected",
@@ -310,7 +327,7 @@ class MaintenanceApplicationService:
                 "technician_email": req["technician_email"],
             },
         )
-        notification_hub.publish_tenant(
+        self._notifications.publish_tenant(
             ctx.slug,
             "maintenance.access_revoked",
             "Maintenance Trace Grant Revoked",
@@ -343,8 +360,9 @@ class MaintenanceApplicationService:
         *,
         limit: int = 50,
     ) -> dict[str, Any]:
-        grant = self._require_trace_grant(ctx, principal, module_code)
-        payload = self._repo.read_module_trace_data(ctx, module_code, limit=limit)
+        norm_module = validate_readonly_module_scope(module_code)
+        grant = self._require_trace_grant(ctx, principal, norm_module)
+        payload = self._repo.read_module_trace_data(ctx, norm_module, limit=limit)
         record_audit_event(
             ctx,
             actor_email=principal.email,
@@ -372,9 +390,10 @@ class MaintenanceApplicationService:
         limit: int = 50,
         request_id: str | None = None,
     ) -> dict[str, Any]:
-        grant = self._require_trace_grant(ctx, principal, module_code)
+        norm_module = validate_readonly_module_scope(module_code)
+        grant = self._require_trace_grant(ctx, principal, norm_module)
         payload = self._repo.read_module_trace_logs(
-            ctx, module_code, limit=limit, request_id=request_id
+            ctx, norm_module, limit=limit, request_id=request_id
         )
         record_audit_event(
             ctx,

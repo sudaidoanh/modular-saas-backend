@@ -16,11 +16,13 @@ from app.platform.support.public import (
     get_company_ticket_detail,
     list_company_tickets,
 )
+from app.shared_kernel.domain.ports import TransactionHandle
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.session import (
     company_read_only_session,
     company_session,
+    narrow_connection,
 )
 
 
@@ -44,8 +46,10 @@ class SqlAlchemyTenantMessagingRepository:
         self,
         ctx: CompanyContext,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> int:
+        sa_conn = narrow_connection(conn)
+
         def _query(active_conn: Connection) -> int:
             return int(
                 orm_session(active_conn).scalar(
@@ -54,8 +58,8 @@ class SqlAlchemyTenantMessagingRepository:
                 or 0
             )
 
-        if conn is not None:
-            return _query(conn)
+        if sa_conn is not None:
+            return _query(sa_conn)
         with company_read_only_session(ctx) as session_conn:
             return _query(session_conn)
 
