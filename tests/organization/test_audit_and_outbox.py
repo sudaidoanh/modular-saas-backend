@@ -736,7 +736,9 @@ def test_outbox_relay_handles_non_raising_delivered_false_and_dead_letters(
         failing_adapter = _NonRaisingFailedMailPort()
 
         # Attempt 1 -> pending, attempts == 1, last_error populated
-        r1 = outbox_repo.relay_pending_events(ctx, failing_adapter)
+        r1 = outbox_repo.relay_pending_events(
+            ctx, failing_adapter, retry_backoff_seconds=0, target_event_id=enqueued_id
+        )
         assert r1 == {"relayed_count": 0, "failed_count": 1, "dead_lettered_count": 0}
         pending_1, _ = outbox_repo.list_events_paginated(ctx, status="pending")
         row_1 = next(e for e in pending_1 if e["id"] == enqueued_id)
@@ -744,11 +746,15 @@ def test_outbox_relay_handles_non_raising_delivered_false_and_dead_letters(
         assert "SMTP connection refused" in row_1["last_error"]
 
         # Attempt 2 -> pending, attempts == 2
-        r2 = outbox_repo.relay_pending_events(ctx, failing_adapter)
+        r2 = outbox_repo.relay_pending_events(
+            ctx, failing_adapter, retry_backoff_seconds=0, target_event_id=enqueued_id
+        )
         assert r2 == {"relayed_count": 0, "failed_count": 1, "dead_lettered_count": 0}
 
         # Attempt 3 -> transitions to dead_lettered, attempts == 3
-        r3 = outbox_repo.relay_pending_events(ctx, failing_adapter)
+        r3 = outbox_repo.relay_pending_events(
+            ctx, failing_adapter, retry_backoff_seconds=0, target_event_id=enqueued_id
+        )
         assert r3 == {"relayed_count": 0, "failed_count": 0, "dead_lettered_count": 1}
         dlq_rows, _ = outbox_repo.list_events_paginated(ctx, status="dead_lettered")
         row_3 = next(e for e in dlq_rows if e["id"] == enqueued_id)
@@ -826,7 +832,9 @@ def test_outbox_relay_releases_db_transaction_during_smtp_io(client: TestClient)
                     observed_statuses.append(str(row["status"]))
                 return {"delivered": True, "to": to_email, "subject": subject}
 
-        summary = outbox_repo.relay_pending_events(ctx, _InspectingMailPort())
+        summary = outbox_repo.relay_pending_events(
+            ctx, _InspectingMailPort(), target_event_id=enqueued_id
+        )
         assert summary == {"relayed_count": 1, "failed_count": 0, "dead_lettered_count": 0}
         assert observed_statuses == ["processing"]
 
