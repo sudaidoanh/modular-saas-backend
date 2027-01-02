@@ -296,6 +296,13 @@ class SqlAlchemyBranchRepository:
         )
         try:
             with company_session(ctx) as conn:
+                conn.execute(
+                    select(
+                        func.pg_advisory_xact_lock(
+                            func.hashtextextended(f"branch_quota:{ctx.company_id}", 0)
+                        )
+                    )
+                )
                 db = orm_session(conn)
                 current_count = int(
                     db.scalar(
@@ -344,6 +351,13 @@ class SqlAlchemyBranchRepository:
             if data.get("is_active") is False:
                 self._assert_can_deactivate(conn, existing, branch_id)
             elif data.get("is_active") is True and not bool(existing.is_active):
+                conn.execute(
+                    select(
+                        func.pg_advisory_xact_lock(
+                            func.hashtextextended(f"branch_quota:{ctx.company_id}", 0)
+                        )
+                    )
+                )
                 active_count = int(
                     db.scalar(
                         select(func.count())

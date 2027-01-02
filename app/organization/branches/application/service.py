@@ -4,7 +4,6 @@ from typing import Any
 from uuid import UUID
 
 from app.organization.branches.domain.ports import BranchRepositoryPort
-from app.organization.branches.domain.rules import assert_branch_quota_available
 from app.shared_kernel.domain.value_objects import CompanyContext
 
 
@@ -36,20 +35,11 @@ class BranchApplicationService:
         return self._branches.get_branch(ctx, branch_id)
 
     def create_branch(self, ctx: CompanyContext, data: dict[str, Any]) -> dict[str, Any]:
-        active_count = self._branches.count_active_branches(ctx)
-        assert_branch_quota_available(active_count, ctx.max_branches, plan_code=ctx.plan_code)
         return self._branches.create_branch(ctx, data)
 
     def update_branch(
         self, ctx: CompanyContext, branch_id: UUID, data: dict[str, Any]
     ) -> dict[str, Any]:
-        if data.get("is_active") is True:
-            existing = self._branches.get_branch(ctx, branch_id)
-            if not bool(existing.get("is_active", False)):
-                active_count = self._branches.count_active_branches(ctx)
-                assert_branch_quota_available(
-                    active_count, ctx.max_branches, plan_code=ctx.plan_code
-                )
         return self._branches.update_branch(ctx, branch_id, data)
 
     def archive_branch(self, ctx: CompanyContext, branch_id: UUID) -> dict[str, Any]:

@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from app.organization.audit import application as audit_app_pkg
+from app.organization.audit.application import outbox_worker_cli
 from app.organization.audit.application.service import (
     AuditApplicationService,
     OutboxRelayApplicationService,
@@ -546,11 +547,14 @@ class _FakeRequestContext:
 class _FakeBranchRepo:
     def __init__(self, initial: list[dict[str, Any]] | None = None) -> None:
         self.branches: dict[UUID, dict[str, Any]] = {}
+        self.count_active_calls = 0
+        self.get_branch_calls = 0
         for item in initial or []:
             self.branches[UUID(str(item["id"]))] = dict(item)
 
     def get_branch(self, ctx: CompanyContext, branch_id: UUID) -> dict[str, Any]:
         _ = ctx
+        self.get_branch_calls += 1
         if branch_id not in self.branches:
             raise NotFoundError(f"Branch '{branch_id}' not found")
         return dict(self.branches[branch_id])
@@ -597,6 +601,7 @@ class _FakeBranchRepo:
         self, ctx: CompanyContext, *, conn: TransactionHandle | None = None
     ) -> int:
         _ = ctx, conn
+        self.count_active_calls += 1
         return sum(1 for b in self.branches.values() if b.get("is_active", True))
 
     def list_branches_paginated(
@@ -613,7 +618,8 @@ class _FakeBranchRepo:
         return vals, len(vals)
 
     def create_branch(self, ctx: CompanyContext, data: dict[str, Any]) -> dict[str, Any]:
-        _ = ctx
+        active_count = sum(1 for b in self.branches.values() if b.get("is_active", True))
+        assert_branch_quota_available(active_count, ctx.max_branches, plan_code=ctx.plan_code)
         bid = uuid4()
         rec = {"id": str(bid), "is_active": True, **data}
         self.branches[bid] = rec
@@ -622,8 +628,11 @@ class _FakeBranchRepo:
     def update_branch(
         self, ctx: CompanyContext, branch_id: UUID, data: dict[str, Any]
     ) -> dict[str, Any]:
-        _ = ctx
-        self.branches[branch_id] = {**self.branches[branch_id], **data}
+        existing = self.branches[branch_id]
+        if data.get("is_active") is True and not bool(existing.get("is_active", False)):
+            active_count = sum(1 for b in self.branches.values() if b.get("is_active", True))
+            assert_branch_quota_available(active_count, ctx.max_branches, plan_code=ctx.plan_code)
+        self.branches[branch_id] = {**existing, **data}
         return self.branches[branch_id]
 
     def archive_branch(self, ctx: CompanyContext, branch_id: UUID) -> dict[str, Any]:
@@ -674,7 +683,8 @@ def test_branches_quota_rule_and_pure_service() -> None:
             assert_branch_quota_available(bad_active, bad_max)
 
     ctx = _make_ctx(max_branches=2)
-    b1 = {"id": str(uuid4()), "code": "HQ", "name": "HQ", "is_active": True}
+    b1_id = uuid4()
+    b1 = {"id": str(b1_id), "code": "HQ", "name": "HQ", "is_active": True}
     b_inactive_id = uuid4()
     b_inactive = {
         "id": str(b_inactive_id),
@@ -685,17 +695,26 @@ def test_branches_quota_rule_and_pure_service() -> None:
     repo = _FakeBranchRepo([b1, b_inactive])
     svc = BranchApplicationService(repo)
 
-    # 1 active < max 2 -> succeeds
+    # 1 active < max 2 -> succeeds in a single repository call (no redundant pre-check queries)
     created = svc.create_branch(ctx, {"code": "B2", "name": "Branch 2"})
     assert created["code"] == "B2"
+    assert repo.count_active_calls == 0
+    assert repo.get_branch_calls == 0
 
-    # Now 2 active == max 2 -> create blocked by pure domain rule in service!
+    # Now 2 active == max 2 -> create blocked by pure domain quota rule
     with pytest.raises(ValidationError, match="Branch limit reached"):
         svc.create_branch(ctx, {"code": "B3", "name": "Branch 3"})
 
     # Reactivating archived branch when already at quota -> blocked!
     with pytest.raises(ValidationError, match="Branch limit reached"):
         svc.update_branch(ctx, b_inactive_id, {"is_active": True})
+
+    # Updating an ALREADY-active branch with is_active=True when at max quota STILL succeeds!
+    updated_active = svc.update_branch(ctx, b1_id, {"is_active": True, "name": "HQ Renamed"})
+    assert updated_active["name"] == "HQ Renamed"
+    assert updated_active["is_active"] is True
+    assert repo.count_active_calls == 0
+    assert repo.get_branch_calls == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1315,6 +1334,9 @@ def test_maintenance_domain_rules_and_pure_service(monkeypatch: pytest.MonkeyPat
         svc.create_access_request(
             ctx, tech, module_code="commerce", reason="debug", requested_duration_hours=9999
         )
+    for bad_approve_hours in [0, -2, True, MAX_MAINTENANCE_TTL_HOURS + 1]:
+        with pytest.raises(ValidationError):
+            svc.approve_access_request(ctx, owner, uuid4(), duration_hours=bad_approve_hours)
 
     # Revoke technician evicts active WS connections
     tech_uid = uuid4()
@@ -1568,6 +1590,31 @@ def test_audit_and_outbox_relay_pure_services(monkeypatch: pytest.MonkeyPatch) -
     assert "broken-co" in summary["errors"]
     assert "alpha-co" in req_ctx.bound_slugs
 
+    # CLI entrypoint delegates cleanly via wiring.build_outbox_relay_service
+    cli_calls: list[dict[str, Any]] = []
+
+    class _StubRelayService:
+        def run_cycle(self, *, max_batch: int, retry_backoff_seconds: int) -> dict[str, Any]:
+            cli_calls.append(
+                {"max_batch": max_batch, "retry_backoff_seconds": retry_backoff_seconds}
+            )
+            return {"companies_processed": 1, "totals": {"relayed_count": 3}, "errors": {}}
+
+    custom_mail = _FakeMailPort()
+    wired_mails: list[MailPort | None] = []
+
+    def _fake_builder(*, mail: MailPort | None = None) -> _StubRelayService:
+        wired_mails.append(mail)
+        return _StubRelayService()
+
+    monkeypatch.setattr(outbox_worker_cli, "build_outbox_relay_service", _fake_builder)
+    cli_res = outbox_worker_cli.run_outbox_relay_cycle(
+        mail=custom_mail, max_batch=25, retry_backoff_seconds=15
+    )
+    assert cli_res["totals"]["relayed_count"] == 3
+    assert wired_mails == [custom_mail]
+    assert cli_calls == [{"max_batch": 25, "retry_backoff_seconds": 15}]
+
 
 # ---------------------------------------------------------------------------
 # 7. Identity: Pure Domain Rules + Fake Repository
@@ -1801,6 +1848,19 @@ def test_identity_domain_rules_and_pure_service() -> None:
     )
     with pytest.raises(RateLimitError):
         blocked_svc.login("owner@pure-org.test", "secret")
+
+    # Platform admin rejected from tenant login
+    platform_repo = _FakeIdentityRepo(auth_user={"is_platform_admin": True, "memberships": {}})
+    platform_svc = IdentityApplicationService(
+        platform_repo,
+        rate_limiter=_FakeRateLimiter(allow=True),
+        settings=_FakeSettings(),
+        notifications=hub,
+    )
+    with pytest.raises(AuthorizationError, match="Platform accounts cannot sign in to tenant"):
+        platform_svc.login(
+            "super@platform.test", "secret", auth_realm="tenant", company_slug="pure-org"
+        )
 
     # Allowed login + invite emits audit/outbox + WS notification
     ok_svc = IdentityApplicationService(
