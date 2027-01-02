@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.11.0](https://github.com/sudaidoanh/modular-saas-backend/compare/v0.10.0...v0.11.0) (2027-01-02)
+
+
+### Features
+
+* **arch:** wave 1 shared kernel clean ports, pure domain sanitizers & module_wiring AST gate ([#33](https://github.com/sudaidoanh/modular-saas-backend/issues/33)) ([d1f7ca2](https://github.com/sudaidoanh/modular-saas-backend/commit/d1f7ca24c12c184972b343a511a7c7852dada976))
+* **arch:** wave 2 strict clean architecture (100% DIP, domain entities & wiring) for 7 business modules ([#34](https://github.com/sudaidoanh/modular-saas-backend/issues/34)) ([f59e630](https://github.com/sudaidoanh/modular-saas-backend/commit/f59e630d1f1b1aaa28c4279a29e02d2d2f2e0d13))
+* **arch:** wave 3 strict clean architecture (100% DIP, domain rules & wiring) for 9 organization contexts ([#35](https://github.com/sudaidoanh/modular-saas-backend/issues/35)) ([415aaf0](https://github.com/sudaidoanh/modular-saas-backend/commit/415aaf0fa5772472c45247f2d05d2258214acf12))
+* **arch:** wave 4 platform strict clean architecture, global ARCH504/ARCH802/ARCH905 lock & docs ([#36](https://github.com/sudaidoanh/modular-saas-backend/issues/36)) ([0744798](https://github.com/sudaidoanh/modular-saas-backend/commit/07447984bca8a92f0d398fe28c709638c923c5f4))
+* **perf:** integrate Redis TTL cache, atomic Lua rate limiter & multi-node WS Pub/Sub ([#30](https://github.com/sudaidoanh/modular-saas-backend/issues/30)) ([d84a348](https://github.com/sudaidoanh/modular-saas-backend/commit/d84a3484e57cc96dccf2503aac2789fb7f2b8790))
+* **perf:** thread-safe LocalQueueAdapter, configurable DB pools & read/write replica routing ([#29](https://github.com/sudaidoanh/modular-saas-backend/issues/29)) ([89f5a22](https://github.com/sudaidoanh/modular-saas-backend/commit/89f5a22d8607f0853e7a098af5ca5737b2c6756d))
+
+
+### Bug Fixes
+
+* **docs:** fix Mermaid syntax in PROJECT_OVERVIEW_VISUAL, remove angle-bracket tags & fix cross-repo GitHub URL ([#39](https://github.com/sudaidoanh/modular-saas-backend/issues/39)) ([ebc9af4](https://github.com/sudaidoanh/modular-saas-backend/commit/ebc9af459ce6a8aababc76931d29d757a3b2bf57))
+* **multiworker:** serialize startup bootstrap lock, cross-process file locks & Redis queue adapter ([#32](https://github.com/sudaidoanh/modular-saas-backend/issues/32)) ([6e7af5c](https://github.com/sudaidoanh/modular-saas-backend/commit/6e7af5cfc6d6994bfff59f4a77c6bcc24c2e9508))
+
+
+### Documentation
+
+* add human-friendly mind map & system block diagrams to README and visual guide ([#37](https://github.com/sudaidoanh/modular-saas-backend/issues/37)) ([e8561ff](https://github.com/sudaidoanh/modular-saas-backend/commit/e8561ff26250ba1a6d4dcb9ddc4b240fbb227bdb))
+* add performance benchmarks (4 vCPU / 8 GB RAM) and 4 ADRs ([#40](https://github.com/sudaidoanh/modular-saas-backend/issues/40)) ([7ae8823](https://github.com/sudaidoanh/modular-saas-backend/commit/7ae882380ac48d3faddd87ddbaa2226e6a95a293))
+* streamline README for 30s portfolio scan & extract operations guide ([#38](https://github.com/sudaidoanh/modular-saas-backend/issues/38)) ([3bc7db4](https://github.com/sudaidoanh/modular-saas-backend/commit/3bc7db497967f01ad690188043ab0d63635631d3))
+
 ## [0.10.0](https://github.com/sudaidoanh/modular-saas-backend/compare/v0.9.0...v0.10.0) (2026-12-31)
 
 
