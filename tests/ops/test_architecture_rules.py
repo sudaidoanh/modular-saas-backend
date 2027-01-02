@@ -1216,6 +1216,70 @@ def test_bootstrap_seed_orm_idempotent_and_preserves_force_rls() -> None:
         assert len(proof["layer_3_force_rls"]["tables"]) >= min_tables
 
 
+def test_arch504_arch802_and_strict_arch905_global_lock_across_all_tiers(tmp_path: Path) -> None:
+    """Global Wave 4 lock: ARCH504, ARCH802, and strict ARCH905 apply to 100% of app/."""
+    # 1. ARCH504 active across modules, organization, and platform by default (zero allowlist)
+    for app_rel in (
+        "app/modules/commerce/application/service.py",
+        "app/organization/workspace/application/service.py",
+        "app/platform/application/service.py",
+        "app/platform/billing/application/service.py",
+        "app/platform/payments/application/use_cases.py",
+        "app/platform/support/application/service.py",
+    ):
+        for snippet in (
+            "from app.shared_kernel.infrastructure.config import get_settings\n",
+            "from app.shared_kernel.wiring import get_mail_port\n",
+            "from ..infrastructure.repository import Repo\n",
+            "from ..wiring import build_service\n",
+        ):
+            bad = _write(tmp_path, app_rel, snippet)
+            assert "ARCH504" in _rules(scan_file(bad, app_rel)), (
+                f"Expected ARCH504 in {app_rel} for:\n{snippet}"
+            )
+
+    # 2. ARCH802 active on module_wiring across every tier including DB package & wildcard bypasses
+    for wiring_rel in (
+        "app/shared_kernel/wiring.py",
+        "app/modules/commerce/wiring.py",
+        "app/organization/audit/wiring.py",
+        "app/platform/wiring.py",
+        "app/platform/billing/wiring.py",
+    ):
+        for snippet in (
+            "from app.shared_kernel.infrastructure import db\n",
+            "import app.shared_kernel.infrastructure.db\n",
+            "from app.shared_kernel.infrastructure.db import *\n",
+            "from app.shared_kernel.infrastructure import *\n",
+            "from sqlalchemy import Connection\n",
+            "class SneakyAdapter:\n    pass\n",
+        ):
+            bad = _write(tmp_path, wiring_rel, snippet)
+            assert "ARCH802" in _rules(scan_file(bad, wiring_rel)), (
+                f"Expected ARCH802 in {wiring_rel} for:\n{snippet}"
+            )
+
+    # 3. Strict ARCH905 (zero sqlalchemy / shared_kernel.infrastructure.db) across all 3 tiers
+    for pub_rel in (
+        "app/modules/commerce/public.py",
+        "app/organization/branches/public.py",
+        "app/platform/plans/public.py",
+        "app/platform/companies/public.py",
+        "app/platform/billing/public.py",
+        "app/platform/payments/public.py",
+        "app/platform/support/public.py",
+    ):
+        for snippet in (
+            "from sqlalchemy import Connection\n",
+            "import sqlalchemy\n",
+            "from app.shared_kernel.infrastructure.db.session import control_session\n",
+        ):
+            bad = _write(tmp_path, pub_rel, snippet)
+            assert "ARCH905" in _rules(scan_file(bad, pub_rel)), (
+                f"Expected strict ARCH905 in {pub_rel} for:\n{snippet}"
+            )
+
+
 def test_full_app_tree_passes_architecture_scanner() -> None:
     scanned_files = collect_files(REPO_ROOT)
     assert len(scanned_files) >= 70, f"Expected >= 70 app files, scanned {len(scanned_files)}"

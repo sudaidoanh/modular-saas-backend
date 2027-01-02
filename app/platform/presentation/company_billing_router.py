@@ -6,8 +6,8 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Header, Response
 from fastapi.responses import HTMLResponse
 
-from app.platform.application.service import PlatformApplicationService
 from app.platform.presentation.schemas import MonthlyCloseRequest
+from app.platform.wiring import build_platform_service
 from app.shared_kernel.domain.constants import Permission
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
@@ -30,7 +30,7 @@ def company_billing_overview(
     ctx: CompanyContext = Depends(get_company_context),
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.COMPANY_BILLING)),
 ) -> dict[str, Any]:
-    return PlatformApplicationService().get_company_billing_overview(ctx)
+    return build_platform_service().get_company_billing_overview(ctx)
 
 
 @router.post("/api/admin/billing/close-month")
@@ -49,7 +49,7 @@ def company_generate_monthly_invoice(
             "/api/admin/billing/close-month",
             payload,
             response,
-            lambda: PlatformApplicationService().generate_company_monthly_invoice(
+            lambda: build_platform_service().generate_company_monthly_invoice(
                 ctx, body.billing_month
             ),
             ctx=ctx,
@@ -66,7 +66,7 @@ def company_printable_commission_invoice(
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.COMPANY_BILLING)),
 ) -> HTMLResponse:
     try:
-        content = PlatformApplicationService().render_company_printable_invoice(ctx, invoice_id)
+        content = build_platform_service().render_company_printable_invoice(ctx, invoice_id)
         return HTMLResponse(
             content=content,
             headers={"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"},
@@ -85,7 +85,7 @@ def company_owner_pay_commission_invoice(
 ) -> dict[str, Any]:
     """Company Owner clicks Pay on the 1st-of-month 1% Commission Invoice."""
     try:
-        return PlatformApplicationService().pay_commission_invoice(ctx, invoice_id, gateway, mail)
+        return build_platform_service().pay_commission_invoice(ctx, invoice_id, gateway, mail)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -106,7 +106,7 @@ def company_subscribe_module(
             f"/api/admin/billing/modules/{module_code}/subscribe",
             {"module_code": module_code},
             response,
-            lambda: PlatformApplicationService().subscribe_company_module(ctx, module_code),
+            lambda: build_platform_service().subscribe_company_module(ctx, module_code),
             ctx=ctx,
             success_status=200,
         )
@@ -122,7 +122,7 @@ def company_cancel_module(
 ) -> dict[str, Any]:
     """Schedule a module for deletion with a 30-day soft-retention countdown."""
     try:
-        return PlatformApplicationService().cancel_company_module(ctx, module_code)
+        return build_platform_service().cancel_company_module(ctx, module_code)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -135,7 +135,7 @@ def company_restore_module(
 ) -> dict[str, Any]:
     """Cancel pending deletion and restore a module before its retention window expires."""
     try:
-        return PlatformApplicationService().restore_company_module(ctx, module_code)
+        return build_platform_service().restore_company_module(ctx, module_code)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -147,7 +147,7 @@ def company_cancel_plan(
 ) -> dict[str, Any]:
     """Schedule workspace plan cancellation with a 30-day soft-retention countdown."""
     try:
-        return PlatformApplicationService().cancel_company_plan(ctx)
+        return build_platform_service().cancel_company_plan(ctx)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -159,6 +159,6 @@ def company_restore_plan(
 ) -> dict[str, Any]:
     """Restore a workspace plan that is pending deletion before retention expiry."""
     try:
-        return PlatformApplicationService().restore_company_plan(ctx)
+        return build_platform_service().restore_company_plan(ctx)
     except DomainError as exc:
         raise_http_from_domain(exc)

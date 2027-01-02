@@ -18,28 +18,55 @@ from app.shared_kernel.domain.exceptions import (
     AuthorizationError,
     NotFoundError,
 )
-from app.shared_kernel.domain.ports import MailPort, PaymentGatewayPort
+from app.shared_kernel.domain.ports import (
+    AppSettingsPort,
+    MailPort,
+    MigrationRunnerPort,
+    NotificationHubPort,
+    OutboxQueueMetricsPort,
+    PaymentGatewayPort,
+    PrincipalRepositoryPort,
+    TokenServicePort,
+)
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
-from app.shared_kernel.infrastructure.config import get_settings
-from app.shared_kernel.infrastructure.db.migrations import (
-    get_migration_status,
-    run_control_migrations,
-)
-from app.shared_kernel.infrastructure.realtime.dynamic_outbox_queue import dynamic_outbox_queue
-from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
-from app.shared_kernel.infrastructure.security.jwt_service import decode_access_token
-from app.shared_kernel.infrastructure.security.principal_repository import (
-    SqlAlchemyPrincipalRepository,
-)
 
 
 class PlatformApplicationService:
-    def get_public_directory(self, cloud_provider: str, mailpit_ui_url: str) -> dict[str, Any]:
+    def __init__(
+        self,
+        *,
+        settings: AppSettingsPort,
+        migrations: MigrationRunnerPort,
+        outbox_queue: OutboxQueueMetricsPort,
+        notification_hub: NotificationHubPort,
+        token_service: TokenServicePort,
+        principals: PrincipalRepositoryPort,
+        payment_gateway: PaymentGatewayPort,
+        mail: MailPort,
+    ) -> None:
+        self._settings = settings
+        self._migrations = migrations
+        self._outbox_queue = outbox_queue
+        self._notification_hub = notification_hub
+        self._token_service = token_service
+        self._principals = principals
+        self._payment_gateway = payment_gateway
+        self._mail = mail
+
+    def get_public_directory(
+        self,
+        cloud_provider: str | None = None,
+        mailpit_ui_url: str | None = None,
+    ) -> dict[str, Any]:
         return {
             "plans": plans_public.list_plans(),
             "companies": companies_public.list_companies_with_subscriptions(),
-            "cloud_provider": cloud_provider,
-            "mailpit_ui_url": mailpit_ui_url,
+            "cloud_provider": (
+                cloud_provider if cloud_provider is not None else self._settings.cloud_provider
+            ),
+            "mailpit_ui_url": (
+                mailpit_ui_url if mailpit_ui_url is not None else self._settings.mailpit_ui_url
+            ),
         }
 
     def get_platform_overview(self, cloud_provider: str) -> dict[str, Any]:
@@ -101,7 +128,7 @@ class PlatformApplicationService:
             "enabled_modules": sorted(m.value for m in ctx.enabled_modules),
             "version_lock": 1,
         }
-        notification_hub.publish_platform(
+        self._notification_hub.publish_platform(
             "company.provisioned",
             "Company Provisioned",
             f"Provisioned tenant workspace '{ctx.name}' ({ctx.slug}) on plan '{ctx.plan_code}'.",
@@ -125,7 +152,7 @@ class PlatformApplicationService:
         )
         new_status = str(result.get("status", status))
         slug = str(result.get("slug", company_id))
-        notification_hub.publish_platform(
+        self._notification_hub.publish_platform(
             "company.status_changed",
             "Company Status Updated",
             f"Tenant '{slug}' status changed to '{new_status}'.",
@@ -143,7 +170,7 @@ class PlatformApplicationService:
 
     def trigger_monthly_close(self, billing_month: str | None) -> dict[str, Any]:
         invoices = billing_public.close_month_for_all_companies(billing_month)
-        notification_hub.publish_platform(
+        self._notification_hub.publish_platform(
             "billing.monthly_close",
             "Monthly Billing Close Completed",
             (
@@ -163,11 +190,11 @@ class PlatformApplicationService:
         return {"overdue_count": len(rows), "invoices": rows}
 
     def get_migrations_status(self) -> dict[str, Any]:
-        return get_migration_status()
+        return self._migrations.get_migration_status()
 
     def run_migrations(self) -> dict[str, Any]:
         """Platform Admin runs control-plane (public) migrations ONLY — never tenant DDL."""
-        return run_control_migrations()
+        return self._migrations.run_control_migrations()
 
     def get_company_billing_overview(self, ctx: CompanyContext) -> dict[str, Any]:
         data = billing_public.list_company_billing(ctx.company_id)
@@ -191,8 +218,8 @@ class PlatformApplicationService:
     def authenticate_ws_principal(self, token: str | None) -> AuthPrincipal:
         if not token or not token.strip():
             raise AuthenticationError("Missing authentication token")
-        decoded = decode_access_token(token.strip())
-        principal = SqlAlchemyPrincipalRepository().load_principal(decoded.user_id)
+        decoded = self._token_service.decode_access_token(token.strip())
+        principal = self._principals.load_principal(decoded.user_id)
         if principal is None:
             raise AuthenticationError("User account no longer exists")
         if decoded.realm != principal.realm:
@@ -203,8 +230,8 @@ class PlatformApplicationService:
 
     def get_outbox_queue_telemetry(self) -> dict[str, Any]:
         return {
-            **dynamic_outbox_queue.get_metrics(include_company_details=False),
-            "connections": notification_hub.connection_stats(),
+            **self._outbox_queue.get_metrics(include_company_details=False),
+            "connections": self._notification_hub.connection_stats(),
         }
 
     def list_platform_notifications(
@@ -215,18 +242,20 @@ class PlatformApplicationService:
         role: str | None = None,
     ) -> dict[str, Any]:
         return {
-            "unread_count": notification_hub.unread_count("platform", user_id=user_id, role=role),
-            "notifications": notification_hub.list_notifications(
+            "unread_count": self._notification_hub.unread_count(
+                "platform", user_id=user_id, role=role
+            ),
+            "notifications": self._notification_hub.list_notifications(
                 "platform", limit=limit, user_id=user_id, role=role
             ),
         }
 
     def mark_platform_notifications_read(self) -> dict[str, int]:
-        return {"marked_read": notification_hub.mark_all_read("platform")}
+        return {"marked_read": self._notification_hub.mark_all_read("platform")}
 
     def subscribe_company_module(self, ctx: CompanyContext, module_code: str) -> dict[str, Any]:
         result = companies_public.subscribe_module(ctx, module_code)
-        notification_hub.publish_tenant(
+        self._notification_hub.publish_tenant(
             ctx.slug,
             "module.subscribed",
             "Module Subscribed",
@@ -238,7 +267,7 @@ class PlatformApplicationService:
 
     def cancel_company_module(self, ctx: CompanyContext, module_code: str) -> dict[str, Any]:
         result = companies_public.cancel_module(ctx, module_code)
-        notification_hub.publish_tenant(
+        self._notification_hub.publish_tenant(
             ctx.slug,
             "module.cancelled",
             "Module Cancelled",
@@ -250,7 +279,7 @@ class PlatformApplicationService:
 
     def restore_company_module(self, ctx: CompanyContext, module_code: str) -> dict[str, Any]:
         result = companies_public.restore_module(ctx, module_code)
-        notification_hub.publish_tenant(
+        self._notification_hub.publish_tenant(
             ctx.slug,
             "module.restored",
             "Module Restored",
@@ -262,7 +291,7 @@ class PlatformApplicationService:
 
     def cancel_company_plan(self, ctx: CompanyContext) -> dict[str, Any]:
         result = companies_public.cancel_company_subscription(ctx)
-        notification_hub.publish_tenant(
+        self._notification_hub.publish_tenant(
             ctx.slug,
             "plan.cancelled",
             "Plan Cancelled",
@@ -274,7 +303,7 @@ class PlatformApplicationService:
 
     def restore_company_plan(self, ctx: CompanyContext) -> dict[str, Any]:
         result = companies_public.restore_company_subscription(ctx)
-        notification_hub.publish_tenant(
+        self._notification_hub.publish_tenant(
             ctx.slug,
             "plan.restored",
             "Plan Restored",
@@ -300,23 +329,31 @@ class PlatformApplicationService:
         ctx: CompanyContext,
         raw_body: bytes,
         signature: str,
-        gateway: PaymentGatewayPort,
-        mail: MailPort,
+        gateway: PaymentGatewayPort | None = None,
+        mail: MailPort | None = None,
     ) -> dict[str, Any]:
-        return payments_public.process_unified_webhook(ctx, raw_body, signature, gateway, mail)
+        effective_gateway = gateway if gateway is not None else self._payment_gateway
+        effective_mail = mail if mail is not None else self._mail
+        return payments_public.process_unified_webhook(
+            ctx, raw_body, signature, effective_gateway, effective_mail
+        )
 
     def simulate_payment(
         self,
         ctx: CompanyContext,
         payload: dict[str, Any],
-        gateway: PaymentGatewayPort,
-        mail: MailPort,
+        gateway: PaymentGatewayPort | None = None,
+        mail: MailPort | None = None,
     ) -> dict[str, Any]:
-        if get_settings().environment.strip().lower() == "production":
+        if self._settings.environment.strip().lower() == "production":
             raise AuthorizationError("Sandbox payment simulation is disabled in production")
+        effective_gateway = gateway if gateway is not None else self._payment_gateway
+        effective_mail = mail if mail is not None else self._mail
         raw = json.dumps(payload).encode("utf-8")
-        sig = gateway.sign_webhook_payload(raw)
-        result = payments_public.process_unified_webhook(ctx, raw, sig, gateway, mail)
+        sig = effective_gateway.sign_webhook_payload(raw)
+        result = payments_public.process_unified_webhook(
+            ctx, raw, sig, effective_gateway, effective_mail
+        )
         result["hmac_signature_preview"] = f"{sig[:16]}...{sig[-8:]}"
         return result
 
@@ -324,9 +361,11 @@ class PlatformApplicationService:
         self,
         ctx: CompanyContext,
         invoice_id: UUID,
-        gateway: PaymentGatewayPort,
-        mail: MailPort,
+        gateway: PaymentGatewayPort | None = None,
+        mail: MailPort | None = None,
     ) -> dict[str, Any]:
+        effective_gateway = gateway if gateway is not None else self._payment_gateway
+        effective_mail = mail if mail is not None else self._mail
         payload = {
             "flow_type": "commission_invoice",
             "reference_id": str(invoice_id),
@@ -335,5 +374,7 @@ class PlatformApplicationService:
             "idempotency_key": f"comm-pay-{invoice_id}",
         }
         raw = json.dumps(payload).encode("utf-8")
-        sig = gateway.sign_webhook_payload(raw)
-        return payments_public.process_unified_webhook(ctx, raw, sig, gateway, mail)
+        sig = effective_gateway.sign_webhook_payload(raw)
+        return payments_public.process_unified_webhook(
+            ctx, raw, sig, effective_gateway, effective_mail
+        )

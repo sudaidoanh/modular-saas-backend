@@ -6,9 +6,17 @@ from datetime import UTC, date, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import Connection, func, insert, select, update
+from sqlalchemy import func, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
+from app.platform.billing.domain.rules import (
+    calculate_commission_cents,
+    calculate_signed_accrual,
+    compute_invoice_totals,
+    current_billing_month,
+    first_day_of_next_month,
+    resolve_invoice_total_due_cents,
+)
 from app.platform.billing.infrastructure.models import (
     CommissionAccrualModel,
     MonthlyCommissionInvoiceModel,
@@ -21,28 +29,21 @@ from app.platform.companies.public import (
 from app.platform.plans.public import get_plans_map
 from app.shared_kernel.domain.constants import PLATFORM_COMMISSION_RATE_BPS
 from app.shared_kernel.domain.exceptions import NotFoundError, ValidationError
+from app.shared_kernel.domain.ports import TransactionHandle
 from app.shared_kernel.infrastructure.db.orm import orm_session
-from app.shared_kernel.infrastructure.db.session import control_read_session, control_session
+from app.shared_kernel.infrastructure.db.session import (
+    control_read_session,
+    control_session,
+    narrow_connection,
+)
 
-
-def current_billing_month() -> str:
-    return datetime.now(UTC).strftime("%Y-%m")
-
-
-def first_day_of_next_month(billing_month: str) -> date:
-    """Due date for monthly 1% GMV commission is always the 1st of the following month."""
-    year_s, month_s = billing_month.split("-")
-    year, month = int(year_s), int(month_s)
-    if month == 12:
-        return date(year + 1, 1, 1)
-    return date(year, month + 1, 1)
-
-
-def calculate_commission_cents(
-    amount_cents: int, rate_bps: int = PLATFORM_COMMISSION_RATE_BPS
-) -> int:
-    """Calculate exact 1% (100 bps) platform fee using banker-safe integer rounding."""
-    return round(amount_cents * rate_bps / 10_000)
+__all__ = [
+    "SqlAlchemyBillingRepository",
+    "calculate_commission_cents",
+    "current_billing_month",
+    "first_day_of_next_month",
+    "serialize_invoice_model",
+]
 
 
 def _format_usd(cents: int) -> str:
@@ -55,7 +56,12 @@ def serialize_invoice_model(inv: MonthlyCommissionInvoiceModel) -> dict[str, Any
     modules_fee = int(inv.modules_fee_cents or 0)
     commission_due = int(inv.commission_due_cents)
     raw_total = int(inv.total_due_cents or 0)
-    total_due = raw_total if raw_total > 0 else (plan_fee + modules_fee + commission_due)
+    total_due = resolve_invoice_total_due_cents(
+        plan_fee_cents=plan_fee,
+        modules_fee_cents=modules_fee,
+        commission_due_cents=commission_due,
+        stored_total_due_cents=raw_total,
+    )
     return {
         "id": str(inv.id),
         "invoice_number": str(inv.invoice_number),
@@ -94,9 +100,9 @@ class SqlAlchemyBillingRepository:
         billing_month: str | None = None,
     ) -> dict[str, Any]:
         month = billing_month or current_billing_month()
-        sign = -1 if entry_type == "refund_reversal" else 1
-        signed_gross = sign * abs(gross_amount_cents)
-        signed_commission = sign * calculate_commission_cents(abs(gross_amount_cents))
+        signed_gross, signed_commission = calculate_signed_accrual(
+            entry_type, gross_amount_cents, PLATFORM_COMMISSION_RATE_BPS
+        )
         accrual_id = uuid4()
 
         with control_session() as conn:
@@ -146,8 +152,7 @@ class SqlAlchemyBillingRepository:
                 for a in accruals
                 if str(a.entry_type) == "refund_reversal"
             )
-            net_sales = max(gross_sales - refunds, 0)
-            commission_due = max(sum(int(a.commission_cents) for a in accruals), 0)
+            accrued_commission = max(sum(int(a.commission_cents) for a in accruals), 0)
 
             branch_map: dict[str, dict[str, Any]] = {}
             for a in accruals:
@@ -181,7 +186,17 @@ class SqlAlchemyBillingRepository:
                 module_breakdown = []
 
             modules_fee_cents = sum(int(m["effective_price_cents"]) for m in module_breakdown)
-            total_due_cents = plan_fee_cents + modules_fee_cents + commission_due
+            totals = compute_invoice_totals(
+                plan_fee_cents=plan_fee_cents,
+                modules_fee_cents=modules_fee_cents,
+                gross_sales_cents=gross_sales,
+                refunds_cents=refunds,
+                commission_rate_bps=PLATFORM_COMMISSION_RATE_BPS,
+                commission_due_override_cents=accrued_commission,
+            )
+            net_sales = totals.net_sales_cents
+            commission_due = totals.commission_due_cents
+            total_due_cents = totals.total_due_cents
 
             existing = db.scalar(
                 select(MonthlyCommissionInvoiceModel).where(
@@ -258,8 +273,11 @@ class SqlAlchemyBillingRepository:
             )
             return self.get_invoice(inv_id, conn=conn)
 
-    def get_invoice(self, invoice_id: UUID, *, conn: Connection | None = None) -> dict[str, Any]:
-        cm = nullcontext(conn) if conn is not None else control_read_session()
+    def get_invoice(
+        self, invoice_id: UUID, *, conn: TransactionHandle | None = None
+    ) -> dict[str, Any]:
+        sa_conn = narrow_connection(conn)
+        cm = nullcontext(sa_conn) if sa_conn is not None else control_read_session()
         with cm as active_conn:
             inv = orm_session(active_conn).scalar(
                 select(MonthlyCommissionInvoiceModel).where(

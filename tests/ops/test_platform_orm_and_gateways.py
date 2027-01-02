@@ -16,7 +16,6 @@ from app.modules.commerce import public as commerce_public
 from app.modules.lookup import public as lookup_public
 from app.organization.branches import public as branches_public
 from app.organization.workspace import public as workspace_public
-from app.platform.application.service import PlatformApplicationService
 from app.platform.billing import public as billing_public
 from app.platform.billing.infrastructure.models import MonthlyCommissionInvoiceModel
 from app.platform.companies import public as companies_public
@@ -28,6 +27,7 @@ from app.platform.support.infrastructure.models import (
     SupportTicketMessageModel,
     SupportTicketModel,
 )
+from app.platform.wiring import build_platform_service
 from app.shared_kernel.domain.constants import Role
 from app.shared_kernel.domain.exceptions import ValidationError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext, MembershipClaim
@@ -469,7 +469,7 @@ def test_platform_service_provision_company_uses_public_gateways_only() -> None:
     company_id: UUID | None = None
     schema_name: str | None = None
     try:
-        res = PlatformApplicationService().provision_company(
+        res = build_platform_service().provision_company(
             slug=slug,
             name=f"Wave2 Provisioned {slug}",
             industry="retail",

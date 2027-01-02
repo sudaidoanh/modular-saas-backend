@@ -289,6 +289,10 @@ def test_arch802_module_wiring_rejects_frameworks_classes_db_calls_and_line_limi
         "from app.shared_kernel.infrastructure.db.engine import get_app_engine\n",
         "from app.shared_kernel.infrastructure.db import session\n",
         "from app.shared_kernel.infrastructure.db import engine\n",
+        "from app.shared_kernel.infrastructure import db\n",
+        "import app.shared_kernel.infrastructure.db\n",
+        "from app.shared_kernel.infrastructure.db import *\n",
+        "from app.shared_kernel.infrastructure import *\n",
         "def f() -> None:\n    text('SELECT 1')\n",
         "def f(conn: object) -> None:\n    conn.exec_driver_sql('SELECT 1')\n",
         "def f(ctx: object) -> None:\n    company_session(ctx)\n",
@@ -366,48 +370,45 @@ def test_module_wiring_respects_arch901_arch902_and_arch903(tmp_path: Path) -> N
     assert "ARCH903" in sk_boot_rules
 
 
-def test_arch504_application_forbids_infrastructure_and_wiring_when_opted_in(
+def test_arch504_application_forbids_infrastructure_and_wiring_globally(
     tmp_path: Path,
 ) -> None:
-    rel = "app/modules/commerce/application/service.py"
-    strict_prefixes = ("app/modules/",)
-
-    clean = _write(
-        tmp_path,
-        rel,
-        (
-            "from __future__ import annotations\n"
-            "from app.modules.commerce.domain.ports import OrderRepositoryPort\n"
-            "from app.modules.commerce.domain.rules import wiring\n"
-            "from app.modules.inventory import public as inventory_public\n"
-            "from app.shared_kernel.domain.ports import CacheServicePort\n"
-            "from app.shared_kernel.domain.rules import sanitize_csv_cell\n"
-            "_ = wiring\n"
-        ),
-    )
-    assert scan_file(clean, rel, strict_clean_app_prefixes=strict_prefixes) == []
-
-    forbidden_snippets = [
-        "from app.modules.commerce.infrastructure.repository import SqlAlchemyOrderRepo\n",
-        "from app.shared_kernel.infrastructure.config import get_settings\n",
-        "from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub\n",
-        "import app.shared_kernel.infrastructure.cache.cache_service\n",
-        "from ..infrastructure.repository import SqlAlchemyOrderRepo\n",
-        "from .. import infrastructure\n",
-        "from .. import wiring\n",
-        "from ..wiring import build_commerce_service\n",
-        "from app.shared_kernel.infrastructure.security.sanitizers import *\n",
-        "from app.modules.commerce.wiring import build_commerce_service\n",
-    ]
-    for snippet in forbidden_snippets:
-        bad = _write(tmp_path, rel, snippet)
-        assert "ARCH504" in _rules(
-            scan_file(bad, rel, strict_clean_app_prefixes=strict_prefixes)
-        ), f"Expected ARCH504 for:\n{snippet}"
-        # Not enforced when prefix does not match (staged Waves 1-3 rollout)
-        assert "ARCH504" not in _rules(
-            scan_file(bad, rel, strict_clean_app_prefixes=("app/platform/",))
+    for rel in (
+        "app/modules/commerce/application/service.py",
+        "app/organization/branches/application/service.py",
+        "app/platform/application/service.py",
+        "app/platform/payments/application/use_cases.py",
+        "app/platform/support/application/service.py",
+    ):
+        clean = _write(
+            tmp_path,
+            rel,
+            (
+                "from __future__ import annotations\n"
+                "from app.modules.inventory import public as inventory_public\n"
+                "from app.shared_kernel.domain.ports import CacheServicePort\n"
+                "from app.shared_kernel.domain.rules import sanitize_csv_cell\n"
+                "_ = (inventory_public, CacheServicePort, sanitize_csv_cell)\n"
+            ),
         )
+        assert scan_file(clean, rel) == []
+
+        forbidden_snippets = [
+            "from app.shared_kernel.infrastructure.config import get_settings\n",
+            "from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub\n",
+            "import app.shared_kernel.infrastructure.cache.cache_service\n",
+            "from ..infrastructure.repository import SqlAlchemyRepo\n",
+            "from .. import infrastructure\n",
+            "from .. import wiring\n",
+            "from ..wiring import build_service\n",
+            "from app.shared_kernel.infrastructure.security.sanitizers import *\n",
+            "from app.shared_kernel.wiring import get_mail_port\n",
+        ]
+        for snippet in forbidden_snippets:
+            bad = _write(tmp_path, rel, snippet)
+            assert "ARCH504" in _rules(scan_file(bad, rel)), (
+                f"Expected global ARCH504 in {rel} for:\n{snippet}"
+            )
 
 
 def test_arch504_cli_allows_own_wiring_only_and_forbids_infra(tmp_path: Path) -> None:
@@ -425,105 +426,96 @@ def test_arch504_cli_allows_own_wiring_only_and_forbids_infra(tmp_path: Path) ->
         == APPLICATION_CLI_WIRING_ALLOWLIST
     )
 
-    cli_rel = "app/organization/audit/application/outbox_worker_cli.py"
-    strict_prefixes = ("app/organization/",)
-
-    own_wiring = _write(
-        tmp_path,
-        cli_rel,
+    for cli_rel, wiring_mod, factory_name in (
         (
-            "from __future__ import annotations\n"
-            "from app.organization.audit.wiring import build_outbox_relay_service\n"
-            "_ = build_outbox_relay_service\n"
+            "app/organization/audit/application/outbox_worker_cli.py",
+            "app.organization.audit.wiring",
+            "build_outbox_relay_service",
         ),
-    )
-    assert scan_file(own_wiring, cli_rel, strict_clean_app_prefixes=strict_prefixes) == []
+        (
+            "app/platform/billing/application/monthly_close_cli.py",
+            "app.platform.billing.wiring",
+            "build_monthly_close_service",
+        ),
+        (
+            "app/platform/billing/application/anniversary_billing_cli.py",
+            "app.platform.billing.wiring",
+            "build_anniversary_billing_service",
+        ),
+        (
+            "app/platform/billing/application/retention_worker_cli.py",
+            "app.platform.billing.wiring",
+            "build_retention_worker_service",
+        ),
+    ):
+        own_wiring = _write(
+            tmp_path,
+            cli_rel,
+            f"from __future__ import annotations\nfrom {wiring_mod} import {factory_name}\n",
+        )
+        assert scan_file(own_wiring, cli_rel) == []
 
-    # Relative own wiring `build_*` import is also allowed in an allowlisted CLI
-    rel_wiring = _write(
-        tmp_path,
-        cli_rel,
-        "from ..wiring import build_outbox_relay_service\n",
-    )
-    assert scan_file(rel_wiring, cli_rel, strict_clean_app_prefixes=strict_prefixes) == []
+        rel_wiring = _write(tmp_path, cli_rel, f"from ..wiring import {factory_name}\n")
+        assert scan_file(rel_wiring, cli_rel) == []
 
-    # Non-build_* imports, wildcard/module imports, cross-module wiring, and infra remain forbidden
-    for snippet in [
-        "from app.organization.audit.wiring import SqlAlchemyAuditRepository\n",
-        "from app.organization.audit.wiring import sk\n",
-        "from app.organization.audit.wiring import *\n",
-        "import app.organization.audit.wiring\n",
-        "from app.organization.audit import wiring\n",
-        "from .. import wiring\n",
-        "from ..wiring import get_outbox_repository_port\n",
-        "from app.shared_kernel.wiring import get_mail_port\n",
-        "from app.organization.branches.wiring import build_branch_service\n",
-        "from app.organization.audit.infrastructure.repository import SqlAlchemyOutboxRepository\n",
-        "from app.shared_kernel.infrastructure.mail.smtp_mail import SmtpMailAdapter\n",
-    ]:
-        bad = _write(tmp_path, cli_rel, snippet)
-        assert "ARCH504" in _rules(
-            scan_file(bad, cli_rel, strict_clean_app_prefixes=strict_prefixes)
-        ), f"Expected ARCH504 in CLI for:\n{snippet}"
+        for snippet in [
+            f"from {wiring_mod} import get_repo_port\n",
+            f"from {wiring_mod} import *\n",
+            f"import {wiring_mod}\n",
+            "from .. import wiring\n",
+            "from app.shared_kernel.wiring import get_mail_port\n",
+            "from app.shared_kernel.infrastructure.mail.smtp_mail import SmtpMailAdapter\n",
+        ]:
+            bad = _write(tmp_path, cli_rel, snippet)
+            assert "ARCH504" in _rules(scan_file(bad, cli_rel)), (
+                f"Expected ARCH504 in CLI {cli_rel} for:\n{snippet}"
+            )
 
     # Un-allowlisted rogue *_cli.py filename CANNOT import even its own wiring.py
-    rogue_rel = "app/organization/audit/application/rogue_cli.py"
+    rogue_rel = "app/platform/billing/application/rogue_cli.py"
     rogue = _write(
         tmp_path,
         rogue_rel,
-        "from app.organization.audit.wiring import build_audit_service\n",
+        "from app.platform.billing.wiring import build_monthly_close_service\n",
     )
-    assert "ARCH504" in _rules(
-        scan_file(rogue, rogue_rel, strict_clean_app_prefixes=strict_prefixes)
-    )
+    assert "ARCH504" in _rules(scan_file(rogue, rogue_rel))
 
 
-def test_arch905_strict_public_gateway_forbids_sqlalchemy_when_opted_in(
+def test_arch905_strict_public_gateway_forbids_sqlalchemy_globally(
     tmp_path: Path,
 ) -> None:
-    rel = "app/modules/commerce/public.py"
-    strict_prefixes = ("app/modules/",)
+    for rel in (
+        "app/modules/commerce/public.py",
+        "app/organization/branches/public.py",
+        "app/platform/companies/public.py",
+        "app/platform/plans/public.py",
+        "app/platform/billing/public.py",
+        "app/platform/payments/public.py",
+        "app/platform/support/public.py",
+    ):
+        clean = _write(
+            tmp_path,
+            rel,
+            (
+                "from __future__ import annotations\n"
+                "from app.shared_kernel.domain.ports import TransactionHandle\n\n"
+                "def record_entry(conn: TransactionHandle | None = None) -> None:\n"
+                "    _ = conn\n"
+            ),
+        )
+        assert scan_file(clean, rel) == []
 
-    clean = _write(
-        tmp_path,
-        rel,
-        (
-            "from __future__ import annotations\n"
-            "from app.shared_kernel.domain.ports import TransactionHandle\n\n"
-            "def record_entry(conn: TransactionHandle | None = None) -> None:\n"
-            "    _ = conn\n"
-        ),
-    )
-    assert scan_file(clean, rel, strict_public_no_sqlalchemy_prefixes=strict_prefixes) == []
-
-    sqla_conn = _write(
-        tmp_path,
-        rel,
-        (
-            "from sqlalchemy import Connection\n\n"
-            "def record_entry(conn: Connection) -> None:\n"
-            "    pass\n"
-        ),
-    )
-    # Allowed before strict opt-in (Waves 1-3 compatibility)
-    assert "ARCH905" not in _rules(
-        scan_file(sqla_conn, rel, strict_public_no_sqlalchemy_prefixes=())
-    )
-    # Rejected once module prefix is opted in
-    assert "ARCH905" in _rules(
-        scan_file(sqla_conn, rel, strict_public_no_sqlalchemy_prefixes=strict_prefixes)
-    )
-
-    for snippet in [
-        "import sqlalchemy\n",
-        "from sqlalchemy import text\n",
-        "from app.shared_kernel.infrastructure.db.session import company_session\n",
-        "from app.shared_kernel.infrastructure.db.session import owner_advisory_lock\n",
-        "from app.shared_kernel.infrastructure.db.engine import get_app_engine\n",
-        "def f(ctx: object) -> None:\n    company_session(ctx)\n",
-        "def f(conn: object) -> None:\n    conn.exec_driver_sql('SELECT 1')\n",
-    ]:
-        bad = _write(tmp_path, rel, snippet)
-        assert "ARCH905" in _rules(
-            scan_file(bad, rel, strict_public_no_sqlalchemy_prefixes=strict_prefixes)
-        ), f"Expected strict ARCH905 for:\n{snippet}"
+        for snippet in [
+            "from sqlalchemy import Connection\n",
+            "import sqlalchemy\n",
+            "from sqlalchemy import text\n",
+            "from app.shared_kernel.infrastructure.db.session import company_session\n",
+            "from app.shared_kernel.infrastructure.db.session import owner_advisory_lock\n",
+            "from app.shared_kernel.infrastructure.db.engine import get_app_engine\n",
+            "def f(ctx: object) -> None:\n    company_session(ctx)\n",
+            "def f(conn: object) -> None:\n    conn.exec_driver_sql('SELECT 1')\n",
+        ]:
+            bad = _write(tmp_path, rel, snippet)
+            assert "ARCH905" in _rules(scan_file(bad, rel)), (
+                f"Expected global strict ARCH905 in {rel} for:\n{snippet}"
+            )

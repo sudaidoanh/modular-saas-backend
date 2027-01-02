@@ -10,11 +10,14 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.modules.commerce.public import aggregate_orders_for_billing
 from app.organization.branches.public import get_branches_by_ids
-from app.platform.billing.infrastructure.models import MonthlyCommissionInvoiceModel
-from app.platform.billing.infrastructure.repository import (
+from app.platform.billing.domain.rules import (
     calculate_commission_cents,
-    serialize_invoice_model,
+    compute_anniversary_cycle_window,
+    compute_invoice_totals,
+    ensure_utc_datetime,
 )
+from app.platform.billing.infrastructure.models import MonthlyCommissionInvoiceModel
+from app.platform.billing.infrastructure.repository import serialize_invoice_model
 from app.platform.companies.public import (
     advance_subscription_billing_cycle,
     list_company_module_subscriptions,
@@ -22,7 +25,6 @@ from app.platform.companies.public import (
 )
 from app.shared_kernel.domain.constants import DB_OWNER_ROLE, ModuleKey
 from app.shared_kernel.domain.ports import MailPort
-from app.shared_kernel.domain.rules import add_calendar_months
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.session import (
@@ -32,10 +34,6 @@ from app.shared_kernel.infrastructure.db.session import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _ensure_utc(dt: datetime) -> datetime:
-    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 
 def _safe_send_email(
@@ -103,7 +101,7 @@ class SqlAlchemyOwnerBillingRepository:
         as_of: datetime | None = None,
         mail: MailPort | None = None,
     ) -> list[dict[str, Any]]:
-        ref = _ensure_utc(as_of) if as_of is not None else datetime.now(UTC)
+        ref = ensure_utc_datetime(as_of) if as_of is not None else datetime.now(UTC)
 
         with owner_advisory_lock("msb_anniversary_billing") as acquired:
             if not acquired:
@@ -129,12 +127,15 @@ class SqlAlchemyOwnerBillingRepository:
             company_slug = str(comp["slug"])
             company_name = str(comp["name"])
             owner_email = str(comp["owner_email"])
-            period_end = _ensure_utc(comp["next_billing_at"])
-            anchor_day = int(comp["billing_anchor_day"] or period_end.day)
-            period_start = add_calendar_months(period_end, -1, anchor_day=anchor_day)
-            next_billing_after = add_calendar_months(period_end, 1, anchor_day=anchor_day)
-            billing_month = period_end.strftime("%Y-%m")
-            due_dt = period_end.date()
+            cycle = compute_anniversary_cycle_window(
+                comp["next_billing_at"],
+                int(comp["billing_anchor_day"]) if comp.get("billing_anchor_day") else None,
+            )
+            period_start = cycle.period_start
+            period_end = cycle.period_end
+            next_billing_after = cycle.next_billing_at
+            billing_month = cycle.billing_month
+            due_dt = cycle.due_date
             plan_fee_cents = int(comp["monthly_price_cents"])
             commission_rate_bps = int(comp["commission_rate_bps"])
 
@@ -162,13 +163,21 @@ class SqlAlchemyOwnerBillingRepository:
                 enabled_modules=frozenset(ModuleKey(m) for m in (comp["enabled_modules"] or [])),
                 owner_email=owner_email,
             )
-            gross_sales, refunds, net_sales, branch_breakdown = (
+            gross_sales, refunds, _net_sales, branch_breakdown = (
                 self._aggregate_tenant_commerce_period(
                     ctx, period_start, period_end, commission_rate_bps
                 )
             )
-            commission_due_cents = calculate_commission_cents(net_sales, commission_rate_bps)
-            total_due_cents = plan_fee_cents + modules_fee_cents + commission_due_cents
+            totals = compute_invoice_totals(
+                plan_fee_cents=plan_fee_cents,
+                modules_fee_cents=modules_fee_cents,
+                gross_sales_cents=gross_sales,
+                refunds_cents=refunds,
+                commission_rate_bps=commission_rate_bps,
+            )
+            net_sales = totals.net_sales_cents
+            commission_due_cents = totals.commission_due_cents
+            total_due_cents = totals.total_due_cents
 
             with owner_transaction() as conn:
                 db = orm_session(conn)

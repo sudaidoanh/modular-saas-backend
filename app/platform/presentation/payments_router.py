@@ -4,8 +4,8 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Header, Request
 
-from app.platform.application.service import PlatformApplicationService
 from app.platform.presentation.schemas import UnifiedPaymentSimulateRequest
+from app.platform.wiring import build_platform_service
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.mail.smtp_mail import SmtpMailAdapter
@@ -30,7 +30,7 @@ async def unified_payment_webhook(
 ) -> dict[str, Any]:
     raw_body = await request.body()
     try:
-        return PlatformApplicationService().handle_payment_webhook(
+        return build_platform_service().handle_payment_webhook(
             ctx, raw_body, x_sandbox_signature, gateway, mail
         )
     except DomainError as exc:
@@ -45,6 +45,6 @@ def simulate_unified_payment(
     mail: SmtpMailAdapter = Depends(get_mail_adapter),
 ) -> dict[str, Any]:
     try:
-        return PlatformApplicationService().simulate_payment(ctx, body.model_dump(), gateway, mail)
+        return build_platform_service().simulate_payment(ctx, body.model_dump(), gateway, mail)
     except DomainError as exc:
         raise_http_from_domain(exc)

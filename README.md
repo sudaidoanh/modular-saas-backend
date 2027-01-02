@@ -4,7 +4,7 @@
 [![FastAPI](https://img.shields.io/badge/FastAPI-Python_3.13-009688?style=flat-square&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL_16-Schema%2BFORCE_RLS-336791?style=flat-square&logo=postgresql&logoColor=white)](https://www.postgresql.org)
 
-Standalone **Modular Multi-Tenant Enterprise SaaS Backend** (**Strict Modular Monolith + DDD + Clean Architecture + 100% SQLAlchemy 2.0 ORM**) supporting:
+Standalone **Modular Multi-Tenant Enterprise SaaS Backend** (**100% Strict Clean Architecture + Strict Modular Monolith + DDD + 100% SQLAlchemy 2.0 ORM**) supporting:
 - **Platform Operator Control Plane:** Manage Companies, Subscription Plans (`Starter`, `Growth`, `Enterprise`), A-La-Carte Module Entitlements, **Automated 1% Monthly GMV Commission & Anniversary Billing**, Unified Payment Gateway & Webhook Idempotency, and Cross-Realm Support Tickets / Ops Chat.
 - **Organization Core:** Self-managed **Branches (`chi nhánh`)** respecting plan limits, scoped RBAC (`platform_admin`, `company_owner`, `branch_manager`, `accountant`, `seller`, `customer_service`), **Tenant Kanban & Internal Messaging**, **JIT Read-Only Maintenance Tracing**, **Customer Portal** (OTP auth & order tracking), **System-Wide Audit Logs & Transactional Outbox + WebSockets**, and 3-layer PostgreSQL isolation (`company_<slug>` + `app_runtime NOBYPASSRLS` + **27-table `FORCE ROW LEVEL SECURITY`**).
 - **Interlocking Composable Modules:**
@@ -16,19 +16,23 @@ Standalone **Modular Multi-Tenant Enterprise SaaS Backend** (**Strict Modular Mo
   - **Blog / CMS** (SEO bilingual articles embedded into the Company public portal)
   - **Async Jobs** (Dual-Cloud `local` / `aws_floci` / `azure_floci` CSV Import/Export + Worker + DLQ)
 
-## Strict Modular Monolith & SQLAlchemy 2.0 ORM Architecture
+## 100% Strict Clean Architecture, Strict Modular Monolith & SQLAlchemy 2.0 ORM
 
-All 22 bounded contexts across `app/platform/`, `app/organization/`, and `app/modules/` (plus `app/shared_kernel/` and `app/bootstrap/seed.py`) are mechanically isolated and migrated to **100% SQLAlchemy 2.0 ORM** (`43` declarative models):
+All bounded contexts across `app/platform/`, `app/organization/`, and `app/modules/` (plus `app/shared_kernel/` and `app/bootstrap/seed.py`) enforce **100% Dependency Inversion (Strict Clean Architecture)**, **Strict Modular Monolith isolation**, and **100% SQLAlchemy 2.0 ORM** (`43` declarative models):
 
-- **`public.py` (`module_public_gateway`):** The **only** permitted cross-module entrypoint. Returns pure Python DTOs/dataclasses/dicts/primitives (never ORM models, FastAPI, Pydantic, or raw SQL), supports optional `conn: Connection | None = None` for multi-module atomic transactions, and provides batch lookup helpers (`get_branches_by_ids`, `get_users_by_ids`, `get_products_by_ids`, `get_branch_stock_map`) to prevent N+1 queries.
+- **Pure Domain & Ports (`domain/{ports,entities,rules}.py`):** Framework-free domain entities, invariants, and `Protocol` ports (`ARCH701`–`ARCH702`). Every `application/` service and use case depends strictly on ports — zero `*.infrastructure*` or `*.wiring*` imports (`ARCH504`, with the exact 4-file `APPLICATION_CLI_WIRING_ALLOWLIST` for K8s worker CLIs).
+- **Per-Module Composition Root (`wiring.py` — `module_wiring`, `<= 80L`, `ARCH802`):** Factory-only Composition Root assembling concrete `infrastructure/` adapters into `application/` services for routers, CLIs, and `public.py` (forbids classes, FastAPI, Pydantic, `sqlalchemy`, and DB session/engine/package/wildcard imports).
+- **`public.py` (`module_public_gateway` — strict `ARCH905`):** The **only** permitted cross-module entrypoint. Returns pure Python DTOs/dataclasses/dicts/primitives (zero `sqlalchemy`, `shared_kernel.infrastructure.db.*`, ORM models, FastAPI, Pydantic, or raw SQL), accepts optional opaque `conn: TransactionHandle | None = None` (narrowed fail-closed via `narrow_connection(conn)` inside repositories) for multi-module atomic transactions, resolves adapters lazily via `wiring.py`, and provides batch lookup helpers (`get_branches_by_ids`, `get_users_by_ids`, `get_products_by_ids`, `get_branch_stock_map`) to prevent N+1 queries.
 - **`infrastructure/models.py` (`infrastructure_models`):** Single-owner SQLAlchemy 2.0 declarative ORM models built on `ControlBase` (`schema="public"`) and `TenantBase` (`schema="tenant"`, translated dynamically per transaction via `schema_translate_map={"tenant": safe_schema}` inside `company_session()` alongside `SET LOCAL search_path` + `FORCE RLS`). Zero cross-module ORM imports and zero runtime `create_all()` (schema DDL is exclusively owned by Alembic).
-- **Automated AST Architecture Gate (`scripts/check_architecture.py`):** Zero-dependency static AST gate enforced in CI (`Architecture & File-Role Gate`) and `tests/ops/test_architecture_rules.py` across 100% of `app/`:
-  - `ARCH001`–`ARCH801`: Strict file-role classification, line budgets (`router`/`schemas` `<= 260L`, `validators` `<= 180L`), Clean Architecture layer boundaries, and fail-closed `admin_transaction()` / `owner_transaction()` allowlists.
+- **Automated AST Architecture Gate (`scripts/check_architecture.py`):** Zero-dependency static AST gate enforced in CI (`Architecture & File-Role Gate`) and `tests/ops/test_architecture_rules.py` + `tests/ops/test_clean_architecture_foundation.py` across 100% of `app/`:
+  - `ARCH001`–`ARCH801`: Strict file-role classification, line budgets (`router`/`schemas` `<= 260L`, `validators` `<= 180L`, `wiring.py` `<= 80L`), Clean Architecture layer boundaries, and fail-closed `admin_transaction()` / `owner_transaction()` allowlists.
+  - `ARCH504`: Global 100% DIP lock — forbids `*.infrastructure*` and `*.wiring*` imports in all `application/` files across `modules`, `organization`, and `platform` (4-file `APPLICATION_CLI_WIRING_ALLOWLIST` permits own `build_*` only).
+  - `ARCH802`: Strict `module_wiring` Composition Root contract (factory functions only; zero classes, frameworks, `sqlalchemy`, or DB session/engine/package imports).
   - `ARCH901`: Strict repo-wide module isolation (only own context, `app.shared_kernel.*`, or `app.<group>.<other>.public` may be imported — blocks absolute, relative, and package-level cross-module leaks).
   - `ARCH902`: Zero `app/shared_kernel/**` reverse dependencies (`gateway_registry.py` ports are wired at startup in `app/bootstrap/app_factory.py`).
   - `ARCH903`: Zero runtime -> `app.bootstrap.*` imports.
   - `ARCH904`: Zero `sqlalchemy.text(...)` or `exec_driver_sql(...)` in all business repositories, ORM models, `shared_kernel` repositories, and `app/bootstrap/seed.py` (sole allowlist: `app/organization/isolation/infrastructure/repository.py` for PostgreSQL `pg_class`/`SAVEPOINT` RLS proof).
-  - `ARCH905`: Strict `public.py` gateway contract (forbids FastAPI, Pydantic, raw SQL, ORM `models.py`, and `ControlBase`/`TenantBase` ORM classes).
+  - `ARCH905`: Strict `public.py` gateway contract across 100% of `app/` (forbids FastAPI, Pydantic, `sqlalchemy`, `shared_kernel.infrastructure.db.*`, raw SQL, ORM `models.py`, and `ControlBase`/`TenantBase` ORM classes).
 
 See [`docs/DOMAINS.md`](./docs/DOMAINS.md) and [`.gemini/rules/backend-ddd.md`](./.gemini/rules/backend-ddd.md) for full domain classification, the File-Role Clean Architecture Matrix, and Kubernetes deployment topology (`Deployment/msb-api`, `Deployment/msb-worker`, `Job/msb-migration`, `CronJob/msb-monthly-billing`).
 
