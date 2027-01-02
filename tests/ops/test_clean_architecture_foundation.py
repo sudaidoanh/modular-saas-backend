@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -12,7 +13,7 @@ from scripts.check_architecture import (
     classify_file,
     scan_file,
 )
-from sqlalchemy import Connection
+from sqlalchemy import Connection, create_engine
 
 from app.shared_kernel import wiring as shared_wiring
 from app.shared_kernel.domain.constants import Role
@@ -45,6 +46,7 @@ from app.shared_kernel.domain.rules import (
     validate_safe_url,
 )
 from app.shared_kernel.domain.value_objects import AuthPrincipal, MembershipClaim
+from app.shared_kernel.infrastructure.db.session import narrow_connection
 from app.shared_kernel.infrastructure.observability import request_context
 from app.shared_kernel.infrastructure.security import sanitizers
 
@@ -122,19 +124,32 @@ def test_shared_kernel_wiring_returns_concrete_protocol_implementations() -> Non
     assert payment.verify_webhook_signature(b'{"event":"paid"}', sig) is True
     assert payment.verify_webhook_signature(b'{"event":"tampered"}', sig) is False
 
+    # Explicit __all__ exposes only get_*_port factory functions
+    assert shared_wiring.__all__
+    assert all(name.startswith("get_") and name.endswith("_port") for name in shared_wiring.__all__)
+    assert "notification_hub" not in shared_wiring.__all__
+    assert "cache_service" not in shared_wiring.__all__
 
-def test_transaction_handle_structural_compatibility_with_sqlalchemy_connection() -> None:
-    class _FakeTxHandle:
-        def __init__(self) -> None:
-            self._info: dict[Any, Any] = {"pending_cache_invalidations": []}
 
-        @property
-        def info(self) -> dict[Any, Any]:
-            return self._info
+def test_transaction_handle_structural_compatibility_and_narrow_connection() -> None:
+    fake_handle: Any = SimpleNamespace(info={"pending_cache_invalidations": []})
 
-    assert isinstance(_FakeTxHandle(), TransactionHandle)
-    # SQLAlchemy Connection exposes `.info` property matching TransactionHandle structurally.
-    assert hasattr(Connection, "info")
+    # TransactionHandle is intentionally NOT @runtime_checkable so adapters narrow fail-closed.
+    tx_protocol: Any = TransactionHandle
+    with pytest.raises(TypeError):
+        isinstance(fake_handle, tx_protocol)
+
+    assert narrow_connection(None) is None
+    with pytest.raises(TypeError, match="Expected SQLAlchemy Connection"):
+        narrow_connection(fake_handle)
+
+    engine = create_engine("sqlite:///:memory:")
+    try:
+        with engine.connect() as real_conn:
+            handle: TransactionHandle = real_conn
+            assert narrow_connection(handle) is real_conn
+    finally:
+        engine.dispose()
 
     def _accept_conn(conn: Connection) -> TransactionHandle:
         return conn
@@ -269,7 +284,13 @@ def test_arch802_module_wiring_rejects_frameworks_classes_db_calls_and_line_limi
         "from pydantic_settings import BaseSettings\n",
         "import sqlalchemy\n",
         "from sqlalchemy import text\n",
+        "from app.shared_kernel.infrastructure.db.session import company_session\n",
+        "from app.shared_kernel.infrastructure.db.session import owner_advisory_lock\n",
+        "from app.shared_kernel.infrastructure.db.engine import get_app_engine\n",
+        "from app.shared_kernel.infrastructure.db import session\n",
+        "from app.shared_kernel.infrastructure.db import engine\n",
         "def f() -> None:\n    text('SELECT 1')\n",
+        "def f(conn: object) -> None:\n    conn.exec_driver_sql('SELECT 1')\n",
         "def f(ctx: object) -> None:\n    company_session(ctx)\n",
         "def f() -> None:\n    control_session()\n",
         "def f() -> None:\n    admin_transaction()\n",
@@ -357,9 +378,11 @@ def test_arch504_application_forbids_infrastructure_and_wiring_when_opted_in(
         (
             "from __future__ import annotations\n"
             "from app.modules.commerce.domain.ports import OrderRepositoryPort\n"
+            "from app.modules.commerce.domain.rules import wiring\n"
             "from app.modules.inventory import public as inventory_public\n"
             "from app.shared_kernel.domain.ports import CacheServicePort\n"
             "from app.shared_kernel.domain.rules import sanitize_csv_cell\n"
+            "_ = wiring\n"
         ),
     )
     assert scan_file(clean, rel, strict_clean_app_prefixes=strict_prefixes) == []
@@ -370,6 +393,9 @@ def test_arch504_application_forbids_infrastructure_and_wiring_when_opted_in(
         "from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub\n",
         "import app.shared_kernel.infrastructure.cache.cache_service\n",
         "from ..infrastructure.repository import SqlAlchemyOrderRepo\n",
+        "from .. import infrastructure\n",
+        "from .. import wiring\n",
+        "from ..wiring import build_commerce_service\n",
         "from app.shared_kernel.infrastructure.security.sanitizers import *\n",
         "from app.modules.commerce.wiring import build_commerce_service\n",
     ]
@@ -423,6 +449,9 @@ def test_arch905_strict_public_gateway_forbids_sqlalchemy_when_opted_in(
     for snippet in [
         "import sqlalchemy\n",
         "from sqlalchemy import text\n",
+        "from app.shared_kernel.infrastructure.db.session import company_session\n",
+        "from app.shared_kernel.infrastructure.db.session import owner_advisory_lock\n",
+        "from app.shared_kernel.infrastructure.db.engine import get_app_engine\n",
         "def f(ctx: object) -> None:\n    company_session(ctx)\n",
         "def f(conn: object) -> None:\n    conn.exec_driver_sql('SELECT 1')\n",
     ]:

@@ -10,11 +10,24 @@ from app.shared_kernel.infrastructure.observability.context_adapter import Reque
 from app.shared_kernel.infrastructure.payment.sandbox_gateway import SandboxPaymentGateway
 from app.shared_kernel.infrastructure.realtime.dynamic_outbox_queue import dynamic_outbox_queue
 from app.shared_kernel.infrastructure.realtime.ws_hub import notification_hub
-from app.shared_kernel.infrastructure.security.principal_repository import (
-    SqlAlchemyPrincipalRepository,
-)
+from app.shared_kernel.infrastructure.security import principal_repository
 from app.shared_kernel.infrastructure.security.rate_limiter import security_rate_limiter
 from app.shared_kernel.infrastructure.security.token_adapter import JwtTokenServiceAdapter
+
+__all__ = [
+    "get_app_settings_port",
+    "get_cache_service_port",
+    "get_cloud_services_port",
+    "get_mail_port",
+    "get_migration_runner_port",
+    "get_notification_hub_port",
+    "get_outbox_queue_metrics_port",
+    "get_payment_gateway_port",
+    "get_principal_repository_port",
+    "get_rate_limiter_port",
+    "get_request_context_port",
+    "get_token_service_port",
+]
 
 
 def get_notification_hub_port() -> ports.NotificationHubPort:
@@ -58,7 +71,7 @@ def get_outbox_queue_metrics_port() -> ports.OutboxQueueMetricsPort:
 
 
 def get_principal_repository_port() -> ports.PrincipalRepositoryPort:
-    return SqlAlchemyPrincipalRepository()
+    return principal_repository.SqlAlchemyPrincipalRepository()
 
 
 def get_app_settings_port() -> ports.AppSettingsPort:

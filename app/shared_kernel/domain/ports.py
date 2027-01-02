@@ -10,9 +10,14 @@ from uuid import UUID
 from app.shared_kernel.domain.value_objects import AuthPrincipal
 
 
-@runtime_checkable
 class TransactionHandle(Protocol):
-    """Opaque transaction handle satisfied structurally by SQLAlchemy Connection."""
+    """Opaque transaction handle satisfied structurally by SQLAlchemy Connection.
+
+    Infrastructure repositories must narrow this handle via
+    ``narrow_connection(conn)`` (which verifies ``isinstance(conn, Connection)``
+    and raises ``TypeError`` otherwise) rather than relying on ``isinstance``
+    against this protocol.
+    """
 
     @property
     def info(self) -> dict[Any, Any]: ...

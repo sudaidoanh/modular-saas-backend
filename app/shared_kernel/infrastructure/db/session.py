@@ -12,6 +12,7 @@ from sqlalchemy.pool import NullPool
 
 from app.shared_kernel.domain.constants import APP_RUNTIME_ROLE, DB_OWNER_ROLE
 from app.shared_kernel.domain.exceptions import TenantIsolationError
+from app.shared_kernel.domain.ports import TransactionHandle
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.config import get_settings
 from app.shared_kernel.infrastructure.db.company_ddl import assert_safe_schema_name
@@ -25,6 +26,15 @@ from app.shared_kernel.infrastructure.db.engine import (
 
 logger = logging.getLogger(__name__)
 _ADVISORY_THREAD_LOCKS = threading.local()
+
+
+def narrow_connection(conn: TransactionHandle | None) -> Connection | None:
+    """Narrow an opaque TransactionHandle to a SQLAlchemy Connection fail-closed."""
+    if conn is None:
+        return None
+    if isinstance(conn, Connection):
+        return conn
+    raise TypeError(f"Expected SQLAlchemy Connection, got {type(conn).__name__}")
 
 
 def _held_advisory_locks() -> dict[str, int]:

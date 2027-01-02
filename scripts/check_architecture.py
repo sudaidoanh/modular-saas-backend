@@ -840,12 +840,7 @@ def _check_validator_router_or_app_usage(
 
 def _extract_module_root(norm_rel: str) -> tuple[str, str] | None:
     parts = PurePosixPath(norm_rel).parts
-    if (
-        len(parts) == 3
-        and parts[0] == "app"
-        and parts[1] in MODULE_GROUPS
-        and parts[2] == "wiring.py"
-    ):
+    if len(parts) == 3 and parts[0] == "app" and parts[1] == "platform" and parts[2] == "wiring.py":
         return (parts[1], "__root__")
     if len(parts) >= 4 and parts[0] == "app" and parts[1] in MODULE_GROUPS:
         if parts[2] in MODULE_LAYER_DIRS:
@@ -1103,6 +1098,26 @@ def _matches_prefix(norm_rel: str, prefixes: tuple[str, ...]) -> bool:
     return any(norm_rel.startswith(prefix) for prefix in prefixes)
 
 
+def _is_module_package_root(mod_segs: list[str]) -> bool:
+    if len(mod_segs) == 2 and mod_segs[0] == "app" and mod_segs[1] in {"shared_kernel", "platform"}:
+        return True
+    return (
+        len(mod_segs) == 3
+        and mod_segs[0] == "app"
+        and mod_segs[1] in MODULE_GROUPS
+        and mod_segs[2] not in MODULE_LAYER_DIRS
+    )
+
+
+def _is_shared_kernel_db_session_or_engine(mod: str) -> bool:
+    segs = [s for s in mod.split(".") if s]
+    return (
+        len(segs) >= 5
+        and segs[:4] == ["app", "shared_kernel", "infrastructure", "db"]
+        and segs[4] in {"session", "engine"}
+    )
+
+
 def _check_no_infrastructure_imports(
     imports: list[_ImportEntry],
     norm_rel: str,
@@ -1112,36 +1127,52 @@ def _check_no_infrastructure_imports(
     violations: list[Violation] = []
     seen_lines: set[int] = set()
     for entry in imports:
-        for target in _import_full_targets(entry):
-            segs = [s for s in target.split(".") if s]
-            if not segs or segs[0] != "app":
-                continue
-            if "infrastructure" in segs[1:] and entry.lineno not in seen_lines:
-                seen_lines.add(entry.lineno)
-                violations.append(
-                    Violation(
-                        file=norm_rel,
-                        line=entry.lineno,
-                        rule=rule,
-                        message=(
-                            f"Infrastructure import '{target}' is forbidden in {role} "
-                            "(inject Domain Ports via wiring.py)"
-                        ),
-                    )
+        if entry.lineno in seen_lines:
+            continue
+        mod_segs = [s for s in entry.resolved_module.split(".") if s]
+        if not mod_segs or mod_segs[0] != "app":
+            continue
+
+        target_display = (
+            f"{entry.resolved_module}.{entry.imported_name}"
+            if (entry.is_from and entry.imported_name != "*")
+            else entry.resolved_module
+        )
+        is_infra_mod = "infrastructure" in mod_segs[1:] or (
+            entry.is_from
+            and entry.imported_name == "infrastructure"
+            and _is_module_package_root(mod_segs)
+        )
+        is_wiring_mod = "wiring" in mod_segs[1:] or (
+            entry.is_from and entry.imported_name == "wiring" and _is_module_package_root(mod_segs)
+        )
+
+        if is_infra_mod:
+            seen_lines.add(entry.lineno)
+            violations.append(
+                Violation(
+                    file=norm_rel,
+                    line=entry.lineno,
+                    rule=rule,
+                    message=(
+                        f"Infrastructure import '{target_display}' is forbidden in {role} "
+                        "(inject Domain Ports via wiring.py)"
+                    ),
                 )
-            elif "wiring" in segs[1:] and entry.lineno not in seen_lines:
-                seen_lines.add(entry.lineno)
-                violations.append(
-                    Violation(
-                        file=norm_rel,
-                        line=entry.lineno,
-                        rule=rule,
-                        message=(
-                            f"Composition-root wiring import '{target}' is forbidden in {role} "
-                            "(inject Domain Ports instead)"
-                        ),
-                    )
+            )
+        elif is_wiring_mod:
+            seen_lines.add(entry.lineno)
+            violations.append(
+                Violation(
+                    file=norm_rel,
+                    line=entry.lineno,
+                    rule=rule,
+                    message=(
+                        f"Composition-root wiring import '{target_display}' is forbidden in "
+                        f"{role} (inject Domain Ports instead)"
+                    ),
                 )
+            )
     return violations
 
 
@@ -1157,6 +1188,7 @@ def _check_module_wiring_rules(
     violations.extend(_check_fastapi_imports(imports, norm_rel, "ARCH802", role))
     violations.extend(_check_pydantic_imports(imports, norm_rel, "ARCH802", role))
     seen_settings_lines: set[int] = set()
+    seen_db_import_lines: set[int] = set()
     for entry in imports:
         if entry.top_package == "pydantic_settings" and entry.lineno not in seen_settings_lines:
             seen_settings_lines.add(entry.lineno)
@@ -1168,13 +1200,41 @@ def _check_module_wiring_rules(
                     message=f"Pydantic settings import is forbidden in {role}",
                 )
             )
+        if (
+            _is_shared_kernel_db_session_or_engine(entry.resolved_module)
+            or any(
+                _is_shared_kernel_db_session_or_engine(target)
+                for target in _import_full_targets(entry)
+            )
+        ) and entry.lineno not in seen_db_import_lines:
+            seen_db_import_lines.add(entry.lineno)
+            violations.append(
+                Violation(
+                    file=norm_rel,
+                    line=entry.lineno,
+                    rule="ARCH802",
+                    message=(
+                        f"Database session/engine import '{entry.resolved_module}' is forbidden "
+                        f"in {role}"
+                    ),
+                )
+            )
     violations.extend(_check_basemodel_subclasses(tree, symbol_map, norm_rel, "ARCH802", role))
     violations.extend(_check_router_decorators(tree, router_vars, norm_rel, "ARCH802", role))
     violations.extend(
         _check_sqlalchemy_and_db_calls(tree, imports, symbol_map, norm_rel, "ARCH802", role)
     )
     for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef):
+        if isinstance(node, ast.Call) and _is_exec_driver_sql_call(node, symbol_map):
+            violations.append(
+                Violation(
+                    file=norm_rel,
+                    line=node.lineno,
+                    rule="ARCH802",
+                    message=f"Raw SQL exec_driver_sql() call is forbidden in {role}",
+                )
+            )
+        elif isinstance(node, ast.ClassDef):
             violations.append(
                 Violation(
                     file=norm_rel,
@@ -1209,6 +1269,24 @@ def _check_public_gateway_rules(
         violations.extend(
             _check_sqlalchemy_and_db_calls(tree, imports, symbol_map, norm_rel, "ARCH905", role)
         )
+        seen_db_lines: set[int] = set()
+        for entry in imports:
+            if (
+                _is_shared_kernel_db_path(entry.resolved_module)
+                or any(_is_shared_kernel_db_path(target) for target in _import_full_targets(entry))
+            ) and entry.lineno not in seen_db_lines:
+                seen_db_lines.add(entry.lineno)
+                violations.append(
+                    Violation(
+                        file=norm_rel,
+                        line=entry.lineno,
+                        rule="ARCH905",
+                        message=(
+                            f"Database infrastructure import '{entry.resolved_module}' is "
+                            f"forbidden in {role}"
+                        ),
+                    )
+                )
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and _is_exec_driver_sql_call(node, symbol_map):
                 violations.append(
