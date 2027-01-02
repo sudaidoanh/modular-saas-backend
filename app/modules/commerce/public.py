@@ -2,32 +2,28 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Connection
-
+from app.modules.commerce.domain.ports import CatalogRepositoryPort, OrderRepositoryPort
 from app.shared_kernel.domain.constants import PLATFORM_COMMISSION_RATE_BPS, PaymentEventType
+from app.shared_kernel.domain.ports import TransactionHandle
 from app.shared_kernel.domain.rules import apply_localized_fields
 from app.shared_kernel.domain.value_objects import CompanyContext
-
-if TYPE_CHECKING:
-    from app.modules.commerce.infrastructure.catalog_repository import SqlAlchemyCatalogRepository
-    from app.modules.commerce.infrastructure.order_repository import SqlAlchemyOrderRepository
 
 _PRODUCT_FIELDS: tuple[str, ...] = ("name", "description", "seo_title", "seo_description")
 
 
-def _catalog_repo() -> SqlAlchemyCatalogRepository:
-    from app.modules.commerce.infrastructure.catalog_repository import SqlAlchemyCatalogRepository
+def _catalog_repo() -> CatalogRepositoryPort:
+    from app.modules.commerce.wiring import get_catalog_repository_port
 
-    return SqlAlchemyCatalogRepository()
+    return get_catalog_repository_port()
 
 
-def _order_repo() -> SqlAlchemyOrderRepository:
-    from app.modules.commerce.infrastructure.order_repository import SqlAlchemyOrderRepository
+def _order_repo() -> OrderRepositoryPort:
+    from app.modules.commerce.wiring import get_order_repository_port
 
-    return SqlAlchemyOrderRepository()
+    return get_order_repository_port()
 
 
 def mark_order_paid_from_webhook(
@@ -35,7 +31,7 @@ def mark_order_paid_from_webhook(
     order_id: UUID,
     *,
     commission_rate_bps: int = PLATFORM_COMMISSION_RATE_BPS,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> dict[str, Any]:
     return _order_repo().settle_order_from_webhook(
         ctx,
@@ -52,7 +48,7 @@ def settle_order_from_webhook(
     *,
     event_type: str,
     commission_rate_bps: int = PLATFORM_COMMISSION_RATE_BPS,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> dict[str, Any]:
     return _order_repo().settle_order_from_webhook(
         ctx,
@@ -68,7 +64,7 @@ def aggregate_orders_for_billing(
     *,
     period_start: datetime,
     period_end: datetime,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> dict[str, Any]:
     return _order_repo().aggregate_orders_for_billing(
         ctx,
@@ -81,7 +77,7 @@ def aggregate_orders_for_billing(
 def list_public_categories(
     ctx: CompanyContext,
     *,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> list[dict[str, Any]]:
     return _catalog_repo().list_categories(ctx, conn=conn)
 
@@ -93,7 +89,7 @@ def list_public_featured_products(
     locale: str | None = None,
     category_slug: str | None = None,
     branch_id: str | None = None,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> list[dict[str, Any]]:
     products, _total = _catalog_repo().list_products_paginated(
         ctx,
@@ -116,7 +112,7 @@ def list_public_products_for_portal(
     branch_id: str | None = None,
     active_only: bool = False,
     limit: int | None = None,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     repo = _catalog_repo()
     if limit is not None:
@@ -143,7 +139,7 @@ def list_public_products_for_portal(
 def list_public_sitemap_products(
     ctx: CompanyContext,
     *,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> list[dict[str, Any]]:
     return _catalog_repo().list_public_sitemap_products(ctx, conn=conn)
 
@@ -154,7 +150,7 @@ def list_customer_orders_with_items_and_refunds_paginated(
     customer_email: str,
     page: int = 1,
     page_size: int = 50,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     return _order_repo().list_customer_orders_with_items_and_refunds_paginated(
         ctx,
@@ -170,7 +166,7 @@ def list_customer_orders_with_items_and_refunds(
     *,
     customer_email: str,
     limit: int = 50,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> list[dict[str, Any]]:
     items, _total = _order_repo().list_customer_orders_with_items_and_refunds_paginated(
         ctx,
@@ -185,7 +181,7 @@ def list_customer_orders_with_items_and_refunds(
 def count_commerce_summary(
     ctx: CompanyContext,
     *,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> dict[str, int]:
     catalog = _catalog_repo().count_catalog_summary(ctx, conn=conn)
     orders = _order_repo().count_order_summary(ctx, conn=conn)
@@ -202,7 +198,7 @@ def get_product_by_id(
     ctx: CompanyContext,
     product_id: UUID,
     *,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> dict[str, Any] | None:
     return _catalog_repo().get_product_by_id(ctx, product_id, conn=conn)
 
@@ -211,7 +207,7 @@ def get_products_by_ids(
     ctx: CompanyContext,
     product_ids: Iterable[UUID],
     *,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> dict[UUID, dict[str, Any]]:
     return _catalog_repo().get_products_by_ids(ctx, product_ids, conn=conn)
 
@@ -219,7 +215,7 @@ def get_products_by_ids(
 def list_active_products_brief(
     ctx: CompanyContext,
     *,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> list[dict[str, Any]]:
     return _catalog_repo().list_active_products_brief(ctx, conn=conn)
 
@@ -228,7 +224,7 @@ def search_product_ids(
     ctx: CompanyContext,
     *,
     q: str,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> list[UUID]:
     return _catalog_repo().search_product_ids(ctx, q=q, conn=conn)
 
@@ -238,7 +234,7 @@ def sync_product_total_stock(
     *,
     product_id: UUID,
     total_stock_qty: int,
-    conn: Connection,
+    conn: TransactionHandle,
 ) -> None:
     _catalog_repo().sync_product_total_stock(
         ctx,
@@ -253,7 +249,7 @@ def bulk_upsert_products_from_csv(
     *,
     rows: list[dict[str, Any]],
     actor_email: str,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> dict[str, int]:
     return _catalog_repo().bulk_upsert_products_from_csv(
         ctx,
@@ -266,6 +262,6 @@ def bulk_upsert_products_from_csv(
 def export_orders_rows(
     ctx: CompanyContext,
     *,
-    conn: Connection | None = None,
+    conn: TransactionHandle | None = None,
 ) -> list[dict[str, Any]]:
     return _order_repo().export_orders_rows(ctx, conn=conn)

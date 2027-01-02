@@ -5,7 +5,7 @@ from contextlib import nullcontext
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import Connection, delete, func, or_, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -16,6 +16,7 @@ from app.shared_kernel.domain.exceptions import (
     NotFoundError,
     ValidationError,
 )
+from app.shared_kernel.domain.ports import TransactionHandle
 from app.shared_kernel.domain.rules import (
     LOOKUP_TRANSLATION_FIELDS,
     normalize_translations,
@@ -28,6 +29,7 @@ from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
 from app.shared_kernel.infrastructure.db.session import (
     company_read_only_session,
     company_session,
+    narrow_connection,
 )
 
 
@@ -93,9 +95,10 @@ class SqlAlchemyLookupRepository:
         self,
         ctx: CompanyContext,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[dict[str, Any]]:
-        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "lookup_records"):
                 return []
@@ -114,11 +117,12 @@ class SqlAlchemyLookupRepository:
         category: str | None = None,
         page: int = 1,
         page_size: int = 20,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         conditions = self._build_lookup_conditions(q, category)
         offset = (page - 1) * page_size
-        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "lookup_records"):
                 return [], 0
@@ -360,9 +364,10 @@ class SqlAlchemyLookupRepository:
         lookup_order_id: UUID,
         *,
         event_type: str = PaymentEventType.SUCCEEDED.value,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[str, Any]:
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_session(ctx)
         with cm as active_conn:
             db = orm_session(active_conn)
             order = db.scalar(
@@ -421,10 +426,11 @@ class SqlAlchemyLookupRepository:
         requester_email: str,
         page: int = 1,
         page_size: int = 50,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         offset = (page - 1) * page_size
-        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "lookup_orders") or not table_exists(
                 active_conn, ctx.schema_name, "lookup_records"
@@ -498,9 +504,10 @@ class SqlAlchemyLookupRepository:
         self,
         ctx: CompanyContext,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> int:
-        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "lookup_records"):
                 return 0

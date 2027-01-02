@@ -5,13 +5,13 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Query, Response
 
-from app.modules.lookup.application.service import LookupApplicationService
 from app.modules.lookup.presentation.schemas import (
     LookupOrderCreateRequest,
     LookupRecordCreateRequest,
     LookupRecordUpdateRequest,
 )
 from app.modules.lookup.presentation.validators import validate_lookup_update_payload
+from app.modules.lookup.wiring import build_lookup_service
 from app.shared_kernel.domain.constants import (
     DEFAULT_PAGE_SIZE,
     MAX_PAGE,
@@ -42,7 +42,7 @@ def list_lookup_previews(
     page_size: int = Query(default=DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.LOOKUP)),
 ) -> list[dict[str, Any]]:
-    items, total_count = LookupApplicationService().list_public_previews_paginated(
+    items, total_count = build_lookup_service().list_public_previews_paginated(
         ctx,
         q=q,
         category=category,
@@ -70,7 +70,7 @@ def create_lookup_order(
             "/api/public/lookup/orders",
             payload,
             response,
-            lambda: LookupApplicationService().create_paid_lookup_order(
+            lambda: build_lookup_service().create_paid_lookup_order(
                 ctx,
                 record_code=body.record_code,
                 requester_email=body.requester_email,
@@ -92,7 +92,7 @@ def list_admin_lookup_records(
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.LOOKUP_MANAGE)),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.LOOKUP)),
 ) -> list[dict[str, Any]]:
-    items, total_count = LookupApplicationService().list_admin_records_paginated(
+    items, total_count = build_lookup_service().list_admin_records_paginated(
         ctx,
         q=q,
         category=category,
@@ -111,7 +111,7 @@ def get_admin_lookup_record(
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.LOOKUP)),
 ) -> dict[str, Any]:
     try:
-        return LookupApplicationService().get_admin_record(ctx, record_id)
+        return build_lookup_service().get_admin_record(ctx, record_id)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -132,7 +132,7 @@ def create_lookup_record(
             "/api/admin/lookup/records",
             payload,
             response,
-            lambda: LookupApplicationService().create_record(ctx, payload),
+            lambda: build_lookup_service().create_record(ctx, payload),
             ctx=ctx,
             success_status=201,
         )
@@ -149,7 +149,7 @@ def update_lookup_record(
 ) -> dict[str, Any]:
     try:
         payload = validate_lookup_update_payload(body.model_dump(exclude_unset=True))
-        return LookupApplicationService().update_record(ctx, record_id, payload)
+        return build_lookup_service().update_record(ctx, record_id, payload)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -161,7 +161,7 @@ def delete_lookup_record(
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.LOOKUP)),
 ) -> Response:
     try:
-        LookupApplicationService().delete_record(ctx, record_id)
+        build_lookup_service().delete_record(ctx, record_id)
     except DomainError as exc:
         raise_http_from_domain(exc)
     return Response(status_code=204)

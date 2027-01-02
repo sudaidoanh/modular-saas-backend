@@ -25,12 +25,14 @@ from app.shared_kernel.domain.exceptions import (
     NotFoundError,
     ValidationError,
 )
+from app.shared_kernel.domain.ports import TransactionHandle
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
 from app.shared_kernel.infrastructure.db.session import (
     company_read_only_session,
     company_session,
+    narrow_connection,
 )
 
 PERIOD_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
@@ -80,8 +82,10 @@ DEFAULT_ACCOUNTS: tuple[tuple[str, str, str], ...] = (
 
 class SqlAlchemyAccountingRepository:
     def seed_chart_of_accounts(
-        self, ctx: CompanyContext, *, conn: Connection | None = None
+        self, ctx: CompanyContext, *, conn: TransactionHandle | None = None
     ) -> None:
+        narrowed = narrow_connection(conn)
+
         def _seed(active_conn: Connection) -> None:
             db = orm_session(active_conn)
             for code, name, acc_type in DEFAULT_ACCOUNTS:
@@ -97,8 +101,8 @@ class SqlAlchemyAccountingRepository:
                     .on_conflict_do_nothing(index_elements=[ChartOfAccountModel.code])
                 )
 
-        if conn is not None:
-            _seed(conn)
+        if narrowed is not None:
+            _seed(narrowed)
             return
         with company_session(ctx) as session_conn:
             _seed(session_conn)
@@ -218,7 +222,7 @@ class SqlAlchemyAccountingRepository:
         description: str,
         lines: list[tuple[str, int, int, str]],
         entry_date: date | None = None,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[str, Any]:
         """Enforces real double-entry invariant: SUM(debit_cents) == SUM(credit_cents) > 0."""
         total_debit = sum(dr for _, dr, _, _ in lines)
@@ -229,9 +233,10 @@ class SqlAlchemyAccountingRepository:
             )
 
         effective_date = entry_date or datetime.now(UTC).date()
-        if conn is not None:
+        narrowed = narrow_connection(conn)
+        if narrowed is not None:
             return self._post_balanced_journal_on_conn(
-                conn=conn,
+                conn=narrowed,
                 ctx=ctx,
                 branch_id=branch_id,
                 reference_type=reference_type,
@@ -603,12 +608,13 @@ class SqlAlchemyAccountingRepository:
         ctx: CompanyContext,
         entry_ids: Iterable[UUID],
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[UUID, str]:
         unique_ids = list(dict.fromkeys(entry_ids))
         if not unique_ids:
             return {}
-        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "journal_entries"):
                 return {}
@@ -627,9 +633,10 @@ class SqlAlchemyAccountingRepository:
         self,
         ctx: CompanyContext,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> int:
-        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "journal_entries"):
                 return 0

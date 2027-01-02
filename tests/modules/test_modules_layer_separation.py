@@ -8,7 +8,6 @@ import pytest
 from fastapi import FastAPI
 from scripts.check_architecture import scan_tree
 
-from app.modules.accounting.application.service import AccountingApplicationService
 from app.modules.accounting.infrastructure.repository import SqlAlchemyAccountingRepository
 from app.modules.accounting.presentation import router as accounting_router
 from app.modules.accounting.presentation import schemas as accounting_schemas
@@ -20,16 +19,16 @@ from app.modules.accounting.presentation.validators import (
     validate_journal_lines_balanced,
     validate_period_month,
 )
-from app.modules.async_jobs.application.service import AsyncJobsApplicationService
+from app.modules.accounting.wiring import build_accounting_service
 from app.modules.async_jobs.infrastructure.repository import SqlAlchemyAsyncJobsRepository
 from app.modules.async_jobs.presentation import router as async_jobs_router
 from app.modules.async_jobs.presentation.validators import validate_csv_upload
-from app.modules.blog.application.service import BlogApplicationService
+from app.modules.async_jobs.wiring import build_async_jobs_service
 from app.modules.blog.infrastructure.repository import SqlAlchemyBlogRepository
 from app.modules.blog.presentation import router as blog_router
 from app.modules.blog.presentation import schemas as blog_schemas
 from app.modules.blog.presentation.validators import validate_blog_update_payload
-from app.modules.hrm.application.service import HrmApplicationService
+from app.modules.blog.wiring import build_blog_service
 from app.modules.hrm.infrastructure.repository import SqlAlchemyHrmRepository
 from app.modules.hrm.presentation import router as hrm_router
 from app.modules.hrm.presentation import schemas as hrm_schemas
@@ -39,11 +38,12 @@ from app.modules.hrm.presentation.validators import (
 from app.modules.hrm.presentation.validators import (
     validate_pay_month,
 )
-from app.modules.lookup.application.service import LookupApplicationService
+from app.modules.hrm.wiring import build_hrm_service
 from app.modules.lookup.infrastructure.repository import SqlAlchemyLookupRepository
 from app.modules.lookup.presentation import router as lookup_router
 from app.modules.lookup.presentation import schemas as lookup_schemas
 from app.modules.lookup.presentation.validators import validate_lookup_update_payload
+from app.modules.lookup.wiring import build_lookup_service
 from app.platform.companies.infrastructure.repository import SqlAlchemyCompanyRepository
 from app.shared_kernel.domain.exceptions import ValidationError
 from app.shared_kernel.infrastructure.cloud.factory import build_cloud_services
@@ -145,30 +145,30 @@ def test_remaining_five_modules_validators() -> None:
 def test_remaining_five_modules_application_services_read_paths() -> None:
     ctx = SqlAlchemyCompanyRepository().get_active_company_by_slug("kuro-group")
 
-    accounting_svc = AccountingApplicationService()
+    accounting_svc = build_accounting_service()
     tb = accounting_svc.get_trial_balance(ctx)
     assert "trial_balance" in tb
     stmts = accounting_svc.get_financial_statements(ctx)
     assert "profit_and_loss" in stmts and "balance_sheet" in stmts
     assert isinstance(accounting_svc.list_period_locks(ctx), list)
 
-    hrm_svc = HrmApplicationService()
+    hrm_svc = build_hrm_service()
     emps, total = hrm_svc.list_employees_paginated(ctx, page=1, page_size=5)
     assert isinstance(emps, list)
     assert total >= len(emps)
     assert isinstance(hrm_svc.list_payroll_runs(ctx), list)
 
-    lookup_svc = LookupApplicationService()
+    lookup_svc = build_lookup_service()
     assert isinstance(lookup_svc.list_public_previews(ctx), list)
     assert isinstance(lookup_svc.list_admin_records(ctx), list)
 
-    blog_svc = BlogApplicationService()
+    blog_svc = build_blog_service()
     assert isinstance(blog_svc.list_posts(ctx, published_only=True), list)
     assert isinstance(blog_svc.list_posts(ctx, published_only=False), list)
 
     settings = get_settings()
     cloud = build_cloud_services(settings)
     mail = SmtpMailAdapter()
-    jobs_svc = AsyncJobsApplicationService(cloud=cloud, mail=mail)
+    jobs_svc = build_async_jobs_service(cloud=cloud, mail=mail)
     listed = jobs_svc.list_jobs(ctx)
     assert "jobs" in listed and "dlq" in listed

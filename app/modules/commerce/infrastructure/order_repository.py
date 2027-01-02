@@ -28,12 +28,14 @@ from app.shared_kernel.domain.constants import (
     PaymentStatus,
 )
 from app.shared_kernel.domain.exceptions import ConflictError, NotFoundError, ValidationError
+from app.shared_kernel.domain.ports import TransactionHandle
 from app.shared_kernel.domain.value_objects import CompanyContext
 from app.shared_kernel.infrastructure.db.orm import orm_session
 from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
 from app.shared_kernel.infrastructure.db.session import (
     company_read_only_session,
     company_session,
+    narrow_connection,
 )
 
 
@@ -633,9 +635,10 @@ class SqlAlchemyOrderRepository:
         *,
         event_type: str,
         commission_rate_bps: int = PLATFORM_COMMISSION_RATE_BPS,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[str, Any]:
-        cm = nullcontext(conn) if conn is not None else company_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_session(ctx)
         with cm as active_conn:
             db = orm_session(active_conn)
             order = db.scalar(select(OrderModel).where(OrderModel.id == order_id).with_for_update())
@@ -721,9 +724,10 @@ class SqlAlchemyOrderRepository:
         *,
         period_start: datetime,
         period_end: datetime,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[str, Any]:
-        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "orders"):
                 return {
@@ -875,11 +879,12 @@ class SqlAlchemyOrderRepository:
         customer_email: str,
         page: int = 1,
         page_size: int = 50,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         offset = (page - 1) * page_size
         email_lower = customer_email.lower()
-        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "orders"):
                 return [], 0
@@ -971,9 +976,10 @@ class SqlAlchemyOrderRepository:
         self,
         ctx: CompanyContext,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> dict[str, int]:
-        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "orders"):
                 return {"orders": 0, "paid_orders": 0, "revenue_cents": 0}
@@ -1010,9 +1016,10 @@ class SqlAlchemyOrderRepository:
         self,
         ctx: CompanyContext,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[dict[str, Any]]:
-        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "orders"):
                 return []

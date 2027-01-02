@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from app.modules.blog.infrastructure.repository import SqlAlchemyBlogRepository
+from app.modules.blog.domain.ports import BlogRepositoryPort
 from app.organization.workspace.public import get_workspace_config
 from app.shared_kernel.domain.rules import (
     apply_localized_blog_post,
@@ -22,11 +22,8 @@ _WORKSPACE_LOCALIZED_FIELDS: tuple[str, ...] = (
 
 
 class BlogApplicationService:
-    def __init__(
-        self,
-        blog: SqlAlchemyBlogRepository | None = None,
-    ) -> None:
-        self._blog = blog or SqlAlchemyBlogRepository()
+    def __init__(self, blog: BlogRepositoryPort) -> None:
+        self._blog = blog
 
     def list_posts(
         self, ctx: CompanyContext, *, published_only: bool = True

@@ -5,7 +5,6 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Query, Response
 
-from app.modules.blog.application.service import BlogApplicationService
 from app.modules.blog.presentation.schemas import (
     BlogPostCreateRequest,
     BlogPostUpdateRequest,
@@ -14,6 +13,7 @@ from app.modules.blog.presentation.validators import (
     validate_blog_create_payload,
     validate_blog_update_payload,
 )
+from app.modules.blog.wiring import build_blog_service
 from app.shared_kernel.domain.constants import (
     DEFAULT_PAGE_SIZE,
     MAX_PAGE,
@@ -43,7 +43,7 @@ def list_public_blog(
     page_size: int = Query(default=DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.BLOG)),
 ) -> list[dict[str, Any]]:
-    items, total_count = BlogApplicationService().list_posts_paginated(
+    items, total_count = build_blog_service().list_posts_paginated(
         ctx,
         published_only=True,
         q=q,
@@ -65,7 +65,7 @@ def get_public_blog_post(
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.BLOG)),
 ) -> dict[str, Any]:
     try:
-        return BlogApplicationService().get_public_blog_post_detail(
+        return build_blog_service().get_public_blog_post_detail(
             ctx,
             slug,
             lang=lang,
@@ -85,7 +85,7 @@ def list_admin_blog(
     _principal: AuthPrincipal = Depends(require_company_permission(Permission.DASHBOARD_VIEW)),
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.BLOG)),
 ) -> list[dict[str, Any]]:
-    items, total_count = BlogApplicationService().list_posts_paginated(
+    items, total_count = build_blog_service().list_posts_paginated(
         ctx,
         published_only=False,
         is_published=is_published,
@@ -104,7 +104,7 @@ def get_admin_blog_post(
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.BLOG)),
 ) -> dict[str, Any]:
     try:
-        return BlogApplicationService().get_post(ctx, post_id)
+        return build_blog_service().get_post(ctx, post_id)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -126,7 +126,7 @@ def create_blog_post(
             "/api/admin/blog",
             payload,
             response,
-            lambda: BlogApplicationService().create_post(ctx, payload),
+            lambda: build_blog_service().create_post(ctx, payload),
             ctx=ctx,
             success_status=201,
         )
@@ -143,7 +143,7 @@ def update_blog_post(
 ) -> dict[str, Any]:
     try:
         payload = validate_blog_update_payload(body.model_dump(exclude_unset=True))
-        return BlogApplicationService().update_post(ctx, post_id, payload)
+        return build_blog_service().update_post(ctx, post_id, payload)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -155,7 +155,7 @@ def delete_blog_post(
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.BLOG)),
 ) -> Response:
     try:
-        BlogApplicationService().delete_post(ctx, post_id)
+        build_blog_service().delete_post(ctx, post_id)
     except DomainError as exc:
         raise_http_from_domain(exc)
     return Response(status_code=204)

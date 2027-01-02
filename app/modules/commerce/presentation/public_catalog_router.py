@@ -4,7 +4,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Header, Query, Response
 
-from app.modules.commerce.application.service import CommerceApplicationService
+from app.modules.commerce.wiring import build_commerce_service
 from app.shared_kernel.domain.constants import (
     DEFAULT_PAGE_SIZE,
     MAX_PAGE,
@@ -32,7 +32,7 @@ def list_public_catalog(
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> list[dict[str, Any]]:
     try:
-        items, total_count = CommerceApplicationService().list_products_paginated(
+        items, total_count = build_commerce_service().list_products_paginated(
             ctx,
             category_slug=category,
             branch_id=branch_id,
@@ -58,7 +58,7 @@ def get_public_product_detail(
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.COMMERCE)),
 ) -> dict[str, Any]:
     try:
-        return CommerceApplicationService().get_public_product_detail(
+        return build_commerce_service().get_public_product_detail(
             ctx,
             sku,
             lang=lang,

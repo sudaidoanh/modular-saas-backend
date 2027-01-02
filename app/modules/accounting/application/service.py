@@ -4,13 +4,14 @@ from datetime import date
 from typing import Any
 from uuid import UUID, uuid4
 
-from app.modules.accounting.infrastructure.repository import SqlAlchemyAccountingRepository
+from app.modules.accounting.domain.entities import BalancedJournalDraft
+from app.modules.accounting.domain.ports import AccountingRepositoryPort
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
 
 
 class AccountingApplicationService:
-    def __init__(self, accounting: SqlAlchemyAccountingRepository | None = None) -> None:
-        self._accounting = accounting or SqlAlchemyAccountingRepository()
+    def __init__(self, accounting: AccountingRepositoryPort) -> None:
+        self._accounting = accounting
 
     def get_trial_balance(
         self,
@@ -70,14 +71,19 @@ class AccountingApplicationService:
         lines: list[tuple[str, int, int, str]],
         entry_date: date | None = None,
     ) -> dict[str, Any]:
+        draft = BalancedJournalDraft.from_tuples(
+            description=description,
+            lines=lines,
+            entry_date=entry_date,
+        )
         return self._accounting.post_balanced_journal(
             ctx=ctx,
             branch_id=branch_id,
             reference_type="manual_adjustment",
             reference_id=uuid4(),
-            description=description,
-            lines=lines,
-            entry_date=entry_date,
+            description=draft.description,
+            lines=draft.to_tuples(),
+            entry_date=draft.entry_date,
         )
 
     def list_period_locks(self, ctx: CompanyContext) -> list[dict[str, Any]]:

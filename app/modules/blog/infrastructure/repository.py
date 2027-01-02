@@ -4,7 +4,7 @@ from contextlib import nullcontext
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import Connection, delete, func, or_, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.modules.blog.infrastructure.models import BlogPostModel
@@ -13,6 +13,7 @@ from app.shared_kernel.domain.exceptions import (
     NotFoundError,
     ValidationError,
 )
+from app.shared_kernel.domain.ports import TransactionHandle
 from app.shared_kernel.domain.rules import (
     BLOG_TRANSLATION_FIELDS,
     normalize_translations,
@@ -25,6 +26,7 @@ from app.shared_kernel.infrastructure.db.pg_introspection import table_exists
 from app.shared_kernel.infrastructure.db.session import (
     company_read_only_session,
     company_session,
+    narrow_connection,
 )
 from app.shared_kernel.infrastructure.security.sanitizers import validate_safe_url
 
@@ -53,9 +55,10 @@ class SqlAlchemyBlogRepository:
         ctx: CompanyContext,
         published_only: bool = True,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[dict[str, Any]]:
-        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "blog_posts"):
                 return []
@@ -78,7 +81,7 @@ class SqlAlchemyBlogRepository:
         q: str | None = None,
         page: int = 1,
         page_size: int = 50,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         stmt = select(BlogPostModel)
         count_stmt = select(func.count()).select_from(BlogPostModel)
@@ -101,7 +104,8 @@ class SqlAlchemyBlogRepository:
             count_stmt = count_stmt.where(q_cond)
 
         offset = (page - 1) * page_size
-        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "blog_posts"):
                 return [], 0
@@ -274,9 +278,10 @@ class SqlAlchemyBlogRepository:
         self,
         ctx: CompanyContext,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> list[dict[str, Any]]:
-        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "blog_posts"):
                 return []
@@ -295,9 +300,10 @@ class SqlAlchemyBlogRepository:
         self,
         ctx: CompanyContext,
         *,
-        conn: Connection | None = None,
+        conn: TransactionHandle | None = None,
     ) -> int:
-        cm = nullcontext(conn) if conn is not None else company_read_only_session(ctx)
+        narrowed = narrow_connection(conn)
+        cm = nullcontext(narrowed) if narrowed is not None else company_read_only_session(ctx)
         with cm as active_conn:
             if not table_exists(active_conn, ctx.schema_name, "blog_posts"):
                 return 0

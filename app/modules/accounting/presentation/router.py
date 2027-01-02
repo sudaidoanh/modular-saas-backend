@@ -5,7 +5,6 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Header, Query, Response
 
-from app.modules.accounting.application.service import AccountingApplicationService
 from app.modules.accounting.presentation.schemas import (
     ManualJournalRequest,
     PeriodLockCreateRequest,
@@ -16,6 +15,7 @@ from app.modules.accounting.presentation.validators import (
     validate_journal_lines_balanced,
     validate_period_month,
 )
+from app.modules.accounting.wiring import build_accounting_service
 from app.shared_kernel.domain.constants import MAX_PAGE, MAX_PAGE_SIZE, ModuleKey, Permission
 from app.shared_kernel.domain.exceptions import DomainError
 from app.shared_kernel.domain.value_objects import AuthPrincipal, CompanyContext
@@ -41,7 +41,7 @@ def trial_balance(
     effective_branch = enforce_branch_scope(principal, ctx.slug, branch_id)
     try:
         validate_date_range(date_from, date_to)
-        return AccountingApplicationService().get_trial_balance(
+        return build_accounting_service().get_trial_balance(
             ctx,
             branch_id=effective_branch,
             date_from=date_from,
@@ -62,7 +62,7 @@ def financial_statements(
     effective_branch = enforce_branch_scope(principal, ctx.slug, branch_id)
     try:
         validate_date_range(date_from, date_to)
-        return AccountingApplicationService().get_financial_statements(
+        return build_accounting_service().get_financial_statements(
             ctx,
             branch_id=effective_branch,
             date_from=date_from,
@@ -86,7 +86,7 @@ def list_journals(
     effective_branch = enforce_branch_scope(principal, ctx.slug, branch_id)
     try:
         validate_date_range(date_from, date_to)
-        items, total_count = AccountingApplicationService().list_journals_paginated(
+        items, total_count = build_accounting_service().list_journals_paginated(
             ctx,
             branch_id=effective_branch,
             date_from=date_from,
@@ -121,7 +121,7 @@ def create_manual_journal(
             "/api/admin/accounting/journals",
             payload,
             response,
-            lambda: AccountingApplicationService().create_manual_journal(
+            lambda: build_accounting_service().create_manual_journal(
                 ctx=ctx,
                 branch_id=bid,
                 description=body.description,
@@ -141,7 +141,7 @@ def list_period_locks(
     ctx: CompanyContext = Depends(require_module_enabled(ModuleKey.ACCOUNTING)),
 ) -> list[dict[str, Any]]:
     try:
-        return AccountingApplicationService().list_period_locks(ctx)
+        return build_accounting_service().list_period_locks(ctx)
     except DomainError as exc:
         raise_http_from_domain(exc)
 
@@ -154,7 +154,7 @@ def create_period_lock(
 ) -> dict[str, Any]:
     try:
         validate_period_month(body.period_month)
-        return AccountingApplicationService().create_period_lock(
+        return build_accounting_service().create_period_lock(
             ctx,
             period_month=body.period_month,
             principal=principal,
@@ -171,7 +171,7 @@ def delete_period_lock(
 ) -> None:
     try:
         validate_period_month(period_month)
-        AccountingApplicationService().delete_period_lock(
+        build_accounting_service().delete_period_lock(
             ctx,
             period_month=period_month,
             principal=principal,

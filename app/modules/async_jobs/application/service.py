@@ -5,7 +5,7 @@ import io
 from typing import Any
 from uuid import UUID, uuid4
 
-from app.modules.async_jobs.infrastructure.repository import SqlAlchemyAsyncJobsRepository
+from app.modules.async_jobs.domain.ports import AsyncJobsRepositoryPort
 from app.shared_kernel.domain.constants import (
     JobStatus,
     JobType,
@@ -13,32 +13,29 @@ from app.shared_kernel.domain.constants import (
     StorageBucketKind,
 )
 from app.shared_kernel.domain.exceptions import ValidationError
-from app.shared_kernel.domain.ports import MailPort
+from app.shared_kernel.domain.ports import CloudServicesPort, MailPort, RequestContextPort
+from app.shared_kernel.domain.rules import sanitize_csv_cell
 from app.shared_kernel.domain.value_objects import CompanyContext
-from app.shared_kernel.infrastructure.cloud.factory import CloudServices
-from app.shared_kernel.infrastructure.observability.request_context import (
-    bind_request_context,
-    get_request_id,
-)
-from app.shared_kernel.infrastructure.security.sanitizers import sanitize_csv_cell
 
 
 class AsyncJobsApplicationService:
     def __init__(
         self,
-        cloud: CloudServices,
+        jobs: AsyncJobsRepositoryPort,
+        cloud: CloudServicesPort,
         mail: MailPort,
-        jobs: SqlAlchemyAsyncJobsRepository | None = None,
+        request_ctx: RequestContextPort,
     ) -> None:
+        self._jobs = jobs
         self._cloud = cloud
         self._mail = mail
-        self._jobs = jobs or SqlAlchemyAsyncJobsRepository()
+        self._request_ctx = request_ctx
 
     def enqueue_product_import(
         self, ctx: CompanyContext, raw_csv: bytes, filename: str, actor_email: str
     ) -> dict[str, Any]:
         job_id = uuid4()
-        req_id = get_request_id()
+        req_id = self._request_ctx.get_request_id()
         key = f"{ctx.slug}/imports/{job_id}-{filename}"
         stored = self._cloud.storage.put_object(
             StorageBucketKind.UPLOADS.value, key, raw_csv, content_type="text/csv"
@@ -75,7 +72,7 @@ class AsyncJobsApplicationService:
 
     def enqueue_order_export(self, ctx: CompanyContext, actor_email: str) -> dict[str, Any]:
         job_id = uuid4()
-        req_id = get_request_id()
+        req_id = self._request_ctx.get_request_id()
         msg_id = self._cloud.queue.enqueue(
             QueueLane.BATCH.value,
             {
@@ -168,8 +165,8 @@ class AsyncJobsApplicationService:
                 job_req_id = (
                     str(raw_job_req) if isinstance(raw_job_req, str) and raw_job_req else None
                 )
-                with bind_request_context(
-                    request_id=job_req_id or get_request_id(),
+                with self._request_ctx.bind_request_context(
+                    request_id=job_req_id or self._request_ctx.get_request_id(),
                     company_slug=ctx.slug,
                     actor_email=str(body.get("actor_email", "")) or None,
                 ):
